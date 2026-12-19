@@ -19,6 +19,7 @@ const HASH_PREFIX_LEN: usize = 16;
 pub enum MediaKind {
     Image,
     Video,
+    Markdown,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -163,6 +164,7 @@ impl MediaKind {
         match self {
             Self::Image => "image",
             Self::Video => "video",
+            Self::Markdown => "markdown",
         }
     }
 }
@@ -179,6 +181,7 @@ const MAX_IMAGE_PIXELS: u64 = 100_000_000;
 /// megabytes of video) into memory.
 const MEDIA_SNIFF_PREFIX_BYTES: usize = 64 * 1024;
 
+pub(crate) mod markdown;
 mod upload;
 pub use upload::save_upload;
 use upload::{remove_staged_upload, save_upload_inner};

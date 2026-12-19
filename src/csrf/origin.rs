@@ -380,10 +380,14 @@ pub async fn request_guard(
             .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     }
     if request_media || request_favicon {
-        response.headers_mut().insert(
-            header::CONTENT_SECURITY_POLICY,
-            HeaderValue::from_static("sandbox; default-src 'none'; style-src 'unsafe-inline'"),
-        );
+        // The generated Markdown reader supplies its own script-free policy.
+        // Keep the existing sandbox on all raw uploads and favicons.
+        response
+            .headers_mut()
+            .entry(header::CONTENT_SECURITY_POLICY)
+            .or_insert(HeaderValue::from_static(
+                "sandbox; default-src 'none'; style-src 'unsafe-inline'",
+            ));
     }
     response.headers_mut().insert(
         header::X_CONTENT_TYPE_OPTIONS,

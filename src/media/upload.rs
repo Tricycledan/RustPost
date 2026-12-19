@@ -106,11 +106,14 @@ pub(super) async fn prepare_staged_upload(
     upload: StagedUpload,
 ) -> anyhow::Result<PreparedUpload> {
     let (kind, original_sha256, prefix) = sniff_and_hash(upload.staging.path()).await?;
-    let Some(kind) = kind else {
-        anyhow::bail!("unsupported media type");
+    let (mime, media_kind) = if markdown::is_markdown_name(&upload.original_filename) {
+        markdown::validate(&upload.original_filename, upload.bytes, settings, kind)?;
+        (markdown::MIME.to_owned(), MediaKind::Markdown)
+    } else {
+        let kind = kind.ok_or_else(|| anyhow::anyhow!("unsupported media type"))?;
+        let mime = kind.mime_type();
+        (mime.to_owned(), classify(settings, mime, upload.bytes)?)
     };
-    let mime = kind.mime_type().to_owned();
-    let media_kind = classify(settings, &mime, upload.bytes)?;
     if media_kind == MediaKind::Image
         && let Some((width, height)) = image_dimensions(&prefix)
     {
@@ -136,7 +139,12 @@ pub(super) async fn store_new_upload(
     mut upload: PreparedUpload,
 ) -> anyhow::Result<PendingMedia> {
     let ext = safe_extension(&upload.mime, upload.media_kind);
-    let mut basename = stable_media_basename(&upload.original_filename, &upload.original_sha256);
+    // A public duplicate must not disclose the name of a private draft.
+    let mut basename = if upload.media_kind == MediaKind::Markdown {
+        Uuid::new_v4().simple().to_string()
+    } else {
+        stable_media_basename(&upload.original_filename, &upload.original_sha256)
+    };
     let original_path = unique_media_path(&context.paths.uploads_originals, &basename, ext)?;
     let original_cleanup = StagedUploadGuard::new(original_path.clone());
     if let Some(stem) = original_path.file_stem().and_then(|stem| stem.to_str()) {
@@ -327,6 +335,15 @@ pub(super) async fn write_upload_to_staging_inner(
     reservation: &crate::storage_limits::Reservation,
 ) -> anyhow::Result<u64> {
     let mut file = tokio::fs::File::from_std(file);
+    let document = field.file_name().is_some_and(markdown::is_markdown_name);
+    let limit = if document {
+        markdown::upload_limit(settings)
+    } else {
+        settings
+            .media
+            .max_image_size
+            .max(settings.media.max_video_size)
+    };
     let mut bytes = 0_u64;
     while let Some(chunk) = tokio::time::timeout(std::time::Duration::from_secs(120), field.chunk())
         .await
@@ -336,13 +353,9 @@ pub(super) async fn write_upload_to_staging_inner(
         bytes = bytes
             .checked_add(u64::try_from(chunk.len())?)
             .ok_or_else(|| anyhow::anyhow!("upload size overflow"))?;
-        if bytes
-            > settings
-                .media
-                .max_image_size
-                .max(settings.media.max_video_size)
-        {
-            anyhow::bail!("upload exceeds maximum size");
+        anyhow::ensure!(bytes <= limit, "upload exceeds maximum size");
+        if document && markdown::has_binary_controls(&chunk) {
+            anyhow::bail!("Markdown attachments must be text");
         }
         reservation
             .grow(

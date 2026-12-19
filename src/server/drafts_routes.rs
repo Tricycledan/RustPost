@@ -199,7 +199,9 @@ pub(super) async fn edit(
         } else {
             ""
         };
-        let preview = if item.media_kind == "image" {
+        let preview = if item.media_kind == "markdown" {
+            render::markdown::actions(&item.public_path)
+        } else if item.media_kind == "image" {
             format!(
                 r#"<img src="{}" alt="{}" width="200" loading="lazy">"#,
                 esc(&item.public_path),

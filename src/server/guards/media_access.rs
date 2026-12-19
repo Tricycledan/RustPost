@@ -3,17 +3,22 @@
 use std::sync::Arc;
 
 use axum::extract::{Request, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse as _, Response};
 use rusqlite::params;
 
 use crate::server::{AppState, current};
 
+/// The exact storage key checked by the upload guard. The reader never
+/// resolves a separate user-supplied path or looks up a private filename.
+#[derive(Clone)]
+pub(in crate::server) struct MarkdownOriginal(pub String);
+
 /// Draft-only media URLs require their owner's session. Public deduplicated files retain public access.
 pub(in crate::server) async fn private_media_guard(
     State(state): State<Arc<AppState>>,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> Response {
     if !request.uri().path().starts_with("/uploads/") {
@@ -22,6 +27,21 @@ pub(in crate::server) async fn private_media_guard(
     let Ok(path) = normalized_upload_path(request.uri().path()) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
+    let download =
+        path.starts_with("/uploads/originals/") && crate::media::markdown::is_markdown_name(&path);
+    let path = if let Some(key) = path.strip_prefix("/uploads/read/") {
+        if !key.strip_suffix(".md").is_some_and(|stem| {
+            !stem.is_empty() && stem.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+        }) {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        request
+            .extensions_mut()
+            .insert(MarkdownOriginal(key.to_owned()));
+        format!("/uploads/originals/{key}")
+    } else {
+        path
+    };
     let access=state.pool.call(move |conn| {
         let public:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM media m WHERE ? IN (m.public_path,m.original_public_path,m.thumbnail_public_path) AND (EXISTS(SELECT 1 FROM post_media pm JOIN posts p ON p.id=pm.post_id WHERE pm.media_id=m.id AND p.is_deleted=0) OR EXISTS(SELECT 1 FROM users WHERE profile_picture_media_id=m.id OR banner_media_id=m.id)))",[&path],|r|r.get(0))?;
         if public{return Ok(None)}
@@ -29,13 +49,38 @@ pub(in crate::server) async fn private_media_guard(
         Ok(Some(statement.query_map(params![path,path,path,path],|r|r.get::<_,i64>(0))?.collect::<Result<Vec<_>,_>>()?))
     }).await;
     match access {
-        Ok(None) => next.run(request).await,
+        Ok(None) => {}
         Ok(Some(owners)) => match current(&state, request.headers()).await {
-            Ok(Some(user)) if owners.contains(&user.id) => next.run(request).await,
-            _ => StatusCode::NOT_FOUND.into_response(),
+            Ok(Some(user)) if owners.contains(&user.id) => {}
+            _ => return StatusCode::NOT_FOUND.into_response(),
         },
-        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
+    let mut response = next.run(request).await;
+    if download && response.status().is_success() {
+        let headers = response.headers_mut();
+        headers.insert(
+            header::CONTENT_DISPOSITION,
+            HeaderValue::from_static("attachment"),
+        );
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/octet-stream"),
+        );
+        headers.insert(
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        );
+        headers.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("private, no-store"),
+        );
+        headers.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static("default-src 'none'; sandbox"),
+        );
+    }
+    response
 }
 
 fn normalized_upload_path(path: &str) -> Result<String, ()> {

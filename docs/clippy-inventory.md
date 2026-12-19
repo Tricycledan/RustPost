@@ -15,7 +15,7 @@ The router, profile route, settings page, and shared post-card renderer no longe
 | `rustpost` library and unit tests | [src/lib.rs:1–6](../src/lib.rs#L1-L6) | `missing_const_for_fn` | The probe found 28 candidates across the library, including constructors, queries and private helpers. Avoid adding new public const guarantees and unrelated const-conversion churn here. |
 | `rustpost` library and unit tests | [src/lib.rs:1–6](../src/lib.rs#L1-L6) | `missing_errors_doc` | Added targeted error documentation to the public validation functions. The probe still found 179 diagnostics across subsystems, including excluded backup/restore functions. A library-wide documentation pass is separate from this issue. |
 | `rustpost` library and unit tests | [src/lib.rs:1–6](../src/lib.rs#L1-L6) | `must_use_candidate` | The probe found 72 function and method candidates. Blanket annotations would change downstream warning behavior. Keep the existing attribute policy for this maintenance change. |
-| `rustpost` library and unit tests, and `rustpost-cli` binary | [src/lib.rs:1–6](../src/lib.rs#L1-L6), [src/bin/rustpost-cli.rs:1](../src/bin/rustpost-cli.rs#L1) | `multiple_crate_versions` | Dependency families do not converge on a single version. For example, the lockfile resolves [three rand versions](../Cargo.lock#L3293-L3322). No dependency change is needed here. |
+| `rustpost` library and unit tests, and `rustpost-cli` binary | [src/lib.rs:1–6](../src/lib.rs#L1-L6), [src/bin/rustpost-cli.rs:1](../src/bin/rustpost-cli.rs#L1) | `multiple_crate_versions` | Dependency families do not converge on a single version. For example, the lockfile resolves [three rand versions](../Cargo.lock#L3311-L3340). No dependency change is needed here. |
 
 ## Retained expectations
 
@@ -27,7 +27,7 @@ The entries below are in the `rustpost` library and unit-test targets. Strict Cl
 | [src/config.rs:517–520](../src/config.rs#L517-L520) | `too_many_lines` for the generated settings template. |
 | [src/portability/apply.rs:7–10](../src/portability/apply.rs#L7-L10) | `too_many_lines` for the account import transaction. |
 | [src/portability/export.rs:206–209](../src/portability/export.rs#L206-L209) | `too_many_lines` for the account export snapshot. |
-| [src/portability/extract.rs:87–90](../src/portability/extract.rs#L87-L90), [493–496](../src/portability/extract.rs#L493-L496) | `too_many_lines` for the ordered archive extraction and media validation passes. |
+| [src/portability/extract.rs:87–90](../src/portability/extract.rs#L87-L90), [496–499](../src/portability/extract.rs#L496-L499) | `too_many_lines` for the ordered archive extraction and media validation passes. |
 | [src/social/posting.rs:111–114](../src/social/posting.rs#L111-L114), [src/server/posting.rs:256–259](../src/server/posting.rs#L256-L259) | `too_many_lines` for the post transaction and ordered multipart parser. |
 | [src/backup/create.rs:17–20](../src/backup/create.rs#L17-L20) | Existing `too_many_lines` expectation for backup creation, untouched and out of scope. |
 | [src/server.rs:941–945](../src/server.rs#L941-L945) | `needless_raw_string_hashes` and `unnecessary_join` only for the excluded backup table renderer at [src/server/backups.rs:350–353](../src/server/backups.rs#L350-L353). |

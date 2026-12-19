@@ -10,11 +10,21 @@ pub(super) fn safe_stored_media_path(
     if !path.is_absolute() || has_parent_component(path) {
         return false;
     }
-    let allowed_roots = match media_kind {
-        MediaKind::Image => [&paths.uploads_images, &paths.uploads_originals],
-        MediaKind::Video => [&paths.uploads_videos, &paths.uploads_originals],
+    allowed_roots(paths, media_kind).any(|root| path.starts_with(root))
+}
+
+pub(super) fn allowed_roots(
+    paths: &RuntimePaths,
+    kind: MediaKind,
+) -> impl Iterator<Item = &PathBuf> {
+    let converted = match kind {
+        MediaKind::Image => Some(&paths.uploads_images),
+        MediaKind::Video => Some(&paths.uploads_videos),
+        MediaKind::Markdown => None,
     };
-    allowed_roots.iter().any(|root| path.starts_with(root))
+    converted
+        .into_iter()
+        .chain(std::iter::once(&paths.uploads_originals))
 }
 
 pub(super) async fn hash_file(path: &Path) -> anyhow::Result<String> {
@@ -166,5 +176,6 @@ pub(super) fn safe_extension(mime: &str, kind: MediaKind) -> &'static str {
         (MediaKind::Video, "video/quicktime") => "mov",
         (MediaKind::Video, _) => "mp4",
         (MediaKind::Image, _) => "img",
+        (MediaKind::Markdown, _) => "md",
     }
 }

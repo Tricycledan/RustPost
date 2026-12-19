@@ -19,11 +19,14 @@ use super::{
 
 pub(super) fn routes() -> Router<Arc<AppState>> {
     Router::new()
+        .route("/uploads/read/{filename}", get(markdown::read))
+        .route("/assets/markdown.css", get(markdown::stylesheet))
         .route("/media/processing", get(media_jobs))
         .route("/media/{id}/retry", post(retry_media))
 }
 
 mod attachments;
+mod markdown;
 pub(super) use attachments::{cleanup_post_uploads, cleanup_unattached, set_new_descriptions};
 
 pub(super) async fn retry_media(

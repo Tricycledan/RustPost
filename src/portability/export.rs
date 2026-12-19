@@ -426,12 +426,13 @@ pub(super) fn validate_export_media_source(
     mime_type: &str,
     stored_path: &str,
 ) -> anyhow::Result<PathBuf> {
-    let allowed_roots: [&Path; 2] = match media_kind {
-        "image" => [&paths.uploads_images, &paths.uploads_originals],
-        "video" => [&paths.uploads_videos, &paths.uploads_originals],
+    let allowed_roots: &[&Path] = match media_kind {
+        "image" => &[&paths.uploads_images, &paths.uploads_originals],
+        "markdown" if mime_type == crate::media::markdown::MIME => &[&paths.uploads_originals],
+        "video" => &[&paths.uploads_videos, &paths.uploads_originals],
         _ => anyhow::bail!("media row has an unsupported media kind"),
     };
-    if mime_type.is_empty() || !mime_type.starts_with(&format!("{media_kind}/")) {
+    if media_kind != "markdown" && !mime_type.starts_with(&format!("{media_kind}/")) {
         anyhow::bail!("media row mime type does not match its media kind");
     }
     let path = PathBuf::from(stored_path);
@@ -575,6 +576,7 @@ pub(super) fn hash_file_streaming(path: &Path) -> anyhow::Result<(u64, String)> 
 /// and original file name are never used for archive entry names.
 pub(super) fn export_media_extension(mime_type: &str, media_kind: &str) -> &'static str {
     match (media_kind, mime_type) {
+        ("markdown", crate::media::markdown::MIME) => "md",
         ("image", "image/jpeg") => "jpg",
         ("image", "image/png") => "png",
         ("image", "image/gif") => "gif",

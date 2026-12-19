@@ -250,7 +250,8 @@ pub(super) fn media_kind_counts_tx(
             )
             .optional()?;
         match media_kind.as_deref() {
-            Some("image") => image_count += 1,
+            // Markdown uses an existing non-video slot, including in drafts.
+            Some("image" | "markdown") => image_count += 1,
             Some("video") => video_count += 1,
             Some(_) => anyhow::bail!("media attachment has unsupported kind"),
             None => anyhow::bail!("media attachment not found"),

@@ -230,11 +230,7 @@ pub(super) async fn stored_file_is_safe(
     let Ok(canonical_path) = tokio::fs::canonicalize(path).await else {
         return false;
     };
-    let allowed_roots = match media_kind {
-        MediaKind::Image => [&paths.uploads_images, &paths.uploads_originals],
-        MediaKind::Video => [&paths.uploads_videos, &paths.uploads_originals],
-    };
-    for root in allowed_roots {
+    for root in storage::allowed_roots(paths, media_kind) {
         let Ok(canonical_root) = tokio::fs::canonicalize(root).await else {
             return false;
         };
@@ -266,6 +262,7 @@ pub(super) fn path_extension_matches_mime(
         (MediaKind::Video, "video/quicktime") => extension == "mov",
         (MediaKind::Video, _) => extension == "mp4",
         (MediaKind::Image, _) => extension == "img",
+        (MediaKind::Markdown, _) => extension == "md" && mime_type == markdown::MIME,
     }
 }
 
@@ -273,5 +270,6 @@ pub(super) fn mime_matches_kind(mime_type: &str, media_kind: MediaKind) -> bool 
     match media_kind {
         MediaKind::Image => mime_type.starts_with("image/"),
         MediaKind::Video => mime_type.starts_with("video/"),
+        MediaKind::Markdown => mime_type == markdown::MIME,
     }
 }

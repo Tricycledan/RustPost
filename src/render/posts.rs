@@ -726,7 +726,9 @@ pub(super) fn render_media(
 ) -> String {
     let path = html_escape::encode_double_quoted_attribute(&media.public_path);
     let alt = html_escape::encode_double_quoted_attribute(&media.alt_text);
-    let item = if media.media_kind == "video" {
+    let item = if media.media_kind == "markdown" {
+        super::markdown::actions(&media.public_path)
+    } else if media.media_kind == "video" {
         format!(
             r#"<div class="post-video"><video controls playsinline preload="metadata" src="{path}">Your browser cannot play this video.</video><p><a href="{path}" download>Download video</a></p></div>"#
         )

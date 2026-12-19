@@ -254,6 +254,7 @@ pub use forms::{
     composer, edit_post_form, follow_form, login_form, onboarding_page, password_length_attrs,
     quote_composer, register_form, search_page,
 };
+pub(crate) mod markdown;
 mod posts;
 pub(crate) use posts::icon_svg;
 pub use posts::{

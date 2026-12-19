@@ -3,7 +3,7 @@
 use super::*;
 
 mod media_access;
-pub(super) use media_access::private_media_guard;
+pub(super) use media_access::{MarkdownOriginal, private_media_guard};
 
 /// Refuse new requests while an exclusive backup snapshot is active. Existing
 /// requests keep their lease until their database/filesystem work is complete.

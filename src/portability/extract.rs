@@ -436,11 +436,14 @@ pub(super) fn parse_archive(
     validate_timestamp_text(&profile.created_at, "profile created_at")?;
 
     let media_documents: Vec<MediaDocument> = parse_document(MEDIA_PATH, document(MEDIA_PATH)?)?;
-    let media = validate_media_documents(&media_documents, extracted, limits)?;
-    let media_ids = media.iter().map(|entry| entry.id).collect::<BTreeSet<_>>();
+    let media = validate_media_documents(&media_documents, extracted, limits, settings)?;
+    let media_kinds = media
+        .iter()
+        .map(|entry| (entry.id, entry.media_kind.as_str()))
+        .collect::<BTreeMap<_, _>>();
 
     let post_documents: Vec<PostDocument> = parse_document(POSTS_PATH, document(POSTS_PATH)?)?;
-    let posts = validate_post_documents(&post_documents, settings, &media_ids)?;
+    let posts = validate_post_documents(&post_documents, settings, &media_kinds)?;
 
     let follows: Vec<FollowDocument> = parse_document(FOLLOWS_PATH, document(FOLLOWS_PATH)?)?;
     if follows.len() > MAX_FOLLOWS {
@@ -498,6 +501,7 @@ pub(super) fn validate_media_documents(
     documents: &[MediaDocument],
     extracted: &ExtractedArchive,
     limits: ArchiveLimits,
+    settings: &Settings,
 ) -> anyhow::Result<Vec<ValidatedMedia>> {
     if documents.len() > MAX_MEDIA {
         anyhow::bail!("media.json contains more than {MAX_MEDIA} media entries");
@@ -513,15 +517,16 @@ pub(super) fn validate_media_documents(
         if !ids.insert(document.id) {
             anyhow::bail!("media.json contains duplicate media id {}", document.id);
         }
-        if document.media_kind != "image" && document.media_kind != "video" {
+        if !matches!(document.media_kind.as_str(), "image" | "video" | "markdown") {
             anyhow::bail!("media {} has an unsupported media kind", document.id);
         }
-        if document.mime_type.is_empty()
+        let matches_kind = match document.media_kind.as_str() {
+            "markdown" => document.mime_type == crate::media::markdown::MIME,
+            kind => document.mime_type.starts_with(&format!("{kind}/")),
+        };
+        if !matches_kind
             || document.mime_type.chars().count() > 255
             || document.mime_type.chars().any(char::is_control)
-            || !document
-                .mime_type
-                .starts_with(&format!("{}/", document.media_kind))
         {
             anyhow::bail!(
                 "media {} mime type does not match its media kind",
@@ -580,25 +585,49 @@ pub(super) fn validate_media_documents(
                 document.id
             );
         }
-        // Interactive uploads derive the stored mime type from `infer`; an
-        // imported file must agree with its declared type so a mislabeled
-        // payload is never installed as media.
-        let Some(sniffed) = infer::get(&extracted_file.prefix) else {
-            anyhow::bail!(
-                "media {} content is not a recognized media type",
-                document.id
-            );
-        };
-        if !sniffed
-            .mime_type()
-            .eq_ignore_ascii_case(&document.mime_type)
-        {
-            anyhow::bail!(
-                "media {} content type {} does not match the declared {}",
-                document.id,
-                sniffed.mime_type(),
-                document.mime_type
-            );
+        if document.media_kind == "markdown" {
+            use crate::media::markdown;
+            markdown::validate(
+                &document.original_filename,
+                document.byte_len,
+                settings,
+                infer::get(&extracted_file.prefix),
+            )?;
+            // The archive was streamed before its manifest was validated.
+            // Recheck control bytes throughout the bounded staged document.
+            let mut file = File::open(&extracted_file.staged_path)?.take(document.byte_len);
+            let mut buffer = [0; 8192];
+            loop {
+                let read = file.read(&mut buffer)?;
+                if read == 0 {
+                    break;
+                }
+                anyhow::ensure!(
+                    !markdown::has_binary_controls(&buffer[..read]),
+                    "Markdown attachments must be text"
+                );
+            }
+        } else {
+            // Interactive uploads derive the stored mime type from `infer`; an
+            // imported file must agree with its declared type so a mislabeled
+            // payload is never installed as media.
+            let Some(sniffed) = infer::get(&extracted_file.prefix) else {
+                anyhow::bail!(
+                    "media {} content is not a recognized media type",
+                    document.id
+                );
+            };
+            if !sniffed
+                .mime_type()
+                .eq_ignore_ascii_case(&document.mime_type)
+            {
+                anyhow::bail!(
+                    "media {} content type {} does not match the declared {}",
+                    document.id,
+                    sniffed.mime_type(),
+                    document.mime_type
+                );
+            }
         }
         validated.push(ValidatedMedia {
             id: document.id,
@@ -628,7 +657,7 @@ pub(super) fn validate_media_documents(
 pub(super) fn validate_post_documents(
     documents: &[PostDocument],
     settings: &Settings,
-    media_ids: &BTreeSet<i64>,
+    media_kinds: &BTreeMap<i64, &str>,
 ) -> anyhow::Result<Vec<ValidatedPost>> {
     if documents.len() > MAX_POSTS {
         anyhow::bail!("posts.json contains more than {MAX_POSTS} posts");
@@ -655,14 +684,7 @@ pub(super) fn validate_post_documents(
         if let Some(edited_at) = &document.edited_at {
             validate_timestamp_text(edited_at, "post edited_at")?;
         }
-        for media_id in &document.media_ids {
-            if !media_ids.contains(media_id) {
-                anyhow::bail!(
-                    "post {} references unknown media id {media_id}",
-                    document.id
-                );
-            }
-        }
+        validate_post_attachments(document, media_kinds, settings)?;
         if document.embeds.len() > MAX_EMBEDS_PER_POST {
             anyhow::bail!(
                 "post {} contains more than {MAX_EMBEDS_PER_POST} embeds",
@@ -752,4 +774,33 @@ pub(super) fn clean_muted_word(term: &str) -> anyhow::Result<String> {
         anyhow::bail!("muted word contains unsupported control characters");
     }
     Ok(trimmed.to_owned())
+}
+
+fn validate_post_attachments(
+    post: &PostDocument,
+    kinds: &BTreeMap<i64, &str>,
+    settings: &Settings,
+) -> anyhow::Result<()> {
+    let mut has_markdown = false;
+    let mut videos = 0;
+    for id in &post.media_ids {
+        match kinds.get(id).copied() {
+            Some("markdown") => has_markdown = true,
+            Some("video") => videos += 1,
+            Some(_) => {}
+            None => anyhow::bail!("post {} references unknown media id {id}", post.id),
+        }
+    }
+    // Preserve existing archive compatibility for pre-Markdown posts.
+    if has_markdown {
+        let count = post.media_ids.len();
+        anyhow::ensure!(
+            count <= settings.posts.max_media_per_post
+                && videos <= settings.posts.max_videos_per_post
+                && count - videos <= settings.posts.max_images_per_post,
+            "post {} has too many attachments",
+            post.id
+        );
+    }
+    Ok(())
 }

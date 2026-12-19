@@ -13,6 +13,7 @@ pub(super) fn conversion_requested(
         && match kind {
             MediaKind::Image => settings.media.convert_images_to_webp && ffmpeg.supports_webp,
             MediaKind::Video => settings.media.convert_videos_to_webm && ffmpeg.supports_vp9,
+            MediaKind::Markdown => false,
         }
 }
 

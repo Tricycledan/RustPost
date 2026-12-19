@@ -110,7 +110,11 @@ pub(super) async fn install_one_media(
         )
     })?;
     let extension = import_media_extension(&entry.mime_type, &entry.media_kind)?;
-    let basename = import_media_basename(&entry.original_filename, &entry.sha256);
+    let basename = if entry.media_kind == "markdown" {
+        Uuid::new_v4().simple().to_string()
+    } else {
+        import_media_basename(&entry.original_filename, &entry.sha256)
+    };
     let target = claim_media_path(directory, &basename, extension)?;
     let source = entry.staged_path.clone();
     let bytes = entry.byte_len;
@@ -174,6 +178,7 @@ pub(super) fn media_install_dir<'a>(
     mime_type: &str,
 ) -> anyhow::Result<&'a Path> {
     match media_kind {
+        "markdown" if mime_type == crate::media::markdown::MIME => Ok(&paths.uploads_originals),
         "image" => {
             if settings
                 .media
@@ -323,6 +328,7 @@ pub(super) fn import_media_extension(
     media_kind: &str,
 ) -> anyhow::Result<&'static str> {
     match (media_kind, mime_type) {
+        ("markdown", crate::media::markdown::MIME) => Ok("md"),
         ("image", "image/jpeg") => Ok("jpg"),
         ("image", "image/png") => Ok("png"),
         ("image", "image/gif") => Ok("gif"),
