@@ -20,7 +20,11 @@ pub mod console;
 pub mod csrf;
 pub mod db;
 pub mod demo_seed;
-pub mod errors;
+pub mod error;
+/// Original application error paths, retained for library callers.
+pub mod errors {
+    pub use crate::error::{AppError, AppResult, ComposerField};
+}
 pub mod favicon;
 pub mod ffmpeg;
 pub mod identity;

@@ -5,7 +5,6 @@ pub mod requests;
 mod view;
 
 use std::io::{self, IsTerminal as _, Write as _};
-use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -33,43 +32,7 @@ impl Mode {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-pub enum Phase {
-    Starting(&'static str),
-    Listening,
-    Stopping,
-    Stopped,
-    Failed(&'static str),
-}
-impl Phase {
-    pub fn label(self) -> String {
-        match self {
-            Self::Starting(stage) => format!("[STARTING] {stage}"),
-            Self::Listening => "[READY] listener bound; external health unverified".to_owned(),
-            Self::Stopping => {
-                "[STOPPING] draining HTTP and admitted backup/maintenance work".to_owned()
-            }
-            Self::Stopped => "[STOPPED]".to_owned(),
-            Self::Failed(reason) => format!("[FAILED] {reason}"),
-        }
-    }
-}
-#[derive(Debug, Clone)]
-pub struct Lifecycle {
-    pub phase: Phase,
-    pub clearnet: Option<SocketAddr>,
-    pub onion_target: Option<SocketAddr>,
-}
-impl Default for Lifecycle {
-    fn default() -> Self {
-        Self {
-            phase: Phase::Starting("opening database"),
-            clearnet: None,
-            onion_target: None,
-        }
-    }
-}
-pub type Live = Arc<Mutex<Lifecycle>>;
+pub use crate::server::status::{Live, Phase, ServiceStatus as Lifecycle, phase};
 
 #[derive(Clone)]
 pub struct Context {
@@ -207,10 +170,4 @@ fn plain(context: &Context, mode: Mode, done: &std::sync::atomic::AtomicBool) ->
         let _ = writeln!(io::stderr().lock(), "{}", view::plain_status(context));
     }
     Ok(())
-}
-
-pub fn phase(live: &Live, phase: Phase) {
-    if let Ok(mut state) = live.lock() {
-        state.phase = phase;
-    }
 }

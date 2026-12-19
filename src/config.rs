@@ -1,4 +1,7 @@
 pub mod admin_fields;
+mod paths;
+
+pub use paths::RuntimePaths;
 
 use std::fs;
 use std::path::Path;
@@ -973,4 +976,40 @@ impl ServerSettings {
 
 const fn default_post_delete_recovery_seconds() -> u64 {
     30
+}
+
+/// Validated settings paired with the effective paths for one invocation.
+/// Keep the serialized settings independent of CLI overrides and process state.
+pub(crate) struct Config {
+    pub paths: RuntimePaths,
+    pub settings: Settings,
+}
+
+impl Config {
+    pub(crate) fn load(
+        data_dir: Option<&Path>,
+        config_path: Option<std::path::PathBuf>,
+        check_only: bool,
+    ) -> anyhow::Result<Self> {
+        let mut paths = RuntimePaths::discover(data_dir)?;
+        if !check_only {
+            paths.ensure()?;
+        }
+        crate::runtime::check_restore_recovery(&paths)?;
+        if let Some(path) = config_path {
+            paths.settings_path = path;
+        }
+        if !check_only {
+            write_default_if_missing(&paths.settings_path)?;
+        }
+        let settings = Settings::load(&paths.settings_path)?;
+        settings.validate()?;
+        paths = paths
+            .with_tor_data_dir(&settings.tor.data_dir)
+            .with_backup_dir(&settings.backup.backup_dir);
+        if !check_only {
+            paths.ensure()?;
+        }
+        Ok(Self { paths, settings })
+    }
 }

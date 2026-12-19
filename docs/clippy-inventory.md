@@ -19,24 +19,22 @@ The router, profile route, settings page, and shared post-card renderer no longe
 
 ## Retained expectations
 
-The entries below are in the `rustpost` library and unit-test targets. Strict Clippy checks that each expectation is still fulfilled.
+The entries below are in the `rustpost` library and unit-test targets. Strict Clippy checks that each expectation is still fulfilled. The [server supervisor](../src/server/runtime.rs) and [onion forwarding worker](../src/server/runtime/listeners.rs) no longer require the original CLI length and argument exceptions.
 
 | Source span | Expectation and rationale |
 | --- | --- |
-| [src/cli.rs:563–566](../src/cli.rs#L563-L566) | `too_many_lines` for `serve_runtime`, which owns listeners and workers through shutdown. |
-| [src/cli.rs:864–867](../src/cli.rs#L864-L867) | `too_many_arguments` for explicit onion-forwarding worker ownership. |
 | [src/demo_seed.rs:265–268](../src/demo_seed.rs#L265-L268) | `too_many_lines` for ordered demo fixtures. |
-| [src/config.rs:514–517](../src/config.rs#L514-L517) | `too_many_lines` for the generated settings template. |
+| [src/config.rs:517–520](../src/config.rs#L517-L520) | `too_many_lines` for the generated settings template. |
 | [src/portability/apply.rs:7–10](../src/portability/apply.rs#L7-L10) | `too_many_lines` for the account import transaction. |
 | [src/portability/export.rs:206–209](../src/portability/export.rs#L206-L209) | `too_many_lines` for the account export snapshot. |
 | [src/portability/extract.rs:87–90](../src/portability/extract.rs#L87-L90), [493–496](../src/portability/extract.rs#L493-L496) | `too_many_lines` for the ordered archive extraction and media validation passes. |
 | [src/social/posting.rs:111–114](../src/social/posting.rs#L111-L114), [src/server/posting.rs:256–259](../src/server/posting.rs#L256-L259) | `too_many_lines` for the post transaction and ordered multipart parser. |
 | [src/backup/create.rs:17–20](../src/backup/create.rs#L17-L20) | Existing `too_many_lines` expectation for backup creation, untouched and out of scope. |
-| [src/server.rs:935–939](../src/server.rs#L935-L939) | `needless_raw_string_hashes` and `unnecessary_join` only for the excluded backup table renderer at [src/server/backups.rs:350–353](../src/server/backups.rs#L350-L353). |
+| [src/server.rs:941–945](../src/server.rs#L941-L945) | `needless_raw_string_hashes` and `unnecessary_join` only for the excluded backup table renderer at [src/server/backups.rs:350–353](../src/server/backups.rs#L350-L353). |
 | [src/lib.rs:11–14](../src/lib.rs#L11-L14) | `semicolon_if_nothing_returned` only on the excluded backup module for the scheduler branches at [src/backup/scheduler.rs:87–90](../src/backup/scheduler.rs#L87-L90). |
 | [src/render/layout.rs:28–31](../src/render/layout.rs#L28-L31) | `option_if_let_else` for the full signed-in/guest navigation branch. The existing branch order reads more clearly than two closures. |
 | [src/social.rs:356–359](../src/social.rs#L356-L359) | `similar_names` only in relationships. Directional names such as `follower_id` and `followed_id` deliberately match SQL column roles, as do the block and mute pairs. |
-| [src/config.rs:91–94](../src/config.rs#L91-L94), [124–127](../src/config.rs#L124-L127), [146–149](../src/config.rs#L146-L149) | `struct_excessive_bools` for account, post and media settings. Independent serialized options keep their existing types and keys. |
+| [src/config.rs:94–97](../src/config.rs#L94-L97), [127–130](../src/config.rs#L127-L130), [149–152](../src/config.rs#L149-L152) | `struct_excessive_bools` for account, post and media settings. Independent serialized options keep their existing types and keys. |
 | [src/admin.rs:406–409](../src/admin.rs#L406-L409), [src/auth.rs:42–45](../src/auth.rs#L42-L45), [src/server/settings.rs:32–35](../src/server/settings.rs#L32-L35), [src/social.rs:21–24](../src/social.rs#L21-L24), [264–267](../src/social.rs#L264-L267) | `struct_excessive_bools` for independent moderation, account, checkbox, viewer and relationship flags. A state enum would incorrectly imply that the flags are mutually exclusive. |
 
 The library allowances for `cargo_common_metadata` and `unused_async` were removed after successful strict Clippy checks without them. The manifest metadata is sufficient on the pin, and [the liveness endpoint](../src/server/health.rs#L5-L7) stays an async Axum handler. `uninlined_format_args` needed one dashboard template call corrected and no retained exception.

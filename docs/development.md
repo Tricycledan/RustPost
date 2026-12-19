@@ -25,7 +25,11 @@ RustPost uses SQLite and server-rendered HTML, CSS, and JavaScript. There is no 
 
 | Area | Main files |
 | --- | --- |
-| CLI and runtime paths | `src/cli.rs`, `src/runtime.rs` |
+| CLI and administrator prompts | `src/cli.rs`, `src/terminal/prompts.rs` |
+| Storage paths and runtime coordination | `src/config/paths.rs`, `src/runtime.rs` |
+| Startup, listeners, workers and shutdown | `src/server/runtime.rs`, `src/server/runtime/` |
+| Service status and HTTP readiness | `src/server/status.rs`, `src/server/health.rs` |
+| Application errors and HTTP responses | `src/error.rs`, `src/error/http.rs` |
 | HTTP routes | `src/server.rs`, `src/server/` |
 | Settings and editor fields | `src/config.rs`, `src/config/admin_fields.rs` |
 | Database and migrations | `src/db/` |

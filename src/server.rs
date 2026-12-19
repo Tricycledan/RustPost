@@ -20,19 +20,25 @@ use tower_http::trace::TraceLayer;
 use uuid::Uuid;
 
 use crate::auth::{self, CurrentUser};
+use crate::config::RuntimePaths;
 use crate::config::Settings;
 use crate::db::SqlitePool;
-use crate::errors::{AppError, AppResult, ComposerField};
+use crate::error::{AppError, ComposerField, Result as AppResult};
 use crate::ffmpeg::FfmpegStatus;
 use crate::registration_captcha::RegistrationCaptchaStore;
 use crate::render::small_form;
-use crate::runtime::RuntimePaths;
 use crate::{
     account, admin, backup, csrf, favicon, identity, instance, media, portability, rate_limit,
     render, social,
 };
 
+mod runtime;
+pub(crate) mod status;
 mod update_routes;
+
+pub(crate) use runtime::{
+    ServerOptions, migrate_database, run_server, shutdown_sender, wait_for_shutdown,
+};
 
 #[cfg(test)]
 mod csrf_regressions;

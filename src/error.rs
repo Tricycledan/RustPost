@@ -1,0 +1,66 @@
+//! Application failures and conversions. Startup errors use anyhow with context.
+
+mod http;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ComposerField {
+    ScheduledAt,
+    PollOptions,
+    PollClosesAt,
+}
+
+impl ComposerField {
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::ScheduledAt => "scheduled_at",
+            Self::PollOptions => "poll_options",
+            Self::PollClosesAt => "poll_closes_at",
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum AppError {
+    #[error("{0}")]
+    BadRequest(String),
+    #[error("{1}")]
+    InvalidComposerField(ComposerField, String),
+    #[error("authentication required")]
+    Unauthorized,
+    #[error("forbidden")]
+    Forbidden,
+    #[error("form security token expired or changed")]
+    Csrf,
+    #[error("request origin could not be verified")]
+    Origin,
+    #[error("server is busy")]
+    Busy,
+    #[error("{0}")]
+    PayloadTooLarge(String),
+    #[error("{0}")]
+    RateLimited(String),
+    #[error("not found")]
+    NotFound,
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error(transparent)]
+    Sqlite(#[from] rusqlite::Error),
+    #[error(transparent)]
+    Anyhow(anyhow::Error),
+}
+
+pub type Result<T> = std::result::Result<T, AppError>;
+pub use Result as AppResult;
+
+impl From<anyhow::Error> for AppError {
+    fn from(error: anyhow::Error) -> Self {
+        if error
+            .downcast_ref::<crate::auth::PasswordWorkBusy>()
+            .is_some()
+        {
+            Self::Busy
+        } else {
+            Self::Anyhow(error)
+        }
+    }
+}
