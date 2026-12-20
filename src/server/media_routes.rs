@@ -10,6 +10,7 @@ use axum::response::{Html, IntoResponse as _, Redirect, Response};
 use axum::routing::{get, post};
 
 use crate::errors::{AppError, AppResult};
+use crate::media::{MediaKind, jobs::conversion_requested};
 use crate::{media, render};
 
 use super::{
@@ -37,7 +38,7 @@ pub(super) async fn retry_media(
 ) -> AppResult<Response> {
     let user = require_active_user(&state, &headers).await?;
     validate_csrf(&state.pool, &headers, &form.csrf).await?;
-    media::jobs::retry(&state.pool, user.id, id)
+    media::jobs::retry(&state.pool, &state.settings, &state.ffmpeg, user.id, id)
         .await
         .map_err(bad)?;
     Ok(Redirect::to("/media/processing").into_response())
@@ -53,8 +54,8 @@ pub(super) async fn media_jobs(
         .ok_or(AppError::Unauthorized)?;
     let owner = user.id;
     let jobs=state.pool.call(move |conn| {
-        let mut statement=conn.prepare("SELECT m.id,m.original_filename,w.status,w.attempts,w.error FROM media m JOIN media_work w ON w.media_id=COALESCE(m.canonical_media_id,m.id) WHERE m.owner_user_id=? ORDER BY w.status='done',m.id DESC LIMIT 256")?;
-        Ok(statement.query_map([owner],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,i64>(3)?,r.get::<_,String>(4)?)))?.collect::<Result<Vec<_>,_>>()?)
+        let mut statement=conn.prepare("SELECT m.id,m.original_filename,w.status,w.attempts,w.error,m.media_kind FROM media m JOIN media_work w ON w.media_id=COALESCE(m.canonical_media_id,m.id) WHERE m.owner_user_id=? ORDER BY w.status='done',m.id DESC LIMIT 256")?;
+        Ok(statement.query_map([owner],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,i64>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?)))?.collect::<Result<Vec<_>,_>>()?)
     }).await?;
     let mut body = render::page_header(
         "Media processing",
@@ -81,8 +82,19 @@ pub(super) async fn media_jobs(
         "<p>Your uploaded bytes: {}. Active account quota: {quota}.</p>",
         backups::format_bytes(u64::try_from(used_bytes).map_err(bad)?)
     );
-    for (id, name, status, attempts, error) in jobs {
-        let retry = if status == "failed" && attempts < 9 {
+    let images = conversion_requested(&state.settings, &state.ffmpeg, MediaKind::Image);
+    let videos = conversion_requested(&state.settings, &state.ffmpeg, MediaKind::Video);
+    if !images {
+        body.push_str("<p>WebP conversion is off. Original images are retained.</p>");
+    }
+    if !videos {
+        body.push_str(
+            "<p>WebM conversion is off. Original videos are retained, including silent videos.</p>",
+        );
+    }
+    for (id, name, status, attempts, error, kind) in jobs {
+        let enabled = (images && kind == "image") || (videos && kind == "video");
+        let retry = if enabled && status == "failed" && attempts < 9 {
             format!(
                 r#"<form method="post" action="/media/{id}/retry"><input type="hidden" name="csrf" value="{}"><button>Retry conversion</button></form>"#,
                 esc(&csrf)

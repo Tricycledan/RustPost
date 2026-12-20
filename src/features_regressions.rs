@@ -86,6 +86,15 @@ fn unavailable() -> FfmpegStatus {
     }
 }
 
+fn available() -> FfmpegStatus {
+    FfmpegStatus {
+        available: true,
+        supports_webp: true,
+        supports_vp9: true,
+        ..unavailable()
+    }
+}
+
 #[tokio::test]
 async fn upgrades_old_releases_and_alpha_without_losing_content() -> anyhow::Result<()> {
     for version in [1, 2, 3, 4, 13] {
@@ -870,8 +879,17 @@ async fn original_media_survives_processing_restart_and_failure() -> anyhow::Res
             })
             .await?;
     }
-    assert!(media::jobs::retry(&f.pool, f.bob, missing).await.is_err());
-    media::jobs::retry(&f.pool, f.alice, missing).await?;
+    assert!(
+        media::jobs::retry(&f.pool, &f.settings, &available(), f.bob, missing)
+            .await
+            .is_err()
+    );
+    assert!(
+        media::jobs::retry(&f.pool, &f.settings, &unavailable(), f.alice, missing)
+            .await
+            .is_err()
+    );
+    media::jobs::retry(&f.pool, &f.settings, &available(), f.alice, missing).await?;
     assert_eq!(
         std::fs::read(f.paths.uploads_originals.join("original.png"))?,
         b"original bytes"
@@ -1195,7 +1213,11 @@ async fn interrupted_final_media_attempt_stays_bounded() -> anyhow::Result<()> {
     }).await?;
     media::jobs::recover(&f.pool).await?;
     assert!(!media::jobs::process_next(&f.pool, &f.settings, &f.paths, &unavailable()).await?);
-    assert!(media::jobs::retry(&f.pool, f.alice, id).await.is_err());
+    assert!(
+        media::jobs::retry(&f.pool, &f.settings, &available(), f.alice, id)
+            .await
+            .is_err()
+    );
     assert_eq!(
         std::fs::read(f.paths.uploads_originals.join("final-attempt.png"))?,
         b"original"
@@ -1217,8 +1239,12 @@ async fn shared_media_retry_uses_owned_alias_without_exposing_other_uploads() ->
         conn.execute("INSERT INTO media_work(media_id,status,attempts) VALUES(?,'failed',3)",[original])?;
         Ok(alias)
     }).await?;
-    assert!(media::jobs::retry(&f.pool, f.bob, original).await.is_err());
-    media::jobs::retry(&f.pool, f.bob, alias).await?;
+    assert!(
+        media::jobs::retry(&f.pool, &f.settings, &available(), f.bob, original)
+            .await
+            .is_err()
+    );
+    media::jobs::retry(&f.pool, &f.settings, &available(), f.bob, alias).await?;
     let state = f.pool.call(move |conn| Ok(conn.query_row("SELECT w.status,m.conversion_state FROM media_work w JOIN media m ON m.canonical_media_id=w.media_id WHERE m.id=?",[alias],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?)).await?;
     assert_eq!(state, ("queued".to_owned(), "queued".to_owned()));
     Ok(())

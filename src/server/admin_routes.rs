@@ -334,8 +334,9 @@ pub(super) async fn admin_health(
         .tor
         .bootstrap_status()
         .unwrap_or_else(|| "unavailable".to_owned());
+    let enabled = |kind| media::jobs::conversion_requested(&state.settings, &state.ffmpeg, kind);
     let body = format!(
-        r#"<section class="panel admin-card" data-testid="admin-card"><h1>Site health</h1><dl><dt>DB path</dt><dd>{}</dd><dt>DB schema version</dt><dd>{}</dd><dt>DB diagnostics</dt><dd>{}</dd><dt>Upload path</dt><dd>{}</dd><dt>Media path</dt><dd>{}</dd><dt>Logs path</dt><dd>{}</dd><dt>Backup path</dt><dd>{}</dd><dt>ffmpeg</dt><dd>{}</dd><dt>WebP support</dt><dd>{}</dd><dt>VP9 support</dt><dd>{}</dd><dt>Tor</dt><dd>{}</dd><dt>Tor enabled</dt><dd>{}</dd><dt>Tor service active</dt><dd>{}</dd><dt>Tor bootstrap</dt><dd>{}</dd><dt>Tor error</dt><dd>{}</dd><dt>Onion address</dt><dd>{}</dd><dt>Anonymous mode</dt><dd>{}</dd><dt>Registration</dt><dd>{}</dd></dl><h2>Recent media jobs</h2>{}</section>"#,
+        r#"<section class="panel admin-card" data-testid="admin-card"><h1>Site health</h1><dl><dt>DB path</dt><dd>{}</dd><dt>DB schema version</dt><dd>{}</dd><dt>DB diagnostics</dt><dd>{}</dd><dt>Upload path</dt><dd>{}</dd><dt>Media path</dt><dd>{}</dd><dt>Logs path</dt><dd>{}</dd><dt>Backup path</dt><dd>{}</dd><dt>FFmpeg</dt><dd>{}</dd><dt>WebP images and thumbnails</dt><dd>{}</dd><dt>WebM video (VP9 + Opus)</dt><dd>{}</dd><dt>Tor</dt><dd>{}</dd><dt>Tor enabled</dt><dd>{}</dd><dt>Tor service active</dt><dd>{}</dd><dt>Tor bootstrap</dt><dd>{}</dd><dt>Tor error</dt><dd>{}</dd><dt>Onion address</dt><dd>{}</dd><dt>Anonymous mode</dt><dd>{}</dd><dt>Registration</dt><dd>{}</dd></dl><h2>Recent media jobs</h2>{}</section>"#,
         html_escape::encode_text(&state.paths.database_path.display().to_string()),
         html_escape::encode_text(&schema_version),
         html_escape::encode_text(&schema_summary),
@@ -344,8 +345,16 @@ pub(super) async fn admin_health(
         html_escape::encode_text(&state.paths.logs_dir.display().to_string()),
         html_escape::encode_text(&state.paths.backups_dir.display().to_string()),
         html_escape::encode_text(&state.ffmpeg.summary()),
-        state.ffmpeg.supports_webp,
-        state.ffmpeg.supports_vp9,
+        if enabled(media::MediaKind::Image) {
+            "Enabled"
+        } else {
+            "Original images retained"
+        },
+        if enabled(media::MediaKind::Video) {
+            "Enabled"
+        } else {
+            "Original videos retained, including silent videos"
+        },
         html_escape::encode_text(&state.tor.summary()),
         state.tor.enabled(),
         state.tor.running(),

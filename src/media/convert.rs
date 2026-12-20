@@ -63,9 +63,9 @@ pub(super) async fn convert_or_original(
     media_kind: MediaKind,
     original_mime: &str,
 ) -> StoredVariant {
-    if ffmpeg.available {
+    if jobs::conversion_requested(settings, ffmpeg, media_kind) {
         match media_kind {
-            MediaKind::Image if settings.media.convert_images_to_webp && ffmpeg.supports_webp => {
+            MediaKind::Image => {
                 let out = match unique_media_path(&paths.uploads_images, basename, "webp") {
                     Ok(path) => path,
                     Err(error) => {
@@ -105,7 +105,7 @@ pub(super) async fn convert_or_original(
                     }
                 }
             }
-            MediaKind::Video if settings.media.convert_videos_to_webm && ffmpeg.supports_vp9 => {
+            MediaKind::Video => {
                 let out = match unique_media_path(&paths.uploads_videos, basename, "webm") {
                     Ok(path) => path,
                     Err(error) => {
@@ -145,7 +145,7 @@ pub(super) async fn convert_or_original(
                     }
                 }
             }
-            _ => {}
+            MediaKind::Markdown => {}
         }
     }
     original_fallback(original, paths, media_kind, original_mime, "original", "")

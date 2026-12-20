@@ -74,7 +74,7 @@ pub(super) async fn generate_profile_picture_thumbnail(
     if media_kind != MediaKind::Image.as_str() {
         return Ok(());
     }
-    if !settings.media.convert_images_to_webp || !ffmpeg.available || !ffmpeg.supports_webp {
+    if !jobs::conversion_requested(settings, ffmpeg, MediaKind::Image) {
         tracing::warn!(
             media_id,
             ffmpeg = %ffmpeg.summary(),

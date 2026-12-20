@@ -926,6 +926,99 @@ async fn poll_forms_accept_multiple_choices_and_enforce_csrf_and_close_time() ->
     Ok(())
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn missing_ffmpeg_encoders_keep_originals_and_prevent_retries() -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir()?;
+    let program = dir.path().join("ffmpeg");
+    std::fs::write(
+        &program,
+        r#"#!/bin/sh
+case "$1 $2" in
+  '-version ') echo 'ffmpeg fixture';;
+  '-hide_banner -encoders') echo 'Encoders:
+ V..... libwebp_anim
+ V..... libvpx-vp9
+ A..... opus';;
+  '-hide_banner -muxers') echo 'File formats:
+ E webp
+ E webm';;
+  *) touch "$0.called"; exit 1;;
+esac
+"#,
+    )?;
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700))?;
+    let mut settings = Settings::default();
+    settings.media.ffmpeg_path = program.to_string_lossy().into_owned();
+    let status = crate::ffmpeg::probe(&settings.media).await;
+    let f = Fixture::configured(settings, status).await?;
+    let token = f.session.csrf_token.as_bytes();
+    let video = b"\0\0\0\x14ftypisom\0\0\0\0isom";
+    let (body, headers) = super::multipart(&[
+        ("csrf", None, token),
+        ("text", None, b"original video"),
+        ("media", Some("clip.mp4"), video),
+    ]);
+    assert_eq!(f.request("POST", "/posts", &body, headers).await?.0, 303);
+    let picture = png()?;
+    let (body, headers) = super::multipart(&[
+        ("csrf", None, token),
+        ("display_name", None, b"Avatar"),
+        ("profile_picture", Some("avatar.png"), &picture),
+    ]);
+    assert_eq!(f.request("POST", "/settings", &body, headers).await?.0, 303);
+    assert_eq!(f.count("media_work").await?, 0);
+    assert_eq!(f.count("media_jobs").await?, 0);
+    let user = f.user_id;
+    let id = f
+        .state
+        .pool
+        .call(move |conn| {
+            conn.execute("UPDATE users SET is_admin=1 WHERE id=?", [user])?;
+            for (kind, bytes) in [("video", video.as_slice()), ("image", picture.as_slice())] {
+                let path: String = conn.query_row(
+                    "SELECT stored_path FROM media WHERE media_kind=? AND conversion_state='original'
+                     AND stored_path=original_path AND thumbnail_path IS NULL",
+                    [kind],
+                    |r| r.get(0),
+                )?;
+                assert_eq!(std::fs::read(path)?, bytes);
+            }
+            // A failed job left by a previous installation must not be requeued.
+            let id: i64 =
+                conn.query_row("SELECT id FROM media WHERE media_kind='video'", [], |r| {
+                    r.get(0)
+                })?;
+            conn.execute(
+                "INSERT INTO media_work(media_id,status,attempts) VALUES(?,'failed',3)",
+                [id],
+            )?;
+            Ok(id)
+        })
+        .await?;
+    let (code, health) = f.request("GET", "/admin/health", &[], "").await?;
+    assert_eq!(code, 200);
+    assert!(health.contains("Missing libwebp, libopus."));
+    assert!(health.contains("WebM video (VP9 + Opus)"));
+    let (code, page) = f.request("GET", "/media/processing", &[], "").await?;
+    assert_eq!(code, 200);
+    assert!(page.contains("Original videos are retained, including silent videos"));
+    assert!(!page.contains("Retry conversion"));
+    let fields = format!("csrf={}", f.session.csrf_token);
+    assert_eq!(
+        f.form(&format!("/media/{id}/retry"), &fields, "").await?.0,
+        400
+    );
+    let state = &f.state;
+    assert!(
+        !media::jobs::process_next(&state.pool, &state.settings, &state.paths, &state.ffmpeg)
+            .await?
+    );
+    assert!(!program.with_extension("called").exists());
+    Ok(())
+}
+
 #[tokio::test]
 async fn bounded_media_queue_rejects_cleanly_and_releases_upload_reservation() -> anyhow::Result<()>
 {

@@ -412,7 +412,7 @@ fn tor_status_value(settings: &config::Settings, tor_status: &tor::TorStatus) ->
 }
 
 fn ffmpeg_status_value(ffmpeg: &ffmpeg::FfmpegStatus) -> String {
-    if ffmpeg.available {
+    if ffmpeg.available && ffmpeg.error.is_none() {
         status_value(Status::Ok, &ffmpeg.summary())
     } else {
         status_value(Status::Warn, &ffmpeg.summary())

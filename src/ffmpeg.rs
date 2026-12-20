@@ -5,20 +5,25 @@ use std::time::Duration;
 use tokio::io::AsyncReadExt as _;
 use tokio::process::Command;
 use tokio::sync::Semaphore;
+use tokio::time::timeout;
+
+use crate::config::MediaSettings;
 
 /// Bound simultaneous CPU-heavy decoders and their aggregate memory use.
 static CONVERSIONS: Semaphore = Semaphore::const_new(2);
 const STDERR_LIMIT: usize = 64 * 1024;
 const STDOUT_LIMIT: usize = 256 * 1024;
-use tokio::time::timeout;
-
-use crate::config::MediaSettings;
+const WEBP_ENCODER: &str = "libwebp";
+const VP9_ENCODER: &str = "libvpx-vp9";
+const OPUS_ENCODER: &str = "libopus";
 
 #[derive(Debug, Clone)]
 pub struct FfmpegStatus {
     pub available: bool,
     pub version: String,
+    /// The `WebP` encoder and muxer needed by images and profile thumbnails are available.
     pub supports_webp: bool,
+    /// The `WebM` encoders and muxer are available, including Opus for any audio.
     pub supports_vp9: bool,
     pub error: Option<String>,
 }
@@ -26,17 +31,28 @@ pub struct FfmpegStatus {
 impl FfmpegStatus {
     #[must_use]
     pub fn summary(&self) -> String {
-        if self.available {
-            format!(
-                "available {}; webp={}; vp9={}",
-                self.version, self.supports_webp, self.supports_vp9
-            )
-        } else {
-            format!(
-                "unavailable: {}",
-                self.error.as_deref().unwrap_or("not found")
-            )
+        if !self.available {
+            return "FFmpeg unavailable. Original uploads retained.".to_owned();
         }
+        let mut summary = format!(
+            "{}. WebP images and thumbnails {}. WebM (VP9 + Opus) {}.",
+            self.version,
+            if self.supports_webp {
+                "supported"
+            } else {
+                "unavailable, original images retained"
+            },
+            if self.supports_vp9 {
+                "supported"
+            } else {
+                "unavailable, original videos retained"
+            },
+        );
+        if let Some(reason) = &self.error {
+            summary.push(' ');
+            summary.push_str(reason);
+        }
+        summary
     }
 }
 
@@ -69,22 +85,90 @@ pub async fn probe(settings: &MediaSettings) -> FfmpegStatus {
         };
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let version = stdout.lines().next().unwrap_or("ffmpeg").to_owned();
-    let encoders = run_ffmpeg(
-        &settings.ffmpeg_path,
-        &["-hide_banner".to_owned(), "-encoders".to_owned()],
+    let version = stdout
+        .lines()
+        .next()
+        .unwrap_or("ffmpeg")
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(120)
+        .collect();
+    let (encoders, muxers) = tokio::join!(
+        listing(&settings.ffmpeg_path, "-encoders"),
+        listing(&settings.ffmpeg_path, "-muxers"),
+    );
+    inspect(version, encoders.as_deref(), muxers.as_deref())
+}
+
+async fn listing(path: &str, option: &str) -> Option<String> {
+    let output = run_ffmpeg(
+        path,
+        &["-hide_banner".to_owned(), option.to_owned()],
         Duration::from_secs(10),
     )
-    .await;
-    let encoder_text = encoders
-        .ok()
-        .map_or_default(|out| String::from_utf8_lossy(&out.stdout).to_string());
+    .await
+    .ok()?;
+    // A full buffer may be a truncated prefix, even when the command succeeded.
+    if !output.status.success() || output.stdout.len() >= STDOUT_LIMIT {
+        return None;
+    }
+    String::from_utf8(output.stdout).ok()
+}
+
+fn inspect(version: String, encoders: Option<&str>, muxers: Option<&str>) -> FfmpegStatus {
+    // Decoder rows have the same flags as encoder rows. Check the heading too.
+    let encoders = encoders.filter(|text| text.trim_start().lines().next() == Some("Encoders:"));
+    let muxers = muxers.filter(|text| {
+        matches!(
+            text.trim_start().lines().next(),
+            Some("Formats:" | "File formats:" | "Muxers:")
+        )
+    });
+    let (Some(encoders), Some(muxers)) = (encoders, muxers) else {
+        return FfmpegStatus {
+            available: true,
+            version,
+            supports_webp: false,
+            supports_vp9: false,
+            error: Some("FFmpeg encoder or muxer inspection failed.".to_owned()),
+        };
+    };
+    let encoder = |kind: u8, name: &str| {
+        encoders.lines().any(|line| {
+            let mut fields = line.split_ascii_whitespace();
+            matches!(fields.next().map(str::as_bytes),
+                Some([first, b'.' | b'F', b'.' | b'S', b'.' | b'X', b'.' | b'B', b'.' | b'D']) if *first == kind)
+                && fields.next() == Some(name)
+        })
+    };
+    let muxer = |name: &str| {
+        muxers.lines().any(|line| {
+            let mut fields = line.split_ascii_whitespace();
+            matches!(fields.next(), Some("E" | "DE")) && fields.next() == Some(name)
+        })
+    };
+    let webp = encoder(b'V', WEBP_ENCODER);
+    let vp9 = encoder(b'V', VP9_ENCODER);
+    let opus = encoder(b'A', OPUS_ENCODER);
+    let image_muxer = muxer("webp");
+    let video_muxer = muxer("webm");
+    let missing = [
+        (webp, WEBP_ENCODER),
+        (image_muxer, "WebP muxer"),
+        (vp9, VP9_ENCODER),
+        (opus, OPUS_ENCODER),
+        (video_muxer, "WebM muxer"),
+    ]
+    .into_iter()
+    .filter_map(|(present, name)| (!present).then_some(name))
+    .collect::<Vec<_>>();
     FfmpegStatus {
         available: true,
         version,
-        supports_webp: encoder_text.contains("libwebp") || encoder_text.contains(" webp "),
-        supports_vp9: encoder_text.contains("libvpx-vp9") || encoder_text.contains(" vp9 "),
-        error: None,
+        supports_webp: webp && image_muxer,
+        // We don't probe each upload for audio. Never assume a video is silent.
+        supports_vp9: vp9 && opus && video_muxer,
+        error: (!missing.is_empty()).then(|| format!("Missing {}.", missing.join(", "))),
     }
 }
 
@@ -255,7 +339,7 @@ fn image_webp_args(settings: &MediaSettings, input: &Path, output: &Path) -> Vec
             "-map_metadata".to_owned(),
             "-1".to_owned(),
             "-c:v".to_owned(),
-            "libwebp".to_owned(),
+            WEBP_ENCODER.to_owned(),
             "-quality".to_owned(),
             settings.webp_quality.to_string(),
             "-fs".to_owned(),
@@ -284,7 +368,7 @@ fn image_webp_thumbnail_args(
             "-map_metadata".to_owned(),
             "-1".to_owned(),
             "-c:v".to_owned(),
-            "libwebp".to_owned(),
+            WEBP_ENCODER.to_owned(),
             "-quality".to_owned(),
             settings.webp_quality.to_string(),
             "-fs".to_owned(),
@@ -305,7 +389,7 @@ fn video_webm_args(settings: &MediaSettings, input: &Path, output: &Path) -> Vec
             "-map_metadata".to_owned(),
             "-1".to_owned(),
             "-c:v".to_owned(),
-            "libvpx-vp9".to_owned(),
+            VP9_ENCODER.to_owned(),
             "-pix_fmt".to_owned(),
             "yuv420p".to_owned(),
             "-colorspace".to_owned(),
@@ -321,7 +405,7 @@ fn video_webm_args(settings: &MediaSettings, input: &Path, output: &Path) -> Vec
             "-b:v".to_owned(),
             "0".to_owned(),
             "-c:a".to_owned(),
-            "libopus".to_owned(),
+            OPUS_ENCODER.to_owned(),
             "-fs".to_owned(),
             settings.max_video_size.to_string(),
             output.display().to_string(),
@@ -339,4 +423,105 @@ pub fn stderr_summary(stderr: &[u8]) -> String {
         .rev()
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ENCODERS: &str =
+        "Encoders:\n V....D libwebp WebP\n V....D libvpx-vp9 VP9\n A....D libopus Opus\n";
+    const MUXERS: &str = "Formats:\n  E webm WebM\n  E webp WebP\n";
+
+    #[test]
+    fn recipes_require_exact_encoders_and_muxers() {
+        use crate::media::{MediaKind, jobs::conversion_requested};
+        let mut settings = crate::config::Settings::default();
+        let status = inspect("ffmpeg fixture".into(), Some(ENCODERS), Some(MUXERS));
+        assert!(status.supports_webp && status.supports_vp9 && status.error.is_none());
+        assert!(conversion_requested(&settings, &status, MediaKind::Image));
+        assert!(conversion_requested(&settings, &status, MediaKind::Video));
+        assert!(!conversion_requested(
+            &settings,
+            &status,
+            MediaKind::Markdown
+        ));
+        for (name, lookalike, reason) in [
+            ("libwebp", "libwebp_anim libwebp webp", "libwebp"),
+            ("libvpx-vp9", "vp9_vaapi libvpx-vp9 vp9", "libvpx-vp9"),
+            ("A....D libopus", "A..X.D opus libopus", "libopus"),
+            ("E webm", "D webm\n E webm_chunk", "WebM muxer"),
+            ("E webp", "E image2 webp", "WebP muxer"),
+        ] {
+            let encoders = ENCODERS.replace(name, lookalike);
+            let muxers = MUXERS.replace(name, lookalike);
+            let status = inspect(String::new(), Some(&encoders), Some(&muxers));
+            let missing_webp = name.contains("webp");
+            assert_eq!(
+                conversion_requested(&settings, &status, MediaKind::Image),
+                !missing_webp
+            );
+            assert_eq!(
+                conversion_requested(&settings, &status, MediaKind::Video),
+                missing_webp
+            );
+            assert!(status.summary().contains(reason));
+            assert!(status.summary().contains("retained"));
+        }
+        settings.media.convert_videos_to_webm = false;
+        assert!(!conversion_requested(&settings, &status, MediaKind::Video));
+        let decoders = ENCODERS.replace("Encoders:", "Decoders:");
+        for (encoders, muxers) in [
+            (None, Some(MUXERS)),
+            (Some(ENCODERS), None),
+            (Some(decoders.as_str()), Some(MUXERS)),
+        ] {
+            let status = inspect("ffmpeg version 8".into(), encoders, muxers);
+            assert!(status.available && !status.supports_webp && !status.supports_vp9);
+            assert!(status.summary().contains("inspection failed"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_and_truncated_listings_never_enable_conversion() -> anyhow::Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir()?;
+        let program = dir.path().join("ffmpeg");
+        let mut settings = crate::config::Settings::default().media;
+        settings.ffmpeg_path = program.to_string_lossy().into_owned();
+        assert!(!probe(&settings).await.available);
+        for failure in ["exit 1", "dd if=/dev/zero bs=1024 count=257"] {
+            std::fs::write(
+                &program,
+                format!(
+                    r#"#!/bin/sh
+case "$1 $2" in
+  '-version ') echo 'ffmpeg fixture';;
+  '-hide_banner -encoders') echo '{ENCODERS}'; {failure};;
+  '-hide_banner -muxers') echo '{MUXERS}';;
+  *) exit 2;;
+esac
+"#
+                ),
+            )?;
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700))?;
+            let status = probe(&settings).await;
+            assert!(status.available && !status.supports_webp && !status.supports_vp9);
+            assert!(status.summary().contains("inspection failed"));
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stalled_ffmpeg_times_out() {
+        let result = run_ffmpeg(
+            "/bin/sh",
+            &["-c".into(), "exec sleep 30".into()],
+            Duration::from_millis(100),
+        )
+        .await;
+        assert!(matches!(result, Err(error) if error.to_string() == "ffmpeg timed out"));
+    }
 }
