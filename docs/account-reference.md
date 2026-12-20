@@ -168,10 +168,9 @@ instead of silently importing an incomplete post.
   `must_change_password`, `deletion_scheduled_at`, or `password_hash` are
   ignored; they can never synthesize privileged or restricted destination
   state.
-- Media bytes are copied into the destination uploads directories with new
-  unique names. If an identical canonical media file already exists on the
-  destination, the import records a duplicate row pointing at the existing
-  file instead of copying bytes again.
+- Newly copied media get random storage names. The original filename stays
+  with the importing account. Identical media reuse the destination's existing
+  file and URL, which can still contain a [descriptive legacy filename](operator-guide.md#media-and-ffmpeg).
 - Imports are blocked for non-administrators while maintenance mode is active
   and share the posting rate-limit budget. Accounts that are restricted to a
   forced password change or pending deletion cannot start an import at all, so

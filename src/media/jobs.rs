@@ -119,17 +119,11 @@ async fn process_claimed(
         };
         crate::storage_limits::check_available(pool, settings, paths, limit).await?;
     }
-    let basename = work
-        .original
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .ok_or_else(|| anyhow::anyhow!("invalid conversion source"))?;
     let mut stored = convert_or_original(
         settings,
         paths,
         ffmpeg,
         &work.original,
-        basename,
         work.kind,
         &work.mime,
     )

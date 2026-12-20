@@ -632,7 +632,7 @@ pub(super) fn validate_media_documents(
         validated.push(ValidatedMedia {
             id: document.id,
             original_filename: document.original_filename.clone(),
-            mime_type: document.mime_type.clone(),
+            mime_type: document.mime_type.to_ascii_lowercase(),
             media_kind: document.media_kind.clone(),
             byte_len: document.byte_len,
             alt_text: document.alt_text.clone(),

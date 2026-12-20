@@ -13,7 +13,6 @@ use crate::ffmpeg::FfmpegStatus;
 use crate::runtime::RuntimePaths;
 
 const PROFILE_PICTURE_THUMB_SIZE: u16 = 96;
-const HASH_PREFIX_LEN: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MediaKind {
@@ -192,10 +191,8 @@ mod deduplicate;
 use deduplicate::{try_insert_duplicate, try_insert_duplicate_after_canonical_conflict};
 mod storage;
 pub use storage::reject_path_tricks;
-use storage::{
-    has_parent_component, hash_file, hex_lower, public_upload_path, safe_extension,
-    safe_stored_media_path, stable_media_basename, unique_media_path,
-};
+pub(crate) use storage::{claim_media_path, public_upload_path};
+use storage::{has_parent_component, hash_file, hex_lower, safe_stored_media_path};
 mod profile;
 pub(crate) use profile::{
     ProfileMediaChange, apply_profile_media_changes, cleanup_replaced_profile_media,

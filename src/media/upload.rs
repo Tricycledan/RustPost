@@ -195,24 +195,19 @@ pub(super) async fn store_new_upload(
     context: &UploadContext<'_>,
     mut upload: PreparedUpload,
 ) -> anyhow::Result<PendingMedia> {
-    let ext = safe_extension(&upload.mime, upload.media_kind);
-    // A public duplicate must not disclose the name of a private draft.
-    let mut basename = if upload.media_kind == MediaKind::Markdown {
-        Uuid::new_v4().simple().to_string()
-    } else {
-        stable_media_basename(&upload.original_filename, &upload.original_sha256)
-    };
-    let original_path = unique_media_path(&context.paths.uploads_originals, &basename, ext)?;
+    let (original_path, _) = claim_media_path(
+        context.paths,
+        &context.paths.uploads_originals,
+        upload.media_kind,
+        &upload.mime,
+    )?;
     let original_cleanup = StagedUploadGuard::new(original_path.clone());
-    if let Some(stem) = original_path.file_stem().and_then(|stem| stem.to_str()) {
-        stem.clone_into(&mut basename);
-    }
     let original_public_path = public_upload_path(context.paths, &original_path)?;
     // Rename is a short metadata operation. Keep it synchronous so cancellation
     // cannot race a detached Tokio filesystem operation with guard cleanup.
     std::fs::rename(upload.staging.path(), &original_path)?;
     upload.staging.disarm();
-    let stored = initial_variant(context, &upload, &original_path, &basename).await;
+    let stored = initial_variant(context, &upload, &original_path).await;
     let normalized_sha256 = match hash_file(&stored.path).await {
         Ok(hash) => hash,
         Err(error) => {
@@ -481,29 +476,112 @@ async fn initial_variant(
     context: &UploadContext<'_>,
     upload: &PreparedUpload,
     original: &Path,
-    basename: &str,
 ) -> StoredVariant {
     if context.background
         && jobs::conversion_requested(context.settings, context.ffmpeg, upload.media_kind)
     {
-        convert::original_fallback(
-            original,
-            context.paths,
-            upload.media_kind,
-            &upload.mime,
-            "queued",
-            "",
-        )
+        convert::original_fallback(original, context.paths, &upload.mime, "queued", "")
     } else {
         convert_or_original(
             context.settings,
             context.paths,
             context.ffmpeg,
             original,
-            basename,
             upload.media_kind,
             &upload.mime,
         )
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancelling_after_rename_removes_the_unpublished_original() -> anyhow::Result<()> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()?;
+        runtime.block_on(async {
+            let dir = tempfile::tempdir()?;
+            let paths = RuntimePaths::from_data_dir(dir.path().join("instance"));
+            paths.ensure()?;
+            let pool = crate::db::connect(&paths.database_path).await?;
+            crate::db::migrate(&pool).await?;
+            let settings = Settings::default();
+            let ffmpeg = FfmpegStatus {
+                available: false,
+                version: String::new(),
+                supports_webp: false,
+                supports_vp9: false,
+                error: None,
+            };
+            let context = UploadContext {
+                pool: &pool,
+                settings: &settings,
+                paths: &paths,
+                ffmpeg: &ffmpeg,
+                background: true,
+            };
+            let staging = paths.staged_upload_path("source");
+            let bytes = b"\x89PNG\r\n\x1a\n";
+            std::fs::write(&staging, bytes)?;
+            let prepared = prepare_staged_upload(
+                &settings,
+                StagedUpload {
+                    reservation: crate::storage_limits::Reservation::new(
+                        &pool, &settings, &paths, None,
+                    )
+                    .await?,
+                    owner_user_id: None,
+                    original_filename: "cancel-marker.png".to_owned(),
+                    staging: StagedUploadGuard::new(staging.clone()),
+                    bytes: u64::try_from(bytes.len())?,
+                },
+            )
+            .await?;
+
+            // Hold the only filesystem worker. The first poll reserves and
+            // renames synchronously, then stops at the hash read before SQL.
+            let (release, wait) = tokio::sync::oneshot::channel::<()>();
+            let (started, ready) = tokio::sync::oneshot::channel();
+            let worker = tokio::task::spawn_blocking(move || {
+                let _ = started.send(());
+                let _ = wait.blocking_recv();
+            });
+            ready.await?;
+            let mut upload = Box::pin(store_new_upload(&context, prepared));
+            tokio::select! {
+                biased;
+                result = &mut upload => {
+                    result?;
+                    anyhow::bail!("upload completed before the filesystem worker resumed");
+                }
+                () = std::future::ready(()) => {}
+            }
+            assert!(!staging.try_exists()?);
+            let path = paths
+                .uploads_originals
+                .read_dir()?
+                .next()
+                .ok_or_else(|| anyhow::anyhow!("no claim"))??
+                .path();
+            assert_eq!(std::fs::read(&path)?, bytes);
+            drop(upload);
+            drop(release);
+            worker.await?;
+            assert!(!path.try_exists()?);
+            assert_eq!(paths.uploads_originals.read_dir()?.count(), 0);
+            pool.call(|conn| {
+                assert_eq!(
+                    conn.query_row("SELECT COUNT(*) FROM media", [], |r| r.get::<_, i64>(0))?,
+                    0
+                );
+                Ok(())
+            })
+            .await
+        })
     }
 }

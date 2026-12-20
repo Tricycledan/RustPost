@@ -4,6 +4,7 @@ use super::*;
 use anyhow::Context as _;
 use base64::Engine as _;
 
+mod media_names;
 mod post_settings;
 mod rate_limits;
 

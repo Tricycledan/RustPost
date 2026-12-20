@@ -82,10 +82,10 @@ pub(super) async fn generate_profile_picture_thumbnail(
         );
         return Ok(());
     }
-    let output = paths
-        .uploads_thumbs
-        .join(format!("{media_id}-profile.webp"));
+    let (output, _) =
+        claim_media_path(paths, &paths.uploads_thumbs, MediaKind::Image, "image/webp")?;
     let mut cleanup = StagedUploadGuard::new(output.clone());
+    let thumbnail_public_path = public_upload_path(paths, &output)?;
     match crate::ffmpeg::convert_image_to_webp_thumbnail(
         &settings.media,
         Path::new(&stored_path),
@@ -96,7 +96,6 @@ pub(super) async fn generate_profile_picture_thumbnail(
     {
         Ok(_) => {
             let thumbnail_path = output.to_string_lossy().to_string();
-            let thumbnail_public_path = format!("/uploads/thumbs/{media_id}-profile.webp");
             pool.call(move |conn| {
                 let changed = conn.execute(
                     "UPDATE media SET thumbnail_path = ?, thumbnail_public_path = ? WHERE id = ?",

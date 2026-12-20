@@ -157,7 +157,6 @@ const MEDIA_SNIFF_PREFIX_BYTES: usize = 512;
 /// Longest accepted media entry file name, in bytes. Longer names are rejected
 /// because they cannot be represented safely on common filesystems.
 const MAX_MEDIA_FILE_NAME_BYTES: usize = 255;
-const HASH_PREFIX_LEN: usize = 16;
 const COPY_BUFFER_BYTES: usize = 64 * 1024;
 const ALREADY_IMPORTED_MESSAGE: &str = "this archive has already been imported into this account";
 

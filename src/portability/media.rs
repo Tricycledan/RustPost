@@ -1,6 +1,7 @@
 //! Media for the portability subsystem.
 
 use super::*;
+use crate::media::{MediaKind, claim_media_path, public_upload_path};
 
 /// Rejects deleted and deletion-pending destination accounts.
 pub(super) async fn ensure_import_destination(
@@ -102,34 +103,23 @@ pub(super) async fn install_one_media(
             None,
         ));
     }
-    let directory = media_install_dir(paths, settings, &entry.media_kind, &entry.mime_type)?;
-    fs::create_dir_all(directory).with_context(|| {
-        format!(
-            "failed to create media upload directory {}",
-            directory.display()
-        )
-    })?;
-    let extension = import_media_extension(&entry.mime_type, &entry.media_kind)?;
-    let basename = if entry.media_kind == "markdown" {
-        Uuid::new_v4().simple().to_string()
-    } else {
-        import_media_basename(&entry.original_filename, &entry.sha256)
-    };
-    let target = claim_media_path(directory, &basename, extension)?;
+    let (directory, kind) =
+        media_install_dir(paths, settings, &entry.media_kind, &entry.mime_type)?;
+    let (target, file) = claim_media_path(paths, directory, kind, &entry.mime_type)?;
     let source = entry.staged_path.clone();
     let bytes = entry.byte_len;
     let archive_path = entry.archive_path.clone();
     let guard = TempOutputGuard::new(target);
     let cleanup = tokio::task::spawn_blocking(move || -> anyhow::Result<TempOutputGuard> {
         let _operation = crate::runtime::begin_temp_operation();
-        copy_media_bytes(&source, &guard.path, bytes)
+        copy_media_bytes(&source, file, bytes)
             .with_context(|| format!("failed to install imported media {archive_path}"))?;
         Ok(guard)
     })
     .await
     .context("media copy worker failed")??;
     let target = &cleanup.path;
-    let public_path = public_media_path(paths, target)?;
+    let public_path = public_upload_path(paths, target)?;
     Ok((
         MediaInstallDecision::Copied {
             stored_path: target.clone(),
@@ -176,169 +166,41 @@ pub(super) fn media_install_dir<'a>(
     settings: &Settings,
     media_kind: &str,
     mime_type: &str,
-) -> anyhow::Result<&'a Path> {
-    match media_kind {
-        "markdown" if mime_type == crate::media::markdown::MIME => Ok(&paths.uploads_originals),
-        "image" => {
-            if settings
-                .media
-                .allowed_image_mime_types
-                .iter()
-                .any(|allowed| allowed == mime_type)
-            {
-                Ok(&paths.uploads_images)
-            } else {
-                Ok(&paths.uploads_originals)
-            }
+) -> anyhow::Result<(&'a Path, MediaKind)> {
+    let (kind, allowed, directory) = match media_kind {
+        "markdown" if mime_type == crate::media::markdown::MIME => {
+            return Ok((&paths.uploads_originals, MediaKind::Markdown));
         }
-        "video" => {
-            if settings
-                .media
-                .allowed_video_mime_types
-                .iter()
-                .any(|allowed| allowed == mime_type)
-            {
-                Ok(&paths.uploads_videos)
-            } else {
-                Ok(&paths.uploads_originals)
-            }
-        }
+        "image" => (
+            MediaKind::Image,
+            &settings.media.allowed_image_mime_types,
+            &paths.uploads_images,
+        ),
+        "video" => (
+            MediaKind::Video,
+            &settings.media.allowed_video_mime_types,
+            &paths.uploads_videos,
+        ),
         _ => anyhow::bail!("media entry has an unsupported media kind"),
+    };
+    if allowed.iter().any(|allowed| allowed == mime_type) {
+        Ok((directory, kind))
+    } else {
+        Ok((&paths.uploads_originals, kind))
     }
 }
 
-pub(super) fn public_media_path(paths: &RuntimePaths, path: &Path) -> anyhow::Result<String> {
-    let filename = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| anyhow::anyhow!("installed media path has no file name"))?;
-    if path.starts_with(&paths.uploads_images) {
-        return Ok(format!("/uploads/images/{filename}"));
-    }
-    if path.starts_with(&paths.uploads_videos) {
-        return Ok(format!("/uploads/videos/{filename}"));
-    }
-    if path.starts_with(&paths.uploads_originals) {
-        return Ok(format!("/uploads/originals/{filename}"));
-    }
-    anyhow::bail!("installed media path is outside the upload directories")
-}
-
-/// Claims an unused destination file name with `create_new` so concurrent
-/// imports can never overwrite each other's files.
-pub(super) fn claim_media_path(
-    directory: &Path,
-    basename: &str,
-    extension: &str,
-) -> anyhow::Result<PathBuf> {
-    let fallback = directory.join(format!(
-        "{basename}-{}.{extension}",
-        Uuid::new_v4().simple()
-    ));
-    let candidates = [
-        directory.join(format!("{basename}.{extension}")),
-        fallback,
-        directory.join(format!(
-            "{basename}-{}.{extension}",
-            Uuid::new_v4().simple()
-        )),
-    ];
-    for candidate in candidates {
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
-            Ok(_claimed) => return Ok(candidate),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(error) => {
-                return Err(error).with_context(|| {
-                    format!("failed to create media file {}", candidate.display())
-                });
-            }
-        }
-    }
-    anyhow::bail!("failed to claim a unique file name for imported media")
-}
-
-pub(super) fn copy_media_bytes(source: &Path, target: &Path, expected: u64) -> anyhow::Result<()> {
+fn copy_media_bytes(source: &Path, mut target: File, expected: u64) -> anyhow::Result<()> {
     let mut source_file = File::open(source)
         .with_context(|| format!("failed to open staged media file {}", source.display()))?;
-    let mut target_file = OpenOptions::new()
-        .write(true)
-        .truncate(true)
-        .open(target)
-        .with_context(|| format!("failed to open media destination {}", target.display()))?;
-    let copied = io::copy(&mut source_file, &mut target_file)?;
-    target_file
+    let copied = io::copy(&mut source_file, &mut target)?;
+    target
         .sync_all()
-        .with_context(|| format!("failed to flush media destination {}", target.display()))?;
+        .context("failed to flush imported media")?;
     if copied != expected {
         anyhow::bail!("copied media size does not match the archive entry");
     }
     Ok(())
-}
-
-/// Mirrors `media::stable_media_basename` (private): sanitized original stem
-/// plus a short content-hash prefix.
-pub(super) fn import_media_basename(original_filename: &str, sha256: &str) -> String {
-    let stem = Path::new(original_filename)
-        .file_stem()
-        .and_then(|stem| stem.to_str())
-        .unwrap_or("upload");
-    let mut sanitized = String::with_capacity(stem.len().min(64) + 1 + HASH_PREFIX_LEN);
-    let mut last_was_separator = false;
-    for character in stem.chars().flat_map(char::to_lowercase) {
-        let next = if character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.') {
-            Some(character)
-        } else if character.is_ascii_whitespace() {
-            Some('-')
-        } else {
-            None
-        };
-        let Some(next) = next else {
-            continue;
-        };
-        if matches!(next, '-' | '_' | '.') {
-            if sanitized.is_empty() || last_was_separator {
-                continue;
-            }
-            last_was_separator = true;
-        } else {
-            last_was_separator = false;
-        }
-        sanitized.push(next);
-        if sanitized.len() >= 64 {
-            break;
-        }
-    }
-    while sanitized.ends_with(['-', '_', '.']) {
-        sanitized.pop();
-    }
-    if sanitized.is_empty() {
-        sanitized.push_str("upload");
-    }
-    let prefix_len = sha256.len().min(HASH_PREFIX_LEN);
-    format!("{}-{}", sanitized, &sha256[..prefix_len])
-}
-
-/// Mirrors `media::safe_extension` (private).
-pub(super) fn import_media_extension(
-    mime_type: &str,
-    media_kind: &str,
-) -> anyhow::Result<&'static str> {
-    match (media_kind, mime_type) {
-        ("markdown", crate::media::markdown::MIME) => Ok("md"),
-        ("image", "image/jpeg") => Ok("jpg"),
-        ("image", "image/png") => Ok("png"),
-        ("image", "image/gif") => Ok("gif"),
-        ("image", "image/webp") => Ok("webp"),
-        ("image", _) => Ok("img"),
-        ("video", "video/webm") => Ok("webm"),
-        ("video", "video/quicktime") => Ok("mov"),
-        ("video", _) => Ok("mp4"),
-        _ => anyhow::bail!("media entry has an unsupported media kind"),
-    }
 }
 
 pub(super) fn remove_files_best_effort(paths: &[PathBuf]) {
@@ -352,5 +214,71 @@ pub(super) fn remove_files_best_effort(paths: &[PathBuf]) {
                 "failed to remove imported media file during cleanup"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cancelled_import_releases_only_the_unpublished_claim() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let paths = RuntimePaths::from_data_dir(directory.path().join("instance"));
+        paths.ensure()?;
+        let pool = crate::db::connect(&paths.database_path).await?;
+        crate::db::migrate(&pool).await?;
+        let existing = paths.uploads_images.join("existing.png");
+        fs::write(&existing, b"existing")?;
+        let current = existing.to_string_lossy().into_owned();
+        pool.call(move |conn| {
+            conn.execute(
+                "INSERT INTO media(original_filename,stored_path,public_path,mime_type,media_kind,byte_len,original_sha256)
+                 VALUES('prior.png',?1,'/uploads/images/existing.png','image/png','image',8,?2)",
+                params![current, hex_lower(&Sha256::digest(b"existing"))],
+            )?;
+            Ok(())
+        }).await?;
+        let staged = paths.tmp_dir.join("import");
+        fs::write(&staged, b"new")?;
+        let entry = |id, bytes: &[u8]| ValidatedMedia {
+            id,
+            original_filename: "private-marker.png".to_owned(),
+            mime_type: "image/png".to_owned(),
+            media_kind: "image".to_owned(),
+            byte_len: bytes.len() as u64,
+            alt_text: String::new(),
+            is_nsfw: false,
+            sha256: hex_lower(&Sha256::digest(bytes)),
+            archive_path: format!("media/{id}.png"),
+            staged_path: staged.clone(),
+        };
+        let entries = [entry(1, b"existing"), entry(2, b"new")];
+        // Stop between file installation and transferring the guards to the DB worker.
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            let installed =
+                install_media_files(&pool, &paths, &Settings::default(), &entries).await?;
+            anyhow::ensure!(installed.cleanup.len() == 1, "unexpected claim count");
+            let claimed = installed.cleanup[0].path.clone();
+            sender
+                .send(claimed)
+                .map_err(|_| anyhow::anyhow!("cancelled before installation"))?;
+            std::future::pending::<()>().await;
+            drop(installed);
+            Ok::<_, anyhow::Error>(())
+        });
+        let claimed = receiver.await?;
+        assert_eq!(fs::read(&claimed)?, b"new");
+        assert_eq!(fs::read(&existing)?, b"existing");
+        task.abort();
+        let Err(cancelled) = task.await else {
+            anyhow::bail!("interrupted import unexpectedly finished");
+        };
+        assert!(cancelled.is_cancelled());
+        assert!(!claimed.try_exists()?);
+        assert_eq!(fs::read(existing)?, b"existing");
+        assert_eq!(fs::read(staged)?, b"new");
+        Ok(())
     }
 }

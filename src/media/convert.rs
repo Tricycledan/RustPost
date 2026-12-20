@@ -59,116 +59,56 @@ pub(super) async fn convert_or_original(
     paths: &RuntimePaths,
     ffmpeg: &FfmpegStatus,
     original: &Path,
-    basename: &str,
     media_kind: MediaKind,
     original_mime: &str,
 ) -> StoredVariant {
-    if jobs::conversion_requested(settings, ffmpeg, media_kind) {
-        match media_kind {
-            MediaKind::Image => {
-                let out = match unique_media_path(&paths.uploads_images, basename, "webp") {
-                    Ok(path) => path,
-                    Err(error) => {
-                        return original_fallback(
-                            original,
-                            paths,
-                            media_kind,
-                            original_mime,
-                            "fallback",
-                            &error.to_string(),
-                        );
-                    }
-                };
-                let cleanup = StagedUploadGuard::new(out.clone());
-                match crate::ffmpeg::convert_image_to_webp(&settings.media, original, &out).await {
-                    Ok(stderr) => {
-                        return StoredVariant {
-                            cleanup,
-                            public_path: public_upload_path(paths, &out)
-                                .unwrap_or_else(|_| format!("/uploads/images/{basename}.webp")),
-                            path: out,
-                            mime_type: "image/webp".to_owned(),
-                            state: "converted".to_owned(),
-                            stderr,
-                        };
-                    }
-                    Err(err) => {
-                        remove_partial_conversion(&out).await;
-                        return original_fallback(
-                            original,
-                            paths,
-                            media_kind,
-                            original_mime,
-                            "fallback",
-                            &err.to_string(),
-                        );
-                    }
-                }
-            }
-            MediaKind::Video => {
-                let out = match unique_media_path(&paths.uploads_videos, basename, "webm") {
-                    Ok(path) => path,
-                    Err(error) => {
-                        return original_fallback(
-                            original,
-                            paths,
-                            media_kind,
-                            original_mime,
-                            "fallback",
-                            &error.to_string(),
-                        );
-                    }
-                };
-                let cleanup = StagedUploadGuard::new(out.clone());
-                match crate::ffmpeg::convert_video_to_webm(&settings.media, original, &out).await {
-                    Ok(stderr) => {
-                        return StoredVariant {
-                            cleanup,
-                            public_path: public_upload_path(paths, &out)
-                                .unwrap_or_else(|_| format!("/uploads/videos/{basename}.webm")),
-                            path: out,
-                            mime_type: "video/webm".to_owned(),
-                            state: "converted".to_owned(),
-                            stderr,
-                        };
-                    }
-                    Err(err) => {
-                        remove_partial_conversion(&out).await;
-                        return original_fallback(
-                            original,
-                            paths,
-                            media_kind,
-                            original_mime,
-                            "fallback",
-                            &err.to_string(),
-                        );
-                    }
-                }
-            }
-            MediaKind::Markdown => {}
-        }
+    if !jobs::conversion_requested(settings, ffmpeg, media_kind) {
+        return original_fallback(original, paths, original_mime, "original", "");
     }
-    original_fallback(original, paths, media_kind, original_mime, "original", "")
+    match convert(settings, paths, original, media_kind).await {
+        Ok(variant) => variant,
+        Err(error) => original_fallback(
+            original,
+            paths,
+            original_mime,
+            "fallback",
+            &error.to_string(),
+        ),
+    }
 }
 
-/// Removes a partially written conversion output after an ffmpeg failure or
-/// timeout. Missing files are fine.
-pub(super) async fn remove_partial_conversion(path: &Path) {
-    if let Err(error) = tokio::fs::remove_file(path).await
-        && error.kind() != std::io::ErrorKind::NotFound
-    {
-        tracing::warn!(
-            path = %path.display(),
-            error = %error,
-            "failed to remove partial media conversion output"
-        );
-    }
+async fn convert(
+    settings: &Settings,
+    paths: &RuntimePaths,
+    original: &Path,
+    kind: MediaKind,
+) -> anyhow::Result<StoredVariant> {
+    let (directory, mime) = match kind {
+        MediaKind::Image => (&paths.uploads_images, "image/webp"),
+        MediaKind::Video => (&paths.uploads_videos, "video/webm"),
+        MediaKind::Markdown => anyhow::bail!("documents cannot be converted"),
+    };
+    let (path, _) = claim_media_path(paths, directory, kind, mime)?;
+    let cleanup = StagedUploadGuard::new(path.clone());
+    let public_path = public_upload_path(paths, &path)?;
+    let stderr = if kind == MediaKind::Image {
+        crate::ffmpeg::convert_image_to_webp(&settings.media, original, &path).await?
+    } else {
+        crate::ffmpeg::convert_video_to_webm(&settings.media, original, &path).await?
+    };
+    Ok(StoredVariant {
+        cleanup,
+        public_path,
+        path,
+        mime_type: mime.to_owned(),
+        state: "converted".to_owned(),
+        stderr,
+    })
 }
 
 pub(super) fn original_fallback(
     original: &Path,
     paths: &RuntimePaths,
-    _media_kind: MediaKind,
     mime: &str,
     state: &str,
     stderr: &str,
