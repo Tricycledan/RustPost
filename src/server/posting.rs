@@ -20,6 +20,14 @@ pub(super) fn routes() -> Router<Arc<AppState>> {
         .route("/posts/{id}/reply", post(reply_redirect))
 }
 
+enum Submission {
+    Draft(Response),
+    Published {
+        post_id: i64,
+        native_redirect: String,
+    },
+}
+
 pub(super) async fn create_post(
     State(state): State<Arc<AppState>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
@@ -46,7 +54,9 @@ pub(super) async fn create_post(
             Err(err) => return Err(err),
         };
     let outcome = if matches!(form.intent.as_str(), "draft" | "schedule") {
-        drafts_routes::save_new(&state, &headers, user.as_ref(), &form).await
+        drafts_routes::save_new(&state, &headers, user.as_ref(), &form)
+            .await
+            .map(Submission::Draft)
     } else if !form.retained_media.is_empty() || !matches!(form.intent.as_str(), "" | "publish") {
         Err(AppError::BadRequest("invalid posting action".to_owned()))
     } else {
@@ -54,11 +64,21 @@ pub(super) async fn create_post(
     };
     if outcome.is_err() {
         cleanup_post_uploads(&state, &form.media_ids).await;
-    }
-    if outcome.is_ok() {
+    } else {
         form.pending_uploads.commit();
     }
     match outcome {
+        Ok(Submission::Draft(response)) => Ok(response),
+        Ok(Submission::Published {
+            post_id,
+            native_redirect,
+        }) => {
+            if enhanced_request(&headers) {
+                Ok(enhanced_post_response(&state, &headers, user.as_ref(), post_id).await)
+            } else {
+                Ok(Redirect::to(&native_redirect).into_response())
+            }
+        }
         Err(AppError::InvalidComposerField(field, message)) if enhanced_request(&headers) => Ok((
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "field": field.name(), "message": message })),
@@ -70,7 +90,7 @@ pub(super) async fn create_post(
         Err(AppError::BadRequest(message)) if !enhanced_request(&headers) => {
             rejected_composer(&state, user.as_ref(), &form, None, &message).await
         }
-        result => result,
+        Err(error) => Err(error),
     }
 }
 
@@ -118,13 +138,13 @@ async fn rejected_composer(
         .into_response())
 }
 
-pub(super) async fn finish_post_create(
+async fn finish_post_create(
     state: &AppState,
     headers: &HeaderMap,
     addr: SocketAddr,
     user: Option<&CurrentUser>,
     form: &ParsedPostCreate,
-) -> AppResult<Response> {
+) -> AppResult<Submission> {
     let viewer_id = user.map(|u| u.id);
     if user.is_some() {
         validate_csrf(&state.pool, headers, &form.csrf_token).await?;
@@ -140,11 +160,10 @@ pub(super) async fn finish_post_create(
         .map_err(|e| AppError::BadRequest(e.to_string()))?
     {
         cleanup_unattached(state, &form.media_ids).await;
-        let redirect = format!("/posts/{post_id}");
-        if enhanced_request(headers) {
-            return enhanced_post_response(state, headers, user, post_id).await;
-        }
-        return Ok(Redirect::to(&redirect).into_response());
+        return Ok(Submission::Published {
+            post_id,
+            native_redirect: format!("/posts/{post_id}"),
+        });
     }
     if let Some(parent) = form.parent_post_id {
         ensure_parent_post_exists(&state.pool, parent).await?;
@@ -213,14 +232,14 @@ pub(super) async fn finish_post_create(
         }
     })?;
     cleanup_unattached(state, &form.media_ids).await;
-    let redirect = form.parent_post_id.map_or_else(
+    let native_redirect = form.parent_post_id.map_or_else(
         || format!("/home#post-{post_id}"),
         |_| format!("/posts/{post_id}#reply-{post_id}"),
     );
-    if enhanced_request(headers) {
-        return enhanced_post_response(state, headers, user, post_id).await;
-    }
-    Ok(Redirect::to(&redirect).into_response())
+    Ok(Submission::Published {
+        post_id,
+        native_redirect,
+    })
 }
 
 pub(super) async fn parse_post_create(
@@ -801,35 +820,47 @@ async fn enhanced_post_response(
     headers: &HeaderMap,
     user: Option<&CurrentUser>,
     post_id: i64,
-) -> AppResult<Response> {
+) -> Response {
+    let (parent_post_id, html) = match inline_post_card(state, headers, user, post_id).await {
+        Ok(card) => card,
+        Err(error) => {
+            tracing::warn!(post_id, %error, "post saved but inline card unavailable");
+            (None, String::new())
+        }
+    };
+    Json(PostCreateResponse {
+        kind: "post-created",
+        post_id,
+        parent_post_id,
+        redirect: format!("/posts/{post_id}"),
+        html,
+    })
+    .into_response()
+}
+
+async fn inline_post_card(
+    state: &AppState,
+    headers: &HeaderMap,
+    user: Option<&CurrentUser>,
+    post_id: i64,
+) -> AppResult<(Option<i64>, String)> {
     let viewer_id = user.map(|u| u.id);
     let posts = social::post_thread(&state.pool, viewer_id, post_id).await?;
     let post = posts
         .iter()
         .find(|post| post.id == post_id)
         .ok_or(AppError::NotFound)?;
-    Ok(Json(PostCreateResponse {
-        kind: "post-created",
-        post_id,
-        parent_post_id: post.parent_post_id,
-        redirect: format!("/posts/{post_id}"),
-        html: if post.parent_post_id.is_some() {
-            render::thread_post_card_with_controls(
-                post,
-                user,
-                form_csrf(state, headers).await?.as_deref(),
-                blur_nsfw_media(state, user),
-                state.settings.posts.post_edit_window_seconds,
-            )
-        } else {
-            render::post_card_with_controls(
-                post,
-                user,
-                form_csrf(state, headers).await?.as_deref(),
-                blur_nsfw_media(state, user),
-                state.settings.posts.post_edit_window_seconds,
-            )
-        },
-    })
-    .into_response())
+    let render_card = if post.parent_post_id.is_some() {
+        render::thread_post_card_with_controls
+    } else {
+        render::post_card_with_controls
+    };
+    let html = render_card(
+        post,
+        user,
+        form_csrf(state, headers).await?.as_deref(),
+        blur_nsfw_media(state, user),
+        state.settings.posts.post_edit_window_seconds,
+    );
+    Ok((post.parent_post_id, html))
 }

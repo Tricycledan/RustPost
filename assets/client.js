@@ -864,7 +864,7 @@ function showPublishedPost(form, data) {
   const view = form.closest(".primary-column");
   const query = new URLSearchParams(location.search);
   const paged = ["older", "newer", "before", "after"].some(key => query.has(key));
-  if (view && !paged && !document.getElementById(`post-${data.post_id}`)) {
+  if (data.html && view && !paged && !document.getElementById(`post-${data.post_id}`)) {
     let timeline = view.querySelector(".timeline");
     const empty = view.querySelector(".empty-state");
     if (!timeline && empty) {

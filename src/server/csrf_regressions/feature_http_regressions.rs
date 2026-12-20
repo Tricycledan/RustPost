@@ -440,6 +440,166 @@ async fn reshares_reject_ineligible_targets_and_notify_account_owners() -> anyho
 }
 
 #[tokio::test]
+async fn committed_post_survives_card_lookup_failures_and_replay() -> anyhow::Result<()> {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+    let f = Fixture::new(30, 1).await?;
+    let bytes = png()?;
+    let body = multipart(
+        &[
+            ("csrf", f.session.csrf_token.clone()),
+            ("text", "published once".into()),
+            ("post_key", "card-failure".into()),
+        ],
+        Some(&bytes),
+    );
+    let headers = format!("{MULTIPART}X-RustPost-Enhance: 1\r\n");
+    for fail_column in ["edited_at", "csrf_token_hash"] {
+        // Deny a real thread or form-token read only once presentation starts.
+        // Rejected-upload cleanup would then read the media deletion paths.
+        let (events, observed) = std::sync::mpsc::channel();
+        f.state
+            .pool
+            .call(move |conn| {
+                let mut presenting = false;
+                conn.authorizer(Some(move |ctx: AuthContext<'_>| {
+                    if let AuthAction::Read {
+                        table_name,
+                        column_name,
+                    } = ctx.action
+                    {
+                        presenting |= (table_name, column_name) == ("posts", "edited_at");
+                        if presenting && column_name == fail_column {
+                            let _ = events.send("failed card");
+                            return Authorization::Deny;
+                        }
+                        if presenting && (table_name, column_name) == ("media", "original_path") {
+                            let _ = events.send("cleanup");
+                        }
+                    }
+                    Authorization::Allow
+                }))?;
+                Ok(())
+            })
+            .await?;
+        let (status, response) = f.request("POST", "/posts", &body, &headers).await?;
+        f.state
+            .pool
+            .call(|conn| {
+                conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
+                Ok(())
+            })
+            .await?;
+        assert_eq!(status, 200);
+        assert_eq!(observed.try_iter().collect::<Vec<_>>(), ["failed card"]);
+        let (_, json) = response.split_once("\r\n\r\n").context("JSON body")?;
+        let saved: serde_json::Value = serde_json::from_str(json)?;
+        assert_eq!(saved["kind"], "post-created");
+        assert_eq!(saved["post_id"], 1);
+        assert_eq!(saved["redirect"], "/posts/1");
+        assert_eq!(saved["html"], "");
+        assert!(!json.contains("try again"));
+        let (code, page) = f.request("GET", "/posts/1", &[], "").await?;
+        assert_eq!(code, 200);
+        assert!(page.contains("published once"));
+        assert_eq!(f.quota().await?, 1);
+        for table in ["posts", "post_requests", "media", "post_media"] {
+            assert_eq!(f.count(table).await?, 1, "{table}");
+        }
+        let files = f.files()?;
+        assert_eq!(files.len(), 1);
+        assert_eq!(std::fs::read(&files[0])?, bytes);
+    }
+    // A retry must not synthesize a card from submitted text if access is gone.
+    social::delete_post(&f.state.pool, f.user_id, 1, false).await?;
+    let (status, replay) = f.request("POST", "/posts", &body, &headers).await?;
+    assert_eq!(status, 200);
+    assert!(replay.contains(r#""html":"""#));
+    assert!(!replay.contains("published once"));
+    assert_eq!(f.count("posts").await?, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn reply_rollback_and_lost_response_keep_request_key_semantics() -> anyhow::Result<()> {
+    let f = Fixture::new(30, 10).await?;
+    let pool = &f.state.pool;
+    let settings = &f.state.settings;
+    let owner = auth::register_user(pool, settings, "parent", PASSWORD, false).await?;
+    let parent = social::create_post(pool, settings, Some(owner), "parent", None, &[]).await?;
+    let body = multipart(
+        &[
+            ("csrf", f.session.csrf_token.clone()),
+            ("text", "reply once".into()),
+            ("parent_post_id", parent.to_string()),
+            ("post_key", "lost-reply".into()),
+        ],
+        Some(&png()?),
+    );
+    let headers = format!("{MULTIPART}X-RustPost-Enhance: 1\r\n");
+    pool.call(|conn| {
+        conn.execute_batch(
+            "CREATE TEMP TRIGGER reject_request BEFORE INSERT ON post_requests
+            BEGIN SELECT RAISE(ABORT, 'fixture rollback'); END;",
+        )?;
+        Ok(())
+    })
+    .await?;
+    let (status, rejected) = f.request("POST", "/posts", &body, &headers).await?;
+    assert_eq!(status, 400);
+    assert!(!rejected.contains("post-created"));
+    assert_eq!(f.count("posts").await?, 1);
+    for table in [
+        "post_requests",
+        "notifications",
+        "rate_limit_events",
+        "media",
+    ] {
+        assert_eq!(f.count(table).await?, 0, "{table}");
+    }
+    assert!(f.files()?.is_empty());
+    pool.call(|conn| {
+        conn.execute_batch("DROP TRIGGER reject_request")?;
+        Ok(())
+    })
+    .await?;
+
+    // Disconnect after the response starts, before receiving any JSON.
+    let mut socket = tokio::net::TcpStream::connect(f.address).await?;
+    let head = format!(
+        "POST /posts HTTP/1.0\r\nHost: {}\r\nCookie: rustpost_session={}\r\nContent-Length: {}\r\n{headers}\r\n",
+        f.address,
+        f.session.token,
+        body.len()
+    );
+    socket.write_all(head.as_bytes()).await?;
+    socket.write_all(&body).await?;
+    tokio::time::timeout(std::time::Duration::from_secs(20), socket.read_u8()).await??;
+    drop(socket);
+    let id = social::post_for_request(pool, &user_actor(f.user_id), "lost-reply")
+        .await?
+        .context("saved reply")?;
+    let (status, replay) = f.request("POST", "/posts", &body, &headers).await?;
+    assert_eq!(status, 200);
+    assert!(replay.contains(&format!(r#""parent_post_id":{parent}"#)));
+    assert!(replay.contains("reply once"));
+    let (status, native) = f.request("POST", "/posts", &body, MULTIPART).await?;
+    assert_eq!(status, 303);
+    assert!(native.contains(&format!("location: /posts/{id}")));
+    assert_eq!(f.count("posts").await?, 2);
+    for table in [
+        "post_requests",
+        "notifications",
+        "rate_limit_events",
+        "media",
+        "post_media",
+    ] {
+        assert_eq!(f.count(table).await?, 1, "{table}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn multipart_retries_preserve_committed_media_and_do_not_charge_again() -> anyhow::Result<()>
 {
     let f = Fixture::new(30, 1).await?;
