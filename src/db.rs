@@ -53,11 +53,14 @@ impl Db {
         snapshot_lease
             .try_lock_shared()
             .context("a backup snapshot is in progress")?;
+        let snapshot_lease = crate::runtime::FileLease::from_locked(snapshot_lease);
         let (result_tx, result_rx) = tokio::sync::oneshot::channel();
         self.sender
             .send(Box::new(move |conn| {
-                let _snapshot_lease = snapshot_lease;
-                let _ = result_tx.send(f(conn));
+                let outcome = f(conn);
+                // The receiver may immediately request an exclusive snapshot.
+                drop(snapshot_lease);
+                let _ = result_tx.send(outcome);
             }))
             .await
             .map_err(|_send_err| anyhow::anyhow!("database worker stopped"))?;
@@ -249,3 +252,6 @@ use schema::{
     RELEASE_V6_SCHEMA, REQUIRED_COLUMNS, REQUIRED_INDEXES, REQUIRED_TABLES, REQUIRED_TRIGGERS,
     USER_COLUMNS_ADDED_IN_V4, YOUTUBE_EMBEDS_SCHEMA,
 };
+
+#[cfg(test)]
+mod snapshot_tests;
