@@ -1,15 +1,14 @@
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
-use std::io::Write as _;
-use std::path::{Component, Path, PathBuf};
+use std::path::Path;
 
 use anyhow::Context as _;
 use rusqlite::{OptionalExtension as _, params};
-use uuid::Uuid;
 
 use crate::auth;
 use crate::config::Settings;
 use crate::db::SqlitePool;
+use crate::media::cleanup::{self, Batch, ManagedFiles, file_metadata};
 use crate::runtime::RuntimePaths;
 
 /// File-name prefix for durable pending-media-deletion journals.
@@ -73,9 +72,7 @@ pub async fn delete_account(
         return Err(DeleteAccountError::WrongPassword);
     }
 
-    let outcome = scrub_account_rows(pool, user_id, paths).await?;
-
-    let deleted_media_files = finish_media_cleanup(&outcome, user_id);
+    let deleted_media_files = scrub_account_rows(pool, user_id, paths).await?;
     Ok(AccountDeletionSummary {
         deleted_media_files,
     })
@@ -233,8 +230,8 @@ async fn finalize_due_deletion(
     let paths = paths.clone();
     let result = pool
         .call(move |conn| {
-            let result: Result<Option<ScrubOutcome>, DeleteAccountError> = (|| {
-                let tx = conn.transaction()?;
+            let result: Result<Option<usize>, DeleteAccountError> = (|| {
+                let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
                 let due = tx
                     .query_row(
                         "SELECT 1 FROM users WHERE id = ? AND is_deleted = 0 AND deletion_requested_at IS NOT NULL AND deletion_scheduled_at IS NOT NULL AND datetime(deletion_scheduled_at) <= CURRENT_TIMESTAMP",
@@ -247,32 +244,23 @@ async fn finalize_due_deletion(
                     tx.commit()?;
                     return Ok(None);
                 }
-                let outcome = scrub_account_rows_in_tx(&tx, user_id, &paths)?;
-                commit_scrub_transaction(tx, &outcome, user_id)?;
-                Ok(Some(outcome))
+                let batch = scrub_account_rows_in_tx(&tx, user_id, &paths)?;
+                tx.commit()?;
+                Ok(Some(batch.finish(conn, &paths)))
             })();
             Ok(result)
         })
         .await?;
     let result = result?;
-    let Some(outcome) = result else {
+    let Some(deleted_media_files) = result else {
         return Ok(false);
     };
-    let deleted_media_files = finish_media_cleanup(&outcome, user_id);
     tracing::info!(
         user_id,
         deleted_media_files,
         "finalized scheduled account deletion"
     );
     Ok(true)
-}
-
-#[derive(Debug, Clone)]
-struct AccountMedia {
-    id: i64,
-    original_path: Option<String>,
-    stored_path: String,
-    thumbnail_path: Option<String>,
 }
 
 /// Collects every normalized handle the account ever held so release
@@ -302,13 +290,10 @@ fn account_normalized_usernames_in_tx(
     Ok(usernames.into_iter().collect())
 }
 
-fn account_media_in_tx(
-    tx: &rusqlite::Transaction<'_>,
-    user_id: i64,
-) -> anyhow::Result<Vec<AccountMedia>> {
+fn account_media_in_tx(tx: &rusqlite::Transaction<'_>, user_id: i64) -> anyhow::Result<Vec<i64>> {
     let mut stmt = tx.prepare(
         r"
-            SELECT DISTINCT m.id, m.original_path, m.stored_path, m.thumbnail_path
+            SELECT m.id
             FROM media m
             WHERE m.owner_user_id = ?
                OR m.id IN (
@@ -320,14 +305,7 @@ fn account_media_in_tx(
             ",
     )?;
     let rows = stmt
-        .query_map(params![user_id, user_id], |row| {
-            Ok(AccountMedia {
-                id: row.get(0)?,
-                original_path: row.get(1)?,
-                stored_path: row.get(2)?,
-                thumbnail_path: row.get(3)?,
-            })
-        })?
+        .query_map(params![user_id, user_id], |row| row.get(0))?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(rows)
 }
@@ -336,14 +314,14 @@ async fn scrub_account_rows(
     pool: &SqlitePool,
     user_id: i64,
     paths: &RuntimePaths,
-) -> Result<ScrubOutcome, DeleteAccountError> {
+) -> Result<usize, DeleteAccountError> {
     let paths = paths.clone();
     pool.call(move |conn| {
-        let result: Result<ScrubOutcome, DeleteAccountError> = (|| {
+        let result: Result<usize, DeleteAccountError> = (|| {
             let tx = conn.transaction()?;
-            let outcome = scrub_account_rows_in_tx(&tx, user_id, &paths)?;
-            commit_scrub_transaction(tx, &outcome, user_id)?;
-            Ok(outcome)
+            let batch = scrub_account_rows_in_tx(&tx, user_id, &paths)?;
+            tx.commit()?;
+            Ok(batch.finish(conn, &paths))
         })();
         Ok(result)
     })
@@ -351,37 +329,11 @@ async fn scrub_account_rows(
     .map_err(|err| DeleteAccountError::Database(err.to_string()))?
 }
 
-/// Files whose database rows were removed, plus the durable journal that
-/// records them until every file is gone.
-struct ScrubOutcome {
-    media_files: BTreeSet<PathBuf>,
-    journal_path: PathBuf,
-}
-
-/// Commits a scrub transaction.
-///
-/// When the commit fails the database rolls back and the media rows still
-/// exist, so the just-written pending-deletion journal is discarded: recovery
-/// must never delete files that survived a rollback.
-fn commit_scrub_transaction(
-    tx: rusqlite::Transaction<'_>,
-    outcome: &ScrubOutcome,
-    user_id: i64,
-) -> Result<(), DeleteAccountError> {
-    if let Err(error) = tx.commit() {
-        remove_journal(&outcome.journal_path, user_id);
-        return Err(DeleteAccountError::Database(error.to_string()));
-    }
-    Ok(())
-}
-
 /// Scrubs every row owned by one account inside an existing transaction.
 ///
 /// Shared by the password-confirmed immediate deletion path and the scheduled
 /// finalization path. The caller commits; any error rolls the transaction back.
-/// Before returning, a pending-media-deletion journal is written and fsynced so
-/// a crash between the commit and the file removal leaves a durable record.
-/// A journal write failure aborts the scrub and rolls the transaction back.
+/// Cleanup intent commits atomically with removal of the last reference.
 ///
 /// Documented policy: permanent deletion releases the account's username
 /// reservations. Release tombstones are recorded in `instance_settings` before
@@ -392,29 +344,12 @@ fn scrub_account_rows_in_tx(
     tx: &rusqlite::Transaction<'_>,
     user_id: i64,
     paths: &RuntimePaths,
-) -> Result<ScrubOutcome, DeleteAccountError> {
+) -> Result<Batch, DeleteAccountError> {
     tx.execute(
                 "UPDATE users SET is_deleted = 1, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND is_deleted = 0",
                 [user_id],
             )?;
-    let media = account_media_in_tx(tx, user_id)?;
-    let mut media_paths = Vec::new();
-    for item in &media {
-        if let Some(original_path) = &item.original_path {
-            media_paths.push(original_path.clone());
-        }
-        media_paths.push(item.stored_path.clone());
-        if let Some(thumbnail_path) = &item.thumbnail_path {
-            media_paths.push(thumbnail_path.clone());
-        }
-    }
-    let mut safe_paths = Vec::new();
-    for path in &media_paths {
-        if let Some(safe_path) = safe_media_path(paths, path)? {
-            safe_paths.push((path.clone(), safe_path));
-        }
-    }
-    let media_ids = media.into_iter().map(|item| item.id).collect::<Vec<_>>();
+    let media_ids = account_media_in_tx(tx, user_id)?;
     tx.execute("DELETE FROM sessions WHERE user_id = ?", [user_id])?;
     tx.execute("DELETE FROM muted_words WHERE user_id = ?", [user_id])?;
     tx.execute(
@@ -464,277 +399,40 @@ fn scrub_account_rows_in_tx(
     tx.execute("DELETE FROM drafts WHERE user_id = ?", [user_id])?;
     tx.execute("DELETE FROM poll_votes WHERE user_id = ?", [user_id])?;
     tx.execute("DELETE FROM posts WHERE user_id = ?", [user_id])?;
-    for media_id in media_ids {
-        promote_canonical_references(tx, media_id)?;
-        tx.execute("DELETE FROM media_jobs WHERE media_id = ?", [media_id])?;
-        tx.execute("DELETE FROM media WHERE id = ?", [media_id])?;
-    }
-    let mut media_files = BTreeSet::new();
-    for (raw_path, safe_path) in safe_paths {
-        let remaining: i64 = tx.query_row(
-                    "SELECT COUNT(*) FROM media WHERE original_path = ? OR stored_path = ? OR thumbnail_path = ?",
-                    params![raw_path, raw_path, raw_path],
-                    |row| row.get(0),
-                )?;
-        if remaining == 0 {
-            media_files.insert(safe_path);
-        }
-    }
     tx.execute("DELETE FROM users WHERE id = ?", [user_id])?;
-    let journal_path = write_pending_media_deletion_journal(paths, user_id, &media_files)?;
-    Ok(ScrubOutcome {
-        media_files,
-        journal_path,
-    })
+    Ok(crate::media::remove_unreferenced(tx, paths, media_ids)?)
 }
 
-fn safe_media_path(
+/// Recover interrupted deletions using the active database, under the
+/// same snapshot lease as other database work.
+pub async fn recover_pending_media_deletions(
+    pool: &SqlitePool,
     paths: &RuntimePaths,
-    raw_path: &str,
-) -> Result<Option<PathBuf>, DeleteAccountError> {
-    if raw_path.trim().is_empty() {
-        return Ok(None);
-    }
-    let path = PathBuf::from(raw_path);
-    if !path.is_absolute() || has_parent_component(&path) {
-        return Err(DeleteAccountError::UnsafeMediaPath(raw_path.to_owned()));
-    }
-    let roots = allowed_media_roots(paths);
-    let raw_under_roots = roots.iter().any(|root| path.starts_with(root));
-    if path.exists() {
-        let canonical_path = path
-            .canonicalize()
-            .map_err(|err| DeleteAccountError::Database(err.to_string()))?;
-        let canonical_roots = roots
-            .iter()
-            .map(|root| root.canonicalize())
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|err| DeleteAccountError::Database(err.to_string()))?;
-        if !canonical_roots
-            .iter()
-            .any(|root| canonical_path.starts_with(root))
-        {
-            return Err(DeleteAccountError::UnsafeMediaPath(raw_path.to_owned()));
-        }
-        // A canonical path can legitimately live outside the configured roots
-        // when a root's ancestor is a symlink (for example macOS `/var` versus
-        // `/private/var`). Accept it only when the raw path is under a
-        // configured root or already expressed in canonical root form, so a
-        // path that merely resolves into the uploads from elsewhere is still
-        // rejected.
-        let raw_under_canonical_roots = canonical_roots.iter().any(|root| path.starts_with(root));
-        if !raw_under_roots && !raw_under_canonical_roots {
-            return Err(DeleteAccountError::UnsafeMediaPath(raw_path.to_owned()));
-        }
-        return Ok(Some(canonical_path));
-    }
-    if !raw_under_roots {
-        return Err(DeleteAccountError::UnsafeMediaPath(raw_path.to_owned()));
-    }
-    Ok(Some(path))
-}
-
-fn allowed_media_roots(paths: &RuntimePaths) -> [PathBuf; 4] {
-    [
-        paths.uploads_originals.clone(),
-        paths.uploads_images.clone(),
-        paths.uploads_videos.clone(),
-        paths.uploads_thumbs.clone(),
-    ]
-}
-
-fn has_parent_component(path: &Path) -> bool {
-    path.components()
-        .any(|component| matches!(component, Component::ParentDir))
-}
-
-fn promote_canonical_references(
-    tx: &rusqlite::Transaction<'_>,
-    media_id: i64,
-) -> anyhow::Result<()> {
-    let replacement: Option<i64> = tx
-        .query_row(
-            "SELECT id FROM media WHERE canonical_media_id = ? ORDER BY id ASC LIMIT 1",
-            [media_id],
-            |row| row.get(0),
-        )
-        .optional()?;
-    let Some(replacement) = replacement else {
-        return Ok(());
-    };
-    tx.execute(
-        "UPDATE media SET original_sha256 = '', normalized_sha256 = NULL WHERE id = ?",
-        [media_id],
-    )?;
-    tx.execute(
-        "UPDATE media SET canonical_media_id = NULL WHERE id = ?",
-        [replacement],
-    )?;
-    tx.execute(
-        "UPDATE media SET canonical_media_id = ? WHERE canonical_media_id = ?",
-        params![replacement, media_id],
-    )?;
-    tx.execute("UPDATE media_work SET media_id=?,status=CASE WHEN status='running' THEN CASE WHEN attempts<9 THEN 'queued' ELSE 'failed' END ELSE status END,lease_token='' WHERE media_id=?",params![replacement,media_id])?;
-    tx.execute(
-        "UPDATE media_jobs SET media_id=? WHERE media_id=?",
-        params![replacement, media_id],
-    )?;
-    tx.execute("UPDATE media SET conversion_state=(SELECT CASE WHEN status='queued' THEN 'queued' WHEN status='failed' THEN 'failed' ELSE conversion_state END FROM media_work WHERE media_id=?) WHERE id=? AND EXISTS(SELECT 1 FROM media_work WHERE media_id=?)",params![replacement,replacement,replacement])?;
-    Ok(())
-}
-
-/// Removes the files recorded by one scrub and disposes of its journal.
-///
-/// The journal is removed only when every file was removed or was already
-/// missing. Any failure keeps the journal so
-/// [`recover_pending_media_deletions`] can retry the cleanup after a restart.
-fn finish_media_cleanup(outcome: &ScrubOutcome, user_id: i64) -> usize {
-    let removal = remove_media_files(&outcome.media_files, user_id);
-    if removal.complete {
-        remove_journal(&outcome.journal_path, user_id);
-    } else {
-        tracing::warn!(
-            user_id,
-            journal = %outcome.journal_path.display(),
-            "media file removal incomplete; keeping pending media deletion journal for retry"
-        );
-    }
-    removal.deleted
-}
-
-struct MediaFileRemoval {
-    deleted: usize,
-    complete: bool,
-}
-
-fn remove_media_files(paths: &BTreeSet<PathBuf>, user_id: i64) -> MediaFileRemoval {
-    let mut deletion = MediaFileRemoval {
-        deleted: 0,
-        complete: true,
-    };
-    for path in paths {
-        match fs::remove_file(path) {
-            Ok(()) => deletion.deleted += 1,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                deletion.complete = false;
-                tracing::warn!(
-                    user_id,
-                    path = %path.display(),
-                    error = %error,
-                    "failed to remove media file after account database deletion"
-                );
-            }
-        }
-    }
-    deletion
-}
-
-fn remove_journal(journal_path: &Path, user_id: i64) {
-    match fs::remove_file(journal_path) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => {
-            tracing::warn!(
-                user_id,
-                journal = %journal_path.display(),
-                error = %error,
-                "failed to remove pending media deletion journal"
-            );
-        }
-    }
-}
-
-/// Writes and fsyncs a pending-media-deletion journal for one scrub.
-///
-/// The journal lives under `state/media-deletion/` and records the numeric
-/// owner id on the first line followed by one absolute media path per line.
-/// Only paths that already passed `safe_media_path` are written, so recovery
-/// can trust the validation and re-check it. Callers must roll the database
-/// transaction back when this fails.
-fn write_pending_media_deletion_journal(
-    paths: &RuntimePaths,
-    user_id: i64,
-    media_files: &BTreeSet<PathBuf>,
-) -> Result<PathBuf, DeleteAccountError> {
-    let journal_dir = paths.media_deletion_state_dir();
-    let journal_path = journal_dir.join(format!(
-        "{PENDING_MEDIA_DELETION_PREFIX}{user_id}-{}{PENDING_MEDIA_DELETION_SUFFIX}",
-        Uuid::new_v4().simple()
-    ));
-    if let Err(error) = write_journal_contents(&journal_path, user_id, media_files) {
-        let _ = fs::remove_file(&journal_path);
-        return Err(DeleteAccountError::Database(format!(
-            "failed to write pending media deletion journal {}: {error}",
-            journal_path.display()
-        )));
-    }
-    // The state hierarchy is created lazily. Flush its directory entries as
-    // well as the journal entry. Retain best-effort directory sync on platforms
-    // where opening directories for sync is not supported.
-    for directory in journal_dir.ancestors().take(3) {
-        if let Err(error) = sync_directory(directory) {
-            tracing::debug!(
-                dir = %directory.display(),
-                error = %error,
-                "failed to fsync directory after writing pending media deletion journal"
-            );
-        }
-    }
-    Ok(journal_path)
-}
-
-fn write_journal_contents(
-    journal_path: &Path,
-    user_id: i64,
-    media_files: &BTreeSet<PathBuf>,
-) -> anyhow::Result<()> {
-    if let Some(parent) = journal_path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let mut contents = format!("{user_id}\n");
-    for path in media_files {
-        let Some(raw) = path.to_str() else {
-            anyhow::bail!("media path is not valid UTF-8");
-        };
-        contents.push_str(raw);
-        contents.push('\n');
-    }
-    let mut file = fs::File::create(journal_path)?;
-    file.write_all(contents.as_bytes())?;
-    file.sync_all()?;
-    Ok(())
-}
-
-/// Fsyncs a directory so a newly created or removed journal survives a crash.
-fn sync_directory(path: &Path) -> std::io::Result<()> {
-    fs::File::open(path)?.sync_all()
-}
-
-/// Removes media files left behind by interrupted account deletions.
-///
-/// Scans the durable journal directory and the legacy [`RuntimePaths::tmp_dir`],
-/// at most `MAX_PENDING_MEDIA_DELETION_JOURNALS_PER_PASS` journals per call. Each recorded
-/// path is re-validated with `safe_media_path`; unsafe entries are skipped
-/// and logged, and malformed journals are retained for operator review. A
-/// journal is removed only when every recorded file was removed or was already
-/// missing. Returns the number of journals fully recovered.
-///
-/// Safe to call repeatedly, both at startup and from a periodic scheduler; a
-/// pass that loses a race with an in-flight finalization still converges on the
-/// same end state because removals are idempotent.
-pub async fn recover_pending_media_deletions(paths: &RuntimePaths) -> anyhow::Result<usize> {
+) -> anyhow::Result<usize> {
     let paths = paths.clone();
-    tokio::task::spawn_blocking(move || recover_pending_media_deletions_blocking(&paths))
+    pool.call(move |conn| recover_pending_media_deletions_blocking(conn, &paths))
         .await
-        .map_err(|error| anyhow::anyhow!("pending media deletion recovery task failed: {error}"))?
 }
 
-fn recover_pending_media_deletions_blocking(paths: &RuntimePaths) -> anyhow::Result<usize> {
+fn recover_pending_media_deletions_blocking(
+    conn: &mut rusqlite::Connection,
+    paths: &RuntimePaths,
+) -> anyhow::Result<usize> {
     let mut scans = VecDeque::new();
     let mut read_error = None;
     for dir in [&paths.media_deletion_state_dir(), &paths.tmp_dir] {
-        match fs::read_dir(dir) {
+        let entries = dir.canonicalize().and_then(|resolved| {
+            if resolved
+                != paths.data_dir.canonicalize()?.join(
+                    dir.strip_prefix(&paths.data_dir)
+                        .map_err(std::io::Error::other)?,
+                )
+            {
+                return Err(std::io::Error::other("redirected journal directory"));
+            }
+            fs::read_dir(dir)
+        });
+        match entries {
             Ok(entries) => scans.push_back(entries),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => {
@@ -749,7 +447,7 @@ fn recover_pending_media_deletions_blocking(paths: &RuntimePaths) -> anyhow::Res
     }
 
     let mut attempted = 0usize;
-    let mut recovered = 0usize;
+    let mut recovered = cleanup::recover(conn, paths)?;
     // Alternate locations so a backlog in either directory cannot crowd out
     // the other. Keep the existing cap shared across both locations.
     while let Some(mut entries) = scans.pop_front() {
@@ -775,7 +473,7 @@ fn recover_pending_media_deletions_blocking(paths: &RuntimePaths) -> anyhow::Res
             continue;
         }
         attempted += 1;
-        match recover_pending_media_deletion_journal(paths, &journal_path) {
+        match recover_pending_media_deletion_journal(conn, paths, &journal_path) {
             Ok(true) => recovered += 1,
             Ok(false) => {}
             Err(error) => {
@@ -797,160 +495,75 @@ fn is_pending_media_deletion_journal(path: &Path) -> bool {
     name.starts_with(PENDING_MEDIA_DELETION_PREFIX) && name.ends_with(PENDING_MEDIA_DELETION_SUFFIX)
 }
 
-/// Removes one journal's files and then the journal itself.
-///
-/// Returns `Ok(true)` when the journal was fully processed and removed, and
-/// `Ok(false)` when it was skipped or must be retained. Symlinked journal files
-/// are never read, and every recorded path is re-validated before removal.
+/// Legacy records have no commit marker. A surviving owner makes the
+/// entire record ambiguous, even if some paths are no longer referenced.
 fn recover_pending_media_deletion_journal(
+    conn: &mut rusqlite::Connection,
     paths: &RuntimePaths,
     journal_path: &Path,
 ) -> anyhow::Result<bool> {
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let files = ManagedFiles::new(&tx, paths)?;
     let metadata = fs::symlink_metadata(journal_path)?;
-    if !metadata.file_type().is_file() {
-        tracing::warn!(
-            journal = %journal_path.display(),
-            "ignoring pending media deletion journal that is not a regular file"
-        );
-        return Ok(false);
-    }
-    let contents = fs::read_to_string(journal_path)?;
-    let (user_id, media_files) = parse_pending_media_deletion_journal(paths, &contents)
-        .with_context(|| {
-            format!(
-                "malformed pending media deletion journal {}",
-                journal_path.display()
-            )
-        })?;
-    let mut deleted = 0usize;
-    let mut complete = true;
-    for path in &media_files {
-        match fs::remove_file(path) {
-            Ok(()) => deleted += 1,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                complete = false;
-                tracing::warn!(
-                    user_id,
-                    path = %path.display(),
-                    error = %error,
-                    "failed to remove media file from pending deletion journal"
-                );
-            }
-        }
-    }
-    if !complete {
-        return Ok(false);
-    }
-    match fs::remove_file(journal_path) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => {
-            return Err(error).with_context(|| {
-                format!(
-                    "failed to remove pending media deletion journal {}",
-                    journal_path.display()
-                )
-            });
-        }
-    }
-    tracing::info!(
-        user_id,
-        deleted,
-        journal = %journal_path.display(),
-        "recovered pending media deletion journal"
+    anyhow::ensure!(
+        metadata.is_file() && metadata.len() <= 8 * 1024 * 1024,
+        "invalid or oversized media deletion journal"
     );
-    Ok(true)
-}
-
-/// Parses a journal into its owner id and already-validated absolute paths.
-///
-/// The first line must be the numeric owner id; structurally malformed
-/// journals produce an error so the caller retains them. Individual unsafe
-/// path lines are skipped with a warning instead, and a path that cannot be
-/// validated because of a transient filesystem error also retains the journal.
-fn parse_pending_media_deletion_journal(
-    paths: &RuntimePaths,
-    contents: &str,
-) -> anyhow::Result<(i64, Vec<PathBuf>)> {
+    let contents = fs::read_to_string(journal_path)?;
+    anyhow::ensure!(
+        contents.ends_with('\n'),
+        "incomplete media deletion journal"
+    );
     let mut lines = contents.lines();
-    let Some(user_id_line) = lines.next() else {
-        anyhow::bail!("journal is empty");
-    };
-    let user_id = user_id_line
-        .trim()
-        .parse::<i64>()
-        .with_context(|| format!("journal user id line is not an integer: {user_id_line:?}"))?;
-    let mut media_files = Vec::new();
-    for line in lines {
-        let raw = line.trim();
-        if raw.is_empty() {
+    let user_id = lines.next().context("missing owner")?.parse::<i64>()?;
+    let name = journal_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .context("invalid journal name")?;
+    anyhow::ensure!(
+        user_id > 0 && name.starts_with(&format!("{PENDING_MEDIA_DELETION_PREFIX}{user_id}-")),
+        "invalid media deletion journal owner"
+    );
+    let ambiguous: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM users WHERE id=?1)
+             OR EXISTS(SELECT 1 FROM instance_settings WHERE key='media_cleanup_restored')",
+        [user_id],
+        |row| row.get(0),
+    )?;
+    if ambiguous {
+        return Ok(false);
+    }
+    // Validate the whole record before removing anything.
+    let mut candidates = BTreeMap::new();
+    for raw in lines {
+        let path = files.resolve(raw)?;
+        if let Some(file) = file_metadata(&path)? {
+            anyhow::ensure!(
+                file.modified()? <= metadata.modified()?,
+                "media file is newer than its legacy journal"
+            );
+            candidates.insert(path, cleanup::fingerprint(&file)?);
+        }
+    }
+    let live = files.live_keys(&tx, candidates.keys().map(std::path::PathBuf::as_path))?;
+    let mut complete = true;
+    for (path, expected) in candidates {
+        if live.contains(&files.key(&path)?) {
+            complete = false;
             continue;
         }
-        match safe_media_path(paths, raw) {
-            Ok(Some(path)) => media_files.push(path),
-            Ok(None) => {}
-            Err(DeleteAccountError::UnsafeMediaPath(path)) => {
-                tracing::warn!(
-                    path = %path,
-                    "skipping unsafe media path in pending deletion journal"
-                );
-            }
-            Err(error) => return Err(error.into()),
+        if let Err(error) = cleanup::unlink_matching(&path, &expected, |file| fs::remove_file(file))
+        {
+            complete = false;
+            tracing::warn!(user_id, path = %path.display(), %error, "could not remove journaled file");
         }
     }
-    Ok((user_id, media_files))
+    if complete {
+        fs::remove_file(journal_path)?;
+    }
+    tx.commit()?;
+    Ok(complete)
 }
 
 #[cfg(test)]
-mod journal_tests {
-    use super::*;
-
-    #[test]
-    fn a_failed_sqlite_commit_rolls_back_and_discards_the_new_journal() -> anyhow::Result<()> {
-        let data = tempfile::tempdir()?;
-        let paths = RuntimePaths::from_data_dir(data.path().join("instance"));
-        paths.ensure()?;
-        let original = paths.uploads_originals.join("keep.png");
-        fs::write(&original, b"disposable image bytes")?;
-        let mut conn = rusqlite::Connection::open_in_memory()?;
-        conn.execute_batch(
-            "PRAGMA foreign_keys=ON;
-             CREATE TABLE parent(id INTEGER PRIMARY KEY);
-             CREATE TABLE child(parent_id INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED);
-             INSERT INTO parent VALUES(1);
-             INSERT INTO child VALUES(1);",
-        )?;
-        let tx = conn.transaction()?;
-        tx.execute("DELETE FROM parent", [])?;
-        let media_files = BTreeSet::from([original.clone()]);
-        let journal_path = write_pending_media_deletion_journal(&paths, 1, &media_files)?;
-        assert_eq!(
-            journal_path.parent(),
-            Some(paths.media_deletion_state_dir().as_path()),
-        );
-        assert_eq!(
-            fs::read_to_string(&journal_path)?,
-            format!("1\n{}\n", original.display()),
-        );
-        assert_eq!(
-            fs::read_dir(&paths.tmp_dir)?.count(),
-            1,
-            "only upload staging"
-        );
-        let pending = ScrubOutcome {
-            media_files,
-            journal_path,
-        };
-        assert!(commit_scrub_transaction(tx, &pending, 1).is_err());
-        assert!(!pending.journal_path.exists());
-        assert_eq!(recover_pending_media_deletions_blocking(&paths)?, 0);
-        assert_eq!(fs::read(original)?, b"disposable image bytes");
-        assert_eq!(
-            conn.query_row("SELECT COUNT(*) FROM parent", [], |row| row
-                .get::<_, i64>(0))?,
-            1
-        );
-        Ok(())
-    }
-}
+mod interruption_tests;

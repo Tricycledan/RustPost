@@ -109,7 +109,7 @@ impl RuntimePaths {
         Ok(())
     }
 
-    /// Durable recovery records are separate from temporary upload staging.
+    /// Original durable journals remain readable here after the transition to `SQLite`.
     pub(crate) fn media_deletion_state_dir(&self) -> PathBuf {
         self.data_dir.join("state").join("media-deletion")
     }

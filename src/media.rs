@@ -202,8 +202,10 @@ pub(crate) use profile::{
 pub use profile::{
     clear_profile_media, save_banner_upload, save_profile_picture_upload, set_profile_media,
 };
+pub(crate) mod cleanup;
 mod delete;
 pub use delete::{delete_media, delete_post_media, validate_post_media_deletion};
+pub(crate) use delete::{detach_final_post, remove_unreferenced};
 mod convert;
 pub use convert::set_media_nsfw;
 use convert::{classify, convert_or_original, stderr_summary_for_db};

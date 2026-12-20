@@ -59,9 +59,13 @@ pub(super) const V5_ADDITIONS: &[&str] = &[
     "idx_recoverable_due",
 ];
 
+pub(super) const RELEASE_V6_SCHEMA: &str = include_str!("schema/release-v6.sql");
+pub(super) const V6_ADDITIONS: &[&str] = &["pending_media_cleanup"];
+
 pub(super) const BASELINE_SCHEMA: &str = include_str!("schema/baseline.sql");
 
 pub(super) const REQUIRED_TABLES: &[&str] = &[
+    "pending_media_cleanup",
     "drafts",
     "draft_media",
     "polls",
@@ -312,6 +316,38 @@ pub(super) const REQUIRED_TRIGGERS: &[RequiredTrigger] = &[
 ];
 
 pub(super) const REQUIRED_COLUMNS: &[RequiredColumn] = &[
+    RequiredColumn {
+        table: "pending_media_cleanup",
+        name: "path",
+        type_name: "TEXT",
+        not_null: true,
+        default_value: None,
+        primary_key_position: 1,
+    },
+    RequiredColumn {
+        table: "pending_media_cleanup",
+        name: "fingerprint",
+        type_name: "TEXT",
+        not_null: true,
+        default_value: None,
+        primary_key_position: 0,
+    },
+    RequiredColumn {
+        table: "pending_media_cleanup",
+        name: "attempts",
+        type_name: "INTEGER",
+        not_null: true,
+        default_value: Some("0"),
+        primary_key_position: 0,
+    },
+    RequiredColumn {
+        table: "pending_media_cleanup",
+        name: "last_error",
+        type_name: "TEXT",
+        not_null: true,
+        default_value: Some("''"),
+        primary_key_position: 0,
+    },
     RequiredColumn {
         table: "drafts",
         name: "id",

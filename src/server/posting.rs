@@ -640,16 +640,8 @@ pub(super) async fn delete_post(
         state.settings.posts.post_delete_recovery_seconds,
     )
     .await?;
-    match outcome {
-        DeleteOutcome::Recoverable => {
-            return Ok(Redirect::to("/settings/deleted-posts").into_response());
-        }
-        DeleteOutcome::Final => {
-            if let Err(error) = media::delete_post_media(&state.pool, &state.paths, id).await {
-                tracing::warn!(post_id = id, error = %error, "post deleted but media cleanup failed");
-            }
-        }
-        DeleteOutcome::Unchanged => {}
+    if outcome == DeleteOutcome::Recoverable {
+        return Ok(Redirect::to("/settings/deleted-posts").into_response());
     }
     let fallback = preview.parent_post_id.map_or_else(
         || "/home".to_owned(),

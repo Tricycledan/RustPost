@@ -588,9 +588,6 @@ pub(super) async fn admin_delete_post(
     validate_csrf(&state.pool, &headers, &form.csrf).await?;
     media::validate_post_media_deletion(&state.pool, &state.paths, id).await?;
     social::delete_post(&state.pool, user.id, id, true).await?;
-    if let Err(error) = media::delete_post_media(&state.pool, &state.paths, id).await {
-        tracing::warn!(post_id = id, error = %error, "post deleted but media cleanup failed");
-    }
     admin::audit(&state.pool, user.id, "delete_post", &format!("post:{id}")).await?;
     Ok(Redirect::to("/admin").into_response())
 }

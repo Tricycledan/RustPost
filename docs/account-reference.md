@@ -253,13 +253,11 @@ RustPost is non-federated and does not invent remote accounts.
   registers a released handle, the new profile is marked as a different
   account. This keeps the username-release policy while ensuring an old
   profile URL can never silently masquerade as the deleted account.
-- Finalization writes a durable pending-media-deletion journal before the
-  database transaction commits and removes files afterwards, deleting the
-  journal only when every file is gone. A crash between commit and file
-  removal is recovered from the journal at startup, so the process is
-  restart-safe and idempotent without depending on in-memory state.
-- Database/filesystem failures during finalization are logged, leave the
-  account intact for retry, and never leave a partially deleted account.
+- Finalization records unreferenced files in SQLite in the same transaction
+  that removes the account. A failed transaction leaves the account and files
+  intact. Once committed, a file error cannot undo the account deletion.
+  Startup and periodic maintenance retry [pending media cleanup](runtime-data.md#media-deletion-records-and-rollback)
+  after checking for new owners and changed files.
 
 ## Username changes and history (#34)
 

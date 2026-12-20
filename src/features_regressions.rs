@@ -97,7 +97,7 @@ fn available() -> FfmpegStatus {
 
 #[tokio::test]
 async fn upgrades_old_releases_and_alpha_without_losing_content() -> anyhow::Result<()> {
-    for version in [1, 2, 3, 4, 13] {
+    for version in [1, 2, 3, 4, 5, 13] {
         let directory = tempfile::tempdir()?;
         let paths = RuntimePaths::from_data_dir(directory.path().join("data"));
         paths.ensure()?;
@@ -108,6 +108,9 @@ async fn upgrades_old_releases_and_alpha_without_losing_content() -> anyhow::Res
             "INSERT INTO posts(user_id,text) VALUES(1,'legacy post survives')",
             [],
         )?;
+        if version == 5 {
+            conn.execute_batch(include_str!("db/schema/release-v5.sql"))?;
+        }
         if version < 4 || version == 13 {
             for table in [
                 "follow_requests",
@@ -1247,5 +1250,69 @@ async fn shared_media_retry_uses_owned_alias_without_exposing_other_uploads() ->
     media::jobs::retry(&f.pool, &f.settings, &available(), f.bob, alias).await?;
     let state = f.pool.call(move |conn| Ok(conn.query_row("SELECT w.status,m.conversion_state FROM media_work w JOIN media m ON m.canonical_media_id=w.media_id WHERE m.id=?",[alias],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?)).await?;
     assert_eq!(state, ("queued".to_owned(), "queued".to_owned()));
+    Ok(())
+}
+
+#[tokio::test]
+async fn final_deletion_and_expiry_keep_references_until_cleanup_is_durable() -> anyhow::Result<()>
+{
+    let f = Fixture::new().await?;
+    let image = f.attachment(f.alice, "final.png", b"still owned").await?;
+    let post =
+        social::create_post(&f.pool, &f.settings, Some(f.alice), "final", None, &[image]).await?;
+    f.pool
+        .call(|conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER refuse_cleanup BEFORE INSERT ON pending_media_cleanup
+             BEGIN SELECT RAISE(ABORT, 'injected intent failure'); END;",
+            )?;
+            Ok(())
+        })
+        .await?;
+    assert!(
+        social::recovery::delete(&f.pool, f.alice, post, false, 0)
+            .await
+            .is_err()
+    );
+    assert_eq!(f.view(post, None).await?.media[0].id, image);
+    assert!(social::recovery::delete(&f.pool, f.alice, post, false, 60).await?);
+    f.pool
+        .call(|conn| {
+            conn.execute(
+                "UPDATE recoverable_deletions SET expires_at=unixepoch()",
+                [],
+            )?;
+            Ok(())
+        })
+        .await?;
+    social::recovery::purge_due(&f.pool, &f.paths).await?;
+    for table in ["recoverable_deletions", "media", "post_media"] {
+        assert_eq!(f.count(table).await?, 1, "{table}");
+    }
+    let paths = f.paths.clone();
+    f.pool
+        .call(move |conn| {
+            conn.execute("DROP TRIGGER refuse_cleanup", [])?;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let _batch = media::detach_final_post(&tx, &paths, post)?;
+            tx.commit()?;
+            // Stop at the boundary before the immediate unlink.
+            Ok(())
+        })
+        .await?;
+    assert_eq!(f.count("recoverable_deletions").await?, 0);
+    assert_eq!(f.count("post_media").await?, 0);
+    assert_eq!(f.count("media").await?, 0);
+    assert_eq!(f.count("pending_media_cleanup").await?, 1);
+    let file = f.paths.uploads_originals.join("final.png");
+    assert_eq!(std::fs::read(&file)?, b"still owned");
+    let other = db::connect(&f.paths.database_path).await?;
+    let (a, b) = tokio::try_join!(
+        crate::account::recover_pending_media_deletions(&f.pool, &f.paths),
+        crate::account::recover_pending_media_deletions(&other, &f.paths),
+    )?;
+    assert_eq!(a + b, 1);
+    assert_eq!(f.count("pending_media_cleanup").await?, 0);
+    assert!(!file.exists());
     Ok(())
 }

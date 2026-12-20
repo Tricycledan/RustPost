@@ -149,12 +149,11 @@ pub fn spawn_maintenance_scheduler_observed(
             if !backup::operation_in_progress(&paths)
                 && let Ok(_lease) = crate::runtime::snapshot_lease(&paths, false)
             {
-                match crate::account::recover_pending_media_deletions(&paths).await {
+                match crate::account::recover_pending_media_deletions(&pool, &paths).await {
                     Ok(0) => {}
-                    Ok(recovered) => tracing::info!(
-                        recovered,
-                        "recovered interrupted account deletion media cleanup"
-                    ),
+                    Ok(recovered) => {
+                        tracing::info!(recovered, "recovered interrupted media cleanup")
+                    }
                     Err(error) => {
                         failed = true;
                         tracing::warn!(error = %error, "pending media deletion recovery failed");

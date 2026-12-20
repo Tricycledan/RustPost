@@ -12,7 +12,7 @@ Without options, RustPost uses `rustpost-data/` beside the executable. An absolu
 | `tor/cache/` | Arti cache, separate from identity state. `tor.data_dir` changes the relative Tor root for both paths. |
 | `assets/`, `logs/` | Instance assets such as the favicon, and operational logs. |
 | `tmp/`, `tmp/uploads/` | Scratch space and upload staging. Keep upload staging and the upload directories on the same filesystem for renames that publish files. |
-| `state/media-deletion/` | Durable account media-deletion journals, created on demand. Recovery also checks legacy journals directly under `tmp/`. |
+| `state/media-deletion/` | Legacy account media-deletion journals. Recovery also checks older journals directly under `tmp/`. |
 | `settings.toml` and root coordination locks | Settings and per-instance process coordination. Do not remove a lock to bypass a live owner. |
 
 Upload directories describe purpose, not an exclusive codec. The served prefixes remain `/uploads/originals/`, `/uploads/images/`, `/uploads/videos/`, and `/uploads/thumbs/`. Do not rename, split by codec, or restructure those directories or URLs. Tor state and the deletion journals are not served under those mounts.
@@ -27,6 +27,10 @@ Changing the absolute path of an existing instance needs an explicit migration t
 
 ## Media-deletion records and rollback
 
-A new scrub writes its journal under `state/media-deletion/` before committing the database transaction. Both journal locations are read during startup maintenance and subsequent passes. Existing journal names, file contents, upload paths and retry behavior are unchanged, and old journals are processed in place. Malformed journals and incomplete cleanup are retained for review.
+Schema 6 records each unreferenced file in `pending_media_cleanup` in the transaction that removes its last media row. Posts that can still be restored retain their attachments. Cleanup checks the live database, the managed path and the recorded file identity before unlinking. A new reference cancels the old intent. A missing file completes it.
 
-Before rolling back to a build that only scans `tmp/`, stop the instance. Drain pending journals successfully with a build that understands both paths, or, with the data root unchanged and the instance stopped, transfer pending journal files verbatim into `tmp/` without overwriting a file. Keep any conflicts or malformed records for review. Do not move other runtime files as part of this journal transition.
+Startup and periodic maintenance process up to 128 queued files per pass. Failed records retain their path, attempt count and last error. Automatic attempts stop at eight. Inspect the recorded error, ownership and file identity before resolving a retained record. A path alone is never permission to remove a file.
+
+Older accounts may have journals in `state/media-deletion/` or directly in `tmp/`. Recovery checks both locations in place. It keeps malformed, unsafe or ambiguous records for review and preserves files belonging to a surviving owner or media row. A full-site restore discards archived cleanup intents in the staged database and disables automatic replay of those legacy journals at the destination. New deletions on the restored site use the SQLite queue normally.
+
+To roll back, stop the instance and use a full-site backup from before the schema upgrade with its matching binary. Keep unresolved legacy journals separate from older binaries that could replay them without checking ownership.
