@@ -271,6 +271,175 @@ async fn browser_theme_has_a_legacy_default_without_saving_through_profile_setti
 }
 
 #[tokio::test]
+async fn anonymous_post_interactions_commit_once_and_only_notify_mentions() -> anyhow::Result<()> {
+    let mut settings = Settings::default();
+    settings.accounts.anonymous_mode_enabled = true;
+    let f = Fixture::with_settings(settings).await?;
+    let pool = &f.state.pool;
+    let reader = auth::register_user(pool, &f.state.settings, "reader", PASSWORD, false).await?;
+    let origin = format!("{MULTIPART}Origin: http://{}\r\n", f.address);
+    let csrf = format!("csrf={}", f.session.csrf_token);
+    let image = png()?;
+    for (key, media, headers, status) in [
+        ("plain", None, "", 303),
+        (
+            "image",
+            Some(image.as_slice()),
+            "X-RustPost-Enhance: 1\r\n",
+            200,
+        ),
+    ] {
+        let body = multipart(&[("text", key.into()), ("post_key", key.into())], media);
+        assert_eq!(
+            raw(&f, "POST", "/posts", None, &body, &origin).await?.0,
+            303
+        );
+        let id = social::post_for_request(pool, "anonymous", key)
+            .await?
+            .context("anonymous post")?;
+        let path = format!("/posts/{id}");
+        let (_, card) = f.request("GET", &path, &[], "").await?;
+        assert!(card.contains(&format!(
+            r#"action="{path}/repost" data-enhance="post-action""#
+        )));
+        assert!(card.contains(&format!(
+            r#"class="icon-button quote-fallback" href="{path}/quote""#
+        )));
+        let quote = format!("{path}/quote");
+        let (code, preview) = f.request("GET", &quote, &[], "").await?;
+        assert_eq!(code, 200);
+        assert!(preview.contains(r#"<span class="quote-author">Anonymous</span>"#));
+
+        let reply = multipart(
+            &[
+                ("csrf", f.session.csrf_token.clone()),
+                ("text", "reply to @reader @reader".into()),
+                ("parent_post_id", id.to_string()),
+                ("post_key", format!("reply-{key}")),
+            ],
+            None,
+        );
+        for _ in 0..2 {
+            assert_eq!(f.request("POST", "/posts", &reply, MULTIPART).await?.0, 303);
+            assert_eq!(
+                f.form(&quote, &format!("{csrf}&text=quote+%40reader"), "")
+                    .await?
+                    .0,
+                303
+            );
+        }
+        for (action, flag) in [("like", "liked"), ("repost", "reposted")] {
+            let (code, response) = f.form(&format!("{path}/{action}"), &csrf, headers).await?;
+            assert_eq!(code, status);
+            if code == 200 {
+                assert!(response.contains(&format!(r#""{flag}":true"#)));
+            }
+        }
+        let post = social::history::thread_page(pool, Some(f.user_id), id, None, None)
+            .await?
+            .context("published thread")?
+            .requested;
+        assert_eq!(post.user_id, None);
+        assert_eq!(post.media.len(), usize::from(media.is_some()));
+        assert_eq!(
+            (post.reply_count, post.like_count, post.repost_count),
+            (1, 1, 2)
+        );
+    }
+    assert_eq!(f.count("posts").await?, 6);
+    assert_eq!(f.count("notifications").await?, 4);
+    let mentions = social::notifications(pool, reader).await?;
+    assert_eq!(mentions.len(), 4);
+    assert!(
+        mentions
+            .iter()
+            .all(|n| n.kind == "mention" && n.actor_user_id == Some(f.user_id))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn reshares_reject_ineligible_targets_and_notify_account_owners() -> anyhow::Result<()> {
+    let f = Fixture::new(30, 10).await?;
+    let pool = &f.state.pool;
+    let settings = &f.state.settings;
+    let body = multipart(&[("text", "guest".into())], None);
+    let origin = format!("{MULTIPART}Origin: http://{}\r\n", f.address);
+    assert_eq!(
+        raw(&f, "POST", "/posts", None, &body, &origin).await?.0,
+        403
+    );
+    let owner = auth::register_user(pool, settings, "owner", PASSWORD, false).await?;
+    let own = social::create_post(pool, settings, Some(f.user_id), "self", None, &[]).await?;
+    let other = social::create_post(pool, settings, Some(owner), "other", None, &[]).await?;
+    let deleted = social::create_post(pool, settings, Some(owner), "deleted", None, &[]).await?;
+    social::delete_post(pool, owner, deleted, false).await?;
+    let csrf = format!("csrf={}", f.session.csrf_token);
+    let quote = format!("{csrf}&text=hello+%40owner");
+    for id in [own, deleted, 999, other] {
+        if id == other {
+            social::block(pool, owner, f.user_id).await?;
+        }
+        let path = format!("/posts/{id}");
+        let (_, page) = f.request("GET", &path, &[], "").await?;
+        assert!(!page.contains(&format!(r#"action="{path}/repost""#)));
+        assert!(!page.contains(&format!(r#"href="{path}/quote""#)));
+        assert_eq!(
+            f.request("GET", &format!("{path}/quote"), &[], "").await?.0,
+            404
+        );
+        assert_eq!(f.form(&format!("{path}/repost"), &csrf, "").await?.0, 400);
+        assert_eq!(f.form(&format!("{path}/quote"), &quote, "").await?.0, 400);
+        if id != own {
+            assert!(social::like(pool, f.user_id, id).await.is_err());
+            assert!(
+                social::create_post(pool, settings, Some(f.user_id), "reply", Some(id), &[])
+                    .await
+                    .is_err()
+            );
+        }
+    }
+    assert_eq!(f.count("posts").await?, 3);
+    assert_eq!(f.count("likes").await?, 0);
+    assert_eq!(f.count("reposts").await?, 0);
+    assert_eq!(f.count("notifications").await?, 0);
+    social::unblock(pool, owner, f.user_id).await?;
+    social::mute(pool, f.user_id, owner).await?;
+    assert!(
+        social::create_quote_post(pool, settings, f.user_id, other, "muted")
+            .await
+            .is_err()
+    );
+    social::unmute(pool, f.user_id, owner).await?;
+    let path = format!("/posts/{other}");
+    assert_eq!(
+        f.request("GET", &format!("{path}/quote"), &[], "").await?.0,
+        200
+    );
+    assert_eq!(f.form(&format!("{path}/quote"), &quote, "").await?.0, 303);
+    assert_eq!(f.form(&format!("{path}/repost"), &csrf, "").await?.0, 303);
+    social::like(pool, f.user_id, other).await?;
+    let actor = f.user_id;
+    let draft = pool
+        .call(move |conn| {
+            conn.execute(
+                "INSERT INTO drafts(user_id,text,parent_post_id,scheduled_at,status,client_key)
+                 VALUES(?,'reply @owner',?,unixepoch()-1,'scheduled','scheduled-reply')",
+                params![actor, other],
+            )?;
+            Ok(conn.last_insert_rowid())
+        })
+        .await?;
+    let reply = social::drafts::publish(pool, settings, draft).await?;
+    assert!(reply.is_some());
+    assert_eq!(social::drafts::publish(pool, settings, draft).await?, reply);
+    let notices = social::notifications(pool, owner).await?;
+    let kinds: Vec<_> = notices.iter().map(|n| n.kind.as_str()).collect();
+    assert_eq!(kinds, ["reply", "like", "repost", "quote"]);
+    Ok(())
+}
+
+#[tokio::test]
 async fn multipart_retries_preserve_committed_media_and_do_not_charge_again() -> anyhow::Result<()>
 {
     let f = Fixture::new(30, 1).await?;

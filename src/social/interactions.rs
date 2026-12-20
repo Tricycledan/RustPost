@@ -22,24 +22,13 @@ pub(super) fn clean_muted_word(term: &str) -> anyhow::Result<String> {
 pub async fn like(pool: &SqlitePool, user_id: i64, post_id: i64) -> anyhow::Result<()> {
     pool.call(move |conn| {
         let tx = conn.transaction()?;
-        ensure_post_interaction_accessible_tx(&tx, user_id, post_id)?;
-        let owner_exists = tx
-            .query_row(
-                "SELECT 1 FROM posts WHERE id = ? AND is_deleted = 0",
-                [post_id],
-                |_| Ok(()),
-            )
-            .optional()?
-            .is_some();
-        if !owner_exists {
-            anyhow::bail!("post not found");
-        }
+        let owner = ensure_post_interaction_accessible_tx(&tx, user_id, post_id)?;
         let changed = tx.execute(
             "INSERT OR IGNORE INTO likes (user_id, post_id) VALUES (?, ?)",
             params![user_id, post_id],
         )?;
         if changed > 0 {
-            notify_post_owner_tx(&tx, post_id, user_id, post_id, "like", "liked your post")?;
+            notify_post_owner_tx(&tx, owner, user_id, post_id, "like", "liked your post")?;
         }
         tx.commit()?;
         Ok(())
@@ -72,11 +61,13 @@ pub async fn bookmark(pool: &SqlitePool, user_id: i64, post_id: i64) -> anyhow::
     .await
 }
 
+/// A visible anonymous post has no account to notify. A missing or inaccessible
+/// post is an error, even when the caller only needs the owner for a notification.
 pub(super) fn ensure_post_interaction_accessible_tx(
     tx: &rusqlite::Transaction<'_>,
     user_id: i64,
     post_id: i64,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<i64>> {
     let owner = tx
         .query_row(
             r"
@@ -99,7 +90,7 @@ pub(super) fn ensure_post_interaction_accessible_tx(
     {
         anyhow::bail!("post not found");
     }
-    Ok(())
+    Ok(owner)
 }
 
 pub(super) fn blocks_exist_tx(

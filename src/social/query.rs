@@ -372,7 +372,7 @@ pub(super) fn enrich_posts(
             viewer_bookmarked: viewer_bookmarks.contains(&id),
             viewer_reposted: viewer_reposts.contains(&id),
             viewer_can_repost: viewer_id
-                .is_some_and(|user_id| !unavailable && row.user_id != Some(user_id)),
+                .is_some_and(|user_id| !unavailable && can_reshare(user_id, row.user_id)),
             pinned_by_author: row.pinned_by_author,
             original_unavailable: unavailable,
             reposted_by_user_id: row.repost_user_id,
@@ -574,55 +574,29 @@ pub(super) fn map_quote_preview_row(row: &Row<'_>) -> rusqlite::Result<QuotePrev
     })
 }
 
+pub(super) fn can_reshare(user_id: i64, owner: Option<i64>) -> bool {
+    owner != Some(user_id)
+}
+
 pub(super) fn ensure_quote_target_accessible_tx(
     tx: &rusqlite::Transaction<'_>,
     user_id: i64,
     post_id: i64,
-) -> anyhow::Result<()> {
-    let owner: Option<i64> = tx
-        .query_row(
-            r"
-            SELECT p.user_id
-            FROM posts p
-            JOIN users u ON u.id = p.user_id
-            WHERE p.id = ? AND p.is_deleted = 0
-              AND u.is_deleted = 0 AND u.is_suspended = 0
-            ",
-            [post_id],
-            |row| row.get(0),
-        )
-        .optional()?;
-    let Some(owner) = owner else {
-        anyhow::bail!("post not found");
-    };
-    if owner == user_id {
+) -> anyhow::Result<Option<i64>> {
+    let owner = ensure_post_interaction_accessible_tx(tx, user_id, post_id)?;
+    if !can_reshare(user_id, owner) {
         anyhow::bail!("cannot quote repost your own post");
     }
-    if user_relation_exists_tx(tx, "blocks", user_id, owner)?
-        || user_relation_exists_tx(tx, "mutes", user_id, owner)?
-        || user_relation_exists_tx(tx, "blocks", owner, user_id)?
+    if let Some(owner) = owner
+        && tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM mutes WHERE muter_id = ? AND muted_id = ?)",
+            params![user_id, owner],
+            |row| row.get::<_, bool>(0),
+        )?
     {
         anyhow::bail!("post not found");
     }
-    Ok(())
-}
-
-pub(super) fn user_relation_exists_tx(
-    tx: &rusqlite::Transaction<'_>,
-    table: &str,
-    left_id: i64,
-    right_id: i64,
-) -> anyhow::Result<bool> {
-    let (left_column, right_column) = match table {
-        "blocks" => ("blocker_id", "blocked_id"),
-        "mutes" => ("muter_id", "muted_id"),
-        _ => anyhow::bail!("unsupported relation table"),
-    };
-    let sql = format!("SELECT 1 FROM {table} WHERE {left_column} = ? AND {right_column} = ?");
-    Ok(tx
-        .query_row(&sql, params![left_id, right_id], |_| Ok(()))
-        .optional()?
-        .is_some())
+    Ok(owner)
 }
 
 pub(super) fn youtube_embeds_for_post_conn(
@@ -708,19 +682,12 @@ pub(super) fn replace_youtube_embeds_tx(
 
 pub(super) fn notify_post_owner_tx(
     tx: &rusqlite::Transaction<'_>,
-    owner_post_id: i64,
+    owner: Option<i64>,
     actor_id: i64,
     link_post_id: i64,
     kind: &str,
     message: &str,
-) -> anyhow::Result<Option<i64>> {
-    let owner: Option<i64> = tx
-        .query_row(
-            "SELECT user_id FROM posts WHERE id = ?",
-            [owner_post_id],
-            |row| row.get(0),
-        )
-        .optional()?;
+) -> anyhow::Result<()> {
     if let Some(owner) = owner
         && owner != actor_id
         && !is_blocked_tx(tx, owner, actor_id)?
@@ -728,7 +695,7 @@ pub(super) fn notify_post_owner_tx(
     {
         create_notification_tx(tx, owner, Some(actor_id), Some(link_post_id), kind, message)?;
     }
-    Ok(owner)
+    Ok(())
 }
 
 pub(super) fn likes_public_tx(

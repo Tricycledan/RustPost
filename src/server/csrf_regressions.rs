@@ -25,6 +25,10 @@ impl Fixture {
         settings.accounts.deletion_grace_period_days = grace_days;
         settings.accounts.max_archive_upload_bytes = 64 * 1024;
         settings.moderation.posts_per_minute = quota;
+        Self::with_settings(settings).await
+    }
+
+    async fn with_settings(settings: Settings) -> anyhow::Result<Self> {
         Self::configured(
             settings,
             FfmpegStatus {
