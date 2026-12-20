@@ -557,7 +557,7 @@ async fn reply_rollback_and_lost_response_keep_request_key_semantics() -> anyhow
     ] {
         assert_eq!(f.count(table).await?, 0, "{table}");
     }
-    assert!(f.files()?.is_empty());
+    assert_eq!(f.files()?, Vec::<std::path::PathBuf>::new());
     pool.call(|conn| {
         conn.execute_batch("DROP TRIGGER reject_request")?;
         Ok(())
