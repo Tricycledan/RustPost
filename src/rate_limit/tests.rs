@@ -174,9 +174,9 @@ async fn concurrent_admission_and_legacy_wrappers_share_one_decision() -> anyhow
         );
     }
     for invalid in [0, -1, window - 1, window + 1, i64::MAX] {
-        let error = check_and_record(&first, scope, "invalid", 10, invalid)
-            .await
-            .unwrap_err();
+        let Err(error) = check_and_record(&first, scope, "invalid", 10, invalid).await else {
+            anyhow::bail!("accepted an invalid window of {invalid} seconds");
+        };
         assert!(matches!(
             error.downcast_ref::<CheckFailure>(),
             Some(CheckFailure::InvalidWindow)
@@ -220,7 +220,9 @@ async fn inaccessible_store_and_ignored_writes_fail_closed() -> anyhow::Result<(
     let request = || Limit::new(Scope::Reply, "fixture".into(), 3);
     {
         let _exclusive = crate::runtime::snapshot_lease(&paths, true)?;
-        let error = request().check_and_record(&pool).await.unwrap_err();
+        let Err(error) = request().check_and_record(&pool).await else {
+            anyhow::bail!("admitted a request during an exclusive snapshot");
+        };
         assert!(matches!(
             error.downcast_ref::<CheckFailure>(),
             Some(CheckFailure::Unavailable)
@@ -234,7 +236,9 @@ async fn inaccessible_store_and_ignored_writes_fail_closed() -> anyhow::Result<(
         Ok(())
     })
     .await?;
-    let error = request().check_and_record(&pool).await.unwrap_err();
+    let Err(error) = request().check_and_record(&pool).await else {
+        anyhow::bail!("admitted a request without recording its event");
+    };
     assert!(matches!(
         error.downcast_ref::<CheckFailure>(),
         Some(CheckFailure::Unavailable)

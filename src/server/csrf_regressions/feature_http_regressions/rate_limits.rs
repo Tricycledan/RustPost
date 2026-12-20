@@ -54,9 +54,10 @@ async fn exhausted_budgets_and_unavailable_checks_have_distinct_responses() -> a
         assert!(response.contains("rate limit exceeded"));
     }
     assert_eq!(f.count("rate_limit_events").await?, 6);
-    let invalid = rate_limit::check_and_record(pool, Scope::Post, "fixture", 1, 0)
-        .await
-        .unwrap_err();
+    let Err(invalid) = rate_limit::check_and_record(pool, Scope::Post, "fixture", 1, 0).await
+    else {
+        anyhow::bail!("accepted an empty rate window");
+    };
     assert!(matches!(
         invalid.downcast_ref::<CheckFailure>(),
         Some(CheckFailure::InvalidWindow)
@@ -149,7 +150,9 @@ async fn rejected_event_writes_admit_no_content_and_retry_only_once() -> anyhow:
                 .await?,
         );
     }
-    let error = drafts::publish(pool, settings, draft).await.unwrap_err();
+    let Err(error) = drafts::publish(pool, settings, draft).await else {
+        anyhow::bail!("published despite an unavailable event store");
+    };
     assert!(matches!(
         error.downcast_ref::<CheckFailure>(),
         Some(CheckFailure::Unavailable)
