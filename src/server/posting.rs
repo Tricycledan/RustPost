@@ -173,28 +173,22 @@ async fn finish_post_create(
     if form.is_nsfw {
         media::set_media_nsfw(&state.pool, &form.media_ids, true).await?;
     }
-    let viewer_id = user.map(|user| user.id);
-    let (scope, actor, max_events, window_secs) = if viewer_id.is_none() {
-        (
+    let rate = match viewer_id {
+        None => rate_limit::Limit::new(
             rate_limit::Scope::AnonymousPost,
             ip_actor(addr),
             state.settings.moderation.anonymous_posts_per_ip_per_hour,
-            60 * 60,
-        )
-    } else if form.parent_post_id.is_some() {
-        (
+        ),
+        Some(id) if form.parent_post_id.is_some() => rate_limit::Limit::new(
             rate_limit::Scope::Reply,
-            user_actor(viewer_id.unwrap_or_default()),
+            user_actor(id),
             state.settings.moderation.replies_per_minute,
-            60,
-        )
-    } else {
-        (
+        ),
+        Some(id) => rate_limit::Limit::new(
             rate_limit::Scope::Post,
-            user_actor(viewer_id.unwrap_or_default()),
+            user_actor(id),
             state.settings.moderation.posts_per_minute,
-            60,
-        )
+        ),
     };
     let descriptions = form
         .media_ids
@@ -217,22 +211,11 @@ async fn finish_post_create(
         social::PostOptions {
             poll,
             request: Some((request_actor, request_key)),
-            rate: Some(rate_limit::Limit {
-                scope,
-                actor,
-                max_events,
-                window_secs,
-            }),
+            rate: Some(rate),
         },
     )
     .await
-    .map_err(|err| {
-        if err.is::<rate_limit::LimitExceeded>() {
-            AppError::RateLimited(err.to_string())
-        } else {
-            AppError::BadRequest(err.to_string())
-        }
-    })?;
+    .map_err(AppError::post_write)?;
     cleanup_unattached(state, &form.media_ids).await;
     let native_redirect = form.parent_post_id.map_or_else(
         || format!("/home#post-{post_id}"),
@@ -762,15 +745,15 @@ pub(super) async fn repost(
     // Keep the normal toggle budget. When creation is off, an existing
     // relationship can still be removed even if the budget is exhausted.
     match actions.require(PostAction::Repost) {
-        Ok(()) => rate_limit::check_and_record(
-            &state.pool,
-            rate_limit::Scope::Repost,
-            &user_actor(user.id),
-            state.settings.moderation.reposts_per_minute,
-            60,
-        )
-        .await
-        .map_err(|err| AppError::RateLimited(err.to_string()))?,
+        Ok(()) => {
+            rate_limit::Limit::new(
+                rate_limit::Scope::Repost,
+                user_actor(user.id),
+                state.settings.moderation.reposts_per_minute,
+            )
+            .check_and_record(&state.pool)
+            .await?;
+        }
         Err(err) if !existing => return Err(disabled_action(&headers, err)),
         Err(_) => {}
     }
@@ -841,15 +824,13 @@ pub(super) async fn quote_post(
         .actions()
         .require(PostAction::Quote)
         .map_err(|err| disabled_action(&headers, err))?;
-    rate_limit::check_and_record(
-        &state.pool,
+    rate_limit::Limit::new(
         rate_limit::Scope::Repost,
-        &user_actor(user.id),
+        user_actor(user.id),
         state.settings.moderation.reposts_per_minute,
-        60,
     )
-    .await
-    .map_err(|err| AppError::RateLimited(err.to_string()))?;
+    .check_and_record(&state.pool)
+    .await?;
     let outcome = social::create_quote_post(&state.pool, &state.settings, user.id, id, &form.text)
         .await
         .map_err(|err| AppError::BadRequest(err.to_string()))?;

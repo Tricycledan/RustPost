@@ -308,7 +308,7 @@ pub(super) async fn update(
     if form.intent == "publish" {
         let id = social::drafts::publish(&state.pool, &state.settings, id)
             .await
-            .map_err(bad)?
+            .map_err(AppError::post_write)?
             .ok_or_else(|| bad("draft was changed; reload to see its state"))?;
         return Ok(Redirect::to(&format!("/posts/{id}")).into_response());
     }

@@ -57,11 +57,30 @@ pub enum AppError {
 pub type Result<T> = std::result::Result<T, AppError>;
 pub use Result as AppResult;
 
+impl AppError {
+    /// Post writes also return correctable validation errors. Only admission
+    /// errors use the rate-limit response mapping.
+    pub(crate) fn post_write(error: anyhow::Error) -> Self {
+        if error.is::<crate::rate_limit::LimitExceeded>()
+            || error.is::<crate::rate_limit::CheckFailure>()
+        {
+            error.into()
+        } else {
+            Self::BadRequest(error.to_string())
+        }
+    }
+}
+
 impl From<anyhow::Error> for AppError {
     fn from(error: anyhow::Error) -> Self {
-        if error
-            .downcast_ref::<crate::auth::PasswordWorkBusy>()
-            .is_some()
+        use crate::rate_limit::{CheckFailure, LimitExceeded};
+        if error.is::<LimitExceeded>() {
+            Self::RateLimited(LimitExceeded.to_string())
+        } else if error.is::<crate::auth::PasswordWorkBusy>()
+            || matches!(
+                error.downcast_ref::<CheckFailure>(),
+                Some(CheckFailure::Unavailable)
+            )
         {
             Self::Busy
         } else {

@@ -133,8 +133,6 @@ pub fn spawn_maintenance_scheduler_observed(
 ) -> tokio::task::JoinHandle<()> {
     use crate::console::operations::TaskState;
     tokio::spawn(async move {
-        // The longest configured rate-limit window is one hour; keep two hours.
-        const RATE_LIMIT_RETENTION_SECS: i64 = 2 * 60 * 60;
         const MAINTENANCE_INTERVAL: std::time::Duration = std::time::Duration::from_mins(30);
         loop {
             if *shutdown_rx.borrow() {
@@ -178,9 +176,7 @@ pub fn spawn_maintenance_scheduler_observed(
                         tracing::warn!(error = %error, "temp cleanup worker failed");
                     }
                 }
-                if let Err(error) =
-                    crate::rate_limit::prune_old(&pool, RATE_LIMIT_RETENTION_SECS).await
-                {
+                if let Err(error) = crate::rate_limit::prune_expired(&pool).await {
                     failed = true;
                     tracing::warn!(error = %error, "rate limit event pruning failed");
                 }

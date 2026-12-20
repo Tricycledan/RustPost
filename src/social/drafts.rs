@@ -1,6 +1,7 @@
 //! Private, revision-checked drafts and atomic scheduled publication.
 
 use super::*;
+use crate::rate_limit::{CheckFailure, Limit, LimitExceeded, Scope};
 
 #[derive(Debug, Clone, Default)]
 pub struct DraftInput {
@@ -216,11 +217,25 @@ pub async fn publish(
         let mut statement=tx.prepare("SELECT media_id FROM draft_media WHERE draft_id=? ORDER BY position")?;
         let media_ids=statement.query_map([id],|r|r.get(0))?.collect::<Result<Vec<_>,_>>()?;
         drop(statement);
+        let (scope, budget) = if parent_post_id.is_some() {
+            (Scope::Reply, settings.moderation.replies_per_minute)
+        } else {
+            (Scope::Post, settings.moderation.posts_per_minute)
+        };
         tx.execute_batch("SAVEPOINT scheduled_publication")?;
         let result=(|| {
             settings.posts.actions().check_reply(parent_post_id)?;
             let poll_spec=polls::PollSpec::parse(&options,multiple,closes)?;
-            let input=posting::PostInput {user_id:Some(user_id),youtube_embeds:crate::youtube::embeds_for_text(&text),text,parent_post_id,media_ids,poll:poll_spec,request:None,rate:Some(crate::rate_limit::Limit{scope:if parent_post_id.is_some(){crate::rate_limit::Scope::Reply}else{crate::rate_limit::Scope::Post},actor:format!("user:{user_id}"),max_events:if parent_post_id.is_some(){settings.moderation.replies_per_minute}else{settings.moderation.posts_per_minute},window_secs:60})};
+            let input = posting::PostInput {
+                user_id: Some(user_id),
+                youtube_embeds: crate::youtube::embeds_for_text(&text),
+                text,
+                parent_post_id,
+                media_ids,
+                poll: poll_spec,
+                request: None,
+                rate: Some(Limit::new(scope, format!("user:{user_id}"), budget)),
+            };
             posting::insert_post_tx(&tx,&settings,&input)
         })();
         match result {
@@ -231,9 +246,13 @@ pub async fn publish(
                 tx.commit()?; Ok(Some(post_id))
             }
             Err(error)=>{
+                // A failed store check leaves the schedule intact for a later pass.
+                if error.is::<CheckFailure>() {
+                    return Err(error);
+                }
                 tx.execute_batch("ROLLBACK TO scheduled_publication; RELEASE scheduled_publication")?;
-                if error.is::<crate::rate_limit::LimitExceeded>() {
-                    tx.execute("UPDATE drafts SET scheduled_at=unixepoch()+60,revision=revision+1,error='Waiting for the posting rate limit.' WHERE id=?",[id])?;
+                if error.is::<LimitExceeded>() {
+                    tx.execute("UPDATE drafts SET scheduled_at=unixepoch()+?,revision=revision+1,error='Waiting for the posting rate limit.' WHERE id=?",params![scope.window_secs(),id])?;
                     tx.commit()?;return Err(error)
                 }
                 let message = error.downcast_ref::<DisabledAction>().map_or(

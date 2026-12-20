@@ -39,15 +39,9 @@ pub(super) async fn admin_check_updates(
     let user = require_admin(&state, &headers).await?;
     validate_csrf(&state.pool, &headers, &form.csrf).await?;
     let permit = CHECKS.try_acquire().map_err(|_| AppError::Busy)?;
-    rate_limit::check_and_record(
-        &state.pool,
-        rate_limit::Scope::UpdateCheck,
-        &user.id.to_string(),
-        5,
-        900,
-    )
-    .await
-    .map_err(|error| AppError::BadRequest(error.to_string()))?;
+    rate_limit::Limit::new(rate_limit::Scope::UpdateCheck, user.id.to_string(), 5)
+        .check_and_record(&state.pool)
+        .await?;
     let discovery = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         updates::discover()
