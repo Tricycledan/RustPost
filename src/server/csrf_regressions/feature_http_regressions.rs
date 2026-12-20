@@ -374,7 +374,13 @@ async fn upload_cache_policy_follows_the_exact_authorized_representation() -> an
     }
     private_upload(&f, "GET", THUMB, owner, "", 200).await?;
     private_upload(&f, "GET", THUMB, None, "", 404).await?;
-    let _snapshot = crate::runtime::snapshot_lease(&f.state.paths, true)?;
+    // Fail the lookup in this disposable database without racing the previous
+    // request's shared snapshot lease.
+    pool.call(|conn| {
+        conn.execute("ALTER TABLE media RENAME TO unavailable_media", [])?;
+        Ok(())
+    })
+    .await?;
     private_upload(&f, "GET", IMAGE, None, "", 503).await?;
     Ok(())
 }
