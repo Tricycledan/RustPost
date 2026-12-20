@@ -2,6 +2,10 @@
 
 For installation, start with [Getting started](docs/getting-started.md). Entries below record changes for their own versions; use the [current guides](docs/README.md) for current behavior.
 
+## Unreleased
+
+- Automatic backup retention now protects the newest configured minimum and removes only additional backups older than the configured age. Setting the age to zero keeps all automatic backups. More archives may remain on disk after this fix, so check free space.
+
 ## v1.2.0 - Community tools and reliable operations
 
 ### Posting and conversations

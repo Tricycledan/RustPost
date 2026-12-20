@@ -770,11 +770,12 @@ automatic_enabled = {backup_automatic_enabled}
 # Interval between automatic backup attempts. The scheduler checks periodically and runs when due.
 automatic_interval_minutes = {backup_automatic_interval_minutes}
 
-# Safe retention for automatic backups. Manual and pre-restore backups are never pruned.
+# Always keep at least this many newest automatic backups, regardless of age.
+# Manual and pre-restore backups are never pruned.
 retention_keep_last = {backup_retention_keep_last}
 
-# Delete automatic backups older than this many days after retaining the newest backups.
-# Set 0 to disable age-based cleanup.
+# Remove only additional automatic backups older than this many days.
+# Set 0 to keep all automatic backups. Monitor free space as archives accumulate.
 retention_max_age_days = {backup_retention_max_age_days}
 
 # SECURITY: Include onion service keys in automatic backups.

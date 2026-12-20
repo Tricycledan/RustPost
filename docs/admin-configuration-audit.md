@@ -102,8 +102,8 @@ All entries below live in `settings.toml` under their canonical section/key. Non
 | `backup.backup_dir` | `String` | `"backups"` | Yes | runtime paths + backup scheduler/restore | Backup storage relocation needs a filesystem migration; startup paths are immutable. |
 | `backup.automatic_enabled` | `bool` | `false` | Yes | server, backup | Live / next scheduler check; Run automatic backups using the configured interval. |
 | `backup.automatic_interval_minutes` | `u64` | `1440` | Yes | server, backup | Live / next scheduler check; Minutes between backups; minimum 1. Scheduler checks once per minute. |
-| `backup.retention_keep_last` | `usize` | `10` | Yes | server, backup | Live / next scheduler check; Keep the newest 1–10000 automatic backups. Manual backups are unaffected. |
-| `backup.retention_max_age_days` | `u64` | `30` | Yes | server, backup | Live / next scheduler check; Days, 0–3650. Set 0 to disable age-based pruning. |
+| `backup.retention_keep_last` | `usize` | `10` | Yes | server, backup | After each automatic backup, protect the newest copies regardless of age. Choose a minimum of 1–10000. |
+| `backup.retention_max_age_days` | `u64` | `30` | Yes | server, backup | After each automatic backup, prune only additional copies older than the chosen age (1–3650 days). Set 0 to keep all copies and monitor disk usage. |
 | `backup.automatic_include_tor_keys` | `bool` | `false` | Yes | server, backup | Live / next scheduler check; Sensitive: backups will contain private onion identity keys. Protect backup files. |
 
 ## Other persisted site options

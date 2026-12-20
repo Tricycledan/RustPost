@@ -163,8 +163,8 @@ admin_fields! {
     BackupEnabled, backup_enabled: bool, backup.enabled, "Enable backups", "Allow manual backups and scheduled backups.", Boolean, [serde(default = "unchecked")];
     AutomaticEnabled, automatic_enabled: bool, backup.automatic_enabled, "Schedule automatic backups", "Run automatic backups using the configured interval.", Boolean, [serde(default = "unchecked")];
     AutomaticIntervalMinutes, automatic_interval_minutes: u64, backup.automatic_interval_minutes, "Automatic backup interval", "Minutes between backups; minimum 1. Scheduler checks once per minute.", Number, [];
-    RetentionKeepLast, retention_keep_last: usize, backup.retention_keep_last, "Automatic backups to keep", "Keep the newest 1–10000 automatic backups. Manual backups are unaffected.", Number, [];
-    RetentionMaxAgeDays, retention_max_age_days: u64, backup.retention_max_age_days, "Maximum automatic backup age", "Days, 0–3650. Set 0 to disable age-based pruning.", Number, [];
+    RetentionKeepLast, retention_keep_last: usize, backup.retention_keep_last, "Minimum automatic backups to keep", "Protect the newest 1–10000 automatic backups regardless of age. Manual and pre-restore backups are never pruned.", Number, [];
+    RetentionMaxAgeDays, retention_max_age_days: u64, backup.retention_max_age_days, "Prune older automatic backups after (days)", "Choose 0–3650 days. With a minimum of 10 and a 30-day limit, RustPost keeps the newest 10 plus all automatic backups up to 30 days old. Set 0 days to keep all automatic backups. Monitor free space.", Number, [];
     AutomaticIncludeTorKeys, automatic_include_tor_keys: bool, backup.automatic_include_tor_keys, "Include onion keys in automatic backups", "Sensitive: backups will contain private onion identity keys. Protect backup files.", Boolean, [serde(default = "unchecked")];
     CreateAdminOnFirstBoot, create_admin_on_first_boot: bool, admin.create_admin_on_first_boot, "First boot administrator setup", "Prompt for an administrator at startup only when no administrator exists.", Boolean, [serde(default = "unchecked")];
 }

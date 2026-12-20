@@ -147,7 +147,9 @@ Restore validates entry paths and types, manifest hashes, settings, database int
 
 Enable scheduled backups in **Admin → Backups**. Defaults are a 1440-minute interval, at least the newest 10 automatic archives retained, and age cleanup after 30 days. Automatic backups start disabled.
 
-Retention applies to `rustpost-auto-*.tar` archives only. It protects the configured newest count and never prunes manual or pre-restore backups. Review disk usage and copy backups off the host yourself. Automatic Tor-key inclusion is a separate explicit policy.
+After an automatic backup, RustPost protects the newest `retention_keep_last` eligible automatic archives, even if all are old. It removes only additional archives whose modification time is more than `retention_max_age_days` days ago. With the defaults, seven old copies all survive. If there are 15 copies and the oldest three are over 30 days old, 12 survive.
+
+Set `retention_max_age_days = 0` to keep every automatic backup. Storage can grow without limit, so monitor free space. Only `rustpost-auto-*.tar` files with readable, recognized manifests qualify. Manual and pre-restore backups are never pruned. Copy backups off the host yourself. Automatic Tor-key inclusion is a separate explicit policy.
 
 ## Runtime data paths
 

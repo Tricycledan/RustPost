@@ -288,7 +288,7 @@ pub(super) fn render_automatic_backup_panel(
     };
     let values = submitted.unwrap_or(&fallback);
     format!(
-        r#"<section class="panel admin-card" data-testid="admin-card"><h2>Automatic backups</h2><form method="post" action="/admin/backups/settings" class="deep-settings-form"><input type="hidden" name="csrf" value="{}"><div class="deep-settings-field"><label for="backup-enabled">Backups enabled</label>{}</div><div class="deep-settings-field"><label for="backup-auto-enabled">Scheduled backups</label>{}</div><div class="deep-settings-field"><label for="backup-interval">Interval minutes</label><input id="backup-interval" name="automatic_interval_minutes" type="number" inputmode="numeric" min="0" step="1" value="{}"></div><div class="deep-settings-field"><label for="backup-keep">Keep newest automatic backups</label><input id="backup-keep" name="retention_keep_last" type="number" inputmode="numeric" min="0" step="1" value="{}"></div><div class="deep-settings-field"><label for="backup-age">Delete automatic backups older than days</label><input id="backup-age" name="retention_max_age_days" type="number" inputmode="numeric" min="0" step="1" value="{}"><p class="muted field-help">Set 0 to disable age cleanup. Manual and pre-restore backups are not pruned.</p></div><div class="deep-settings-field"><label for="backup-auto-tor">Automatic backups include Tor keys</label>{}</div><button class="primary" type="submit">Save backup settings</button></form></section>"#,
+        r#"<section class="panel admin-card" data-testid="admin-card"><h2>Automatic backups</h2><form method="post" action="/admin/backups/settings" class="deep-settings-form"><input type="hidden" name="csrf" value="{}"><div class="deep-settings-field"><label for="backup-enabled">Backups enabled</label>{}</div><div class="deep-settings-field"><label for="backup-auto-enabled">Scheduled backups</label>{}</div><div class="deep-settings-field"><label for="backup-interval">Interval minutes</label><input id="backup-interval" name="automatic_interval_minutes" type="number" inputmode="numeric" min="0" step="1" value="{}"></div><div class="deep-settings-field"><label for="backup-keep">Minimum automatic backups to keep</label><input id="backup-keep" name="retention_keep_last" type="number" inputmode="numeric" min="1" max="10000" step="1" value="{}"></div><div class="deep-settings-field"><label for="backup-age">Prune older automatic backups after (days)</label><input id="backup-age" name="retention_max_age_days" type="number" inputmode="numeric" min="0" max="3650" step="1" value="{}"><p class="muted field-help">{} Manual and pre-restore backups are never pruned.</p></div><div class="deep-settings-field"><label for="backup-auto-tor">Automatic backups include Tor keys</label>{}</div><button class="primary" type="submit">Save backup settings</button></form></section>"#,
         html_escape::encode_double_quoted_attribute(csrf),
         bool_checkbox("backup-enabled", "enabled", values.enabled == "true"),
         bool_checkbox(
@@ -299,12 +299,45 @@ pub(super) fn render_automatic_backup_panel(
         html_escape::encode_double_quoted_attribute(&values.automatic_interval_minutes),
         html_escape::encode_double_quoted_attribute(&values.retention_keep_last),
         html_escape::encode_double_quoted_attribute(&values.retention_max_age_days),
+        html_escape::encode_text(
+            admin::DeepSettingsField::RetentionMaxAgeDays
+                .helper()
+                .unwrap_or_default()
+        ),
         bool_checkbox(
             "backup-auto-tor",
             "automatic_include_tor_keys",
             values.automatic_include_tor_keys == "true"
         ),
     )
+}
+
+#[test]
+fn backup_retention_settings_round_trip_between_editors() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("settings.toml");
+    crate::config::write_default_if_missing(&path)?;
+    let mut settings = Settings::load(&path)?;
+    for days in ["0", "7"] {
+        let form = admin::BackupSettingsForm {
+            csrf: String::new(),
+            enabled: "true".into(),
+            automatic_enabled: "true".into(),
+            automatic_interval_minutes: "1440".into(),
+            retention_keep_last: "3".into(),
+            retention_max_age_days: days.into(),
+            automatic_include_tor_keys: "false".into(),
+        };
+        let values = admin::parse_backup_settings_form(&form, &settings)?;
+        admin::write_backup_settings(&path, &values.apply_to(&settings))?;
+        settings = Settings::load(&path)?;
+        let deep = admin::DeepSettingsForm::from_settings(&settings);
+        assert_eq!(deep.retention_keep_last, "3");
+        assert_eq!(deep.retention_max_age_days, days);
+        let panel = render_automatic_backup_panel("", &settings, None);
+        assert!(panel.contains("Set 0 days to keep all automatic backups"));
+    }
+    Ok(())
 }
 
 pub(super) fn bool_checkbox(id: &str, name: &str, value: bool) -> String {
