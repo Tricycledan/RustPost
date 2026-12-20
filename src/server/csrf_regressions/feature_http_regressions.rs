@@ -77,6 +77,67 @@ async fn raw(
 }
 
 #[tokio::test]
+async fn deep_settings_preview_and_confirm_storage_on_restart() -> anyhow::Result<()> {
+    const PATH: &str = "/admin/deep-settings";
+    let f = Fixture::new(30, 10).await?;
+    let user = f.user_id;
+    f.state
+        .pool
+        .call(move |conn| {
+            conn.execute("UPDATE users SET is_admin = 1 WHERE id = ?", [user])?;
+            Ok(())
+        })
+        .await?;
+    let paths = &f.state.paths;
+    let generated = f.directory.path().join("generated.toml");
+    crate::config::write_default_if_missing(&generated)?;
+    std::fs::copy(&generated, &paths.settings_path)?;
+    let original = std::fs::read(&generated)?;
+    let (status, page) = f.request("GET", PATH, b"", "").await?;
+    assert_eq!(status, 200);
+    let mut values = admin::DeepSettingsValues::from_settings(&Settings::load(&generated)?);
+    values.storage_max_upload_bytes = 4096;
+    let mut form = url::form_urlencoded::Serializer::new(String::new());
+    form.append_pair("csrf", &f.session.csrf_token)
+        .append_pair("revision", &hidden_value(&page, "revision")?)
+        .append_pair("intent", "preview");
+    for field in admin::DeepSettingsField::ALL {
+        form.append_pair(field.form_name(), &values.form_value(field));
+    }
+    let (status, preview) = f.form(PATH, &form.finish(), "").await?;
+    assert_eq!(status, 200);
+    assert!(preview.contains("Instance upload quota"));
+    assert_eq!(std::fs::read(&paths.settings_path)?, original);
+
+    let mut confirm = url::form_urlencoded::Serializer::new(String::new());
+    for name in ["csrf", "revision", "intent"]
+        .into_iter()
+        .chain(admin::DeepSettingsField::ALL.map(admin::DeepSettingsField::form_name))
+    {
+        confirm.append_pair(
+            name,
+            &html_escape::decode_html_entities(&hidden_value(&preview, name)?),
+        );
+    }
+    let confirm = confirm.finish();
+    let invalid = confirm.replace(
+        "storage_max_upload_bytes=4096",
+        "storage_max_upload_bytes=-1",
+    );
+    let (_, rejected) = f.form(PATH, &invalid, "").await?;
+    assert!(rejected.contains("Instance upload quota must not be negative"));
+    assert_eq!(std::fs::read(&paths.settings_path)?, original);
+    let (status, saved) = f.form(PATH, &confirm, "").await?;
+    assert_eq!(status, 200);
+    assert!(saved.contains("Settings saved successfully"));
+    assert!(saved.contains("Restart pending. Running value: 0."));
+    assert_eq!(f.state.settings.storage.max_upload_bytes, 0);
+    let restarted = crate::config::Config::load(Some(&paths.data_dir), None, false)?;
+    assert_eq!(restarted.settings.storage.max_upload_bytes, 4096);
+    Ok(())
+}
+
+#[tokio::test]
 async fn auth_errors_keep_the_username_but_not_the_submitted_passwords() -> anyhow::Result<()> {
     let f = Fixture::new(30, 10).await?;
     let origin = format!("{FORM}Origin: http://{}\r\n", f.address);

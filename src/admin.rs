@@ -167,6 +167,7 @@ struct ConfigurationSpans {
     tor: Option<toml::Spanned<SpannedFields>>,
     moderation: Option<toml::Spanned<SpannedFields>>,
     admin: Option<toml::Spanned<SpannedFields>>,
+    storage: Option<toml::Spanned<SpannedFields>>,
     backup: Option<toml::Spanned<SpannedFields>>,
 }
 impl ConfigurationSpans {
@@ -180,6 +181,7 @@ impl ConfigurationSpans {
             "tor" => self.tor.as_ref(),
             "moderation" => self.moderation.as_ref(),
             "admin" => self.admin.as_ref(),
+            "storage" => self.storage.as_ref(),
             "backup" => self.backup.as_ref(),
             _ => None,
         }
@@ -195,9 +197,7 @@ fn rewrite_settings_toml(
 ) -> anyhow::Result<String> {
     use std::collections::BTreeMap;
     let spans: ConfigurationSpans = toml::from_str(raw)?;
-    let raw_values: toml::Value = toml::from_str(raw)?;
     let fields = fields.collect::<Vec<_>>();
-    let mut inline_sections = std::collections::BTreeSet::new();
     let before: Settings = toml::from_str(raw)?;
     let before_values = toml::Value::try_from(&before)?;
     let after_values = toml::Value::try_from(settings)?;
@@ -210,21 +210,6 @@ fn rewrite_settings_toml(
         if value == &before_values[section][key] {
             continue;
         }
-        if let Some(table) = spans.get(section)
-            && raw[table.span()].trim_start().starts_with('{')
-        {
-            if inline_sections.insert(section) {
-                let mut replacement = raw_values[section].clone();
-                for field in &fields {
-                    if field.toml_section() == section {
-                        replacement[field.toml_key()] =
-                            after_values[section][field.toml_key()].clone();
-                    }
-                }
-                edits.push((table.span(), replacement.to_string()));
-            }
-            continue;
-        }
         if let Some(existing) = spans
             .get(section)
             .and_then(|table| table.get_ref().get(key))
@@ -234,24 +219,28 @@ fn rewrite_settings_toml(
             missing
                 .entry(section)
                 .or_default()
-                .push(format!("{key} = {value}\n"));
+                .push(format!("{key} = {value}"));
         }
     }
     for (section, lines) in missing {
         if let Some(table) = spans.get(section) {
-            let end = table.span().end;
-            // Missing fields can only be inserted in a normal table. Refuse
-            // unsupported shapes instead of silently producing corrupt TOML.
-            if raw[..end].trim_end().ends_with('}') {
-                anyhow::bail!(
-                    "Missing setting in inline {section} table; expand the table before editing"
-                );
+            let span = table.span();
+            if raw[span.start..].starts_with('{') {
+                // Insert inside the opening brace, preserving existing keys and comments.
+                let start = span.start + 1;
+                let comma = if table.get_ref().is_empty() { "" } else { "," };
+                edits.push((start..start, format!(" {}{comma}", lines.join(", "))));
+            } else {
+                // Keep any trailing comment on the table header.
+                let end = raw[span.end..]
+                    .find('\n')
+                    .map_or(raw.len(), |i| span.end + i);
+                edits.push((end..end, format!("\n{}", lines.join("\n"))));
             }
-            edits.push((end..end, format!("\n{}", lines.join(""))));
         } else {
             edits.push((
                 raw.len()..raw.len(),
-                format!("\n[{section}]\n{}", lines.join("")),
+                format!("\n[{section}]\n{}\n", lines.join("\n")),
             ));
         }
     }
@@ -263,6 +252,15 @@ fn rewrite_settings_toml(
     let parsed: Settings =
         toml::from_str(&rewritten).context("Updated TOML could not be parsed")?;
     parsed.validate()?;
+    let saved = toml::Value::try_from(&parsed)?;
+    for field in fields {
+        let section = field.toml_section();
+        let key = field.toml_key();
+        anyhow::ensure!(
+            saved[section][key] == after_values[section][key],
+            "Failed to update {section}.{key}"
+        );
+    }
     Ok(rewritten)
 }
 
@@ -811,4 +809,78 @@ pub async fn media_jobs_report(pool: &SqlitePool) -> anyhow::Result<MediaJobsRep
         })
     })
     .await
+}
+
+#[cfg(test)]
+mod deep_settings_tests {
+    use super::*;
+
+    #[test]
+    fn generated_storage_limits_round_trip_in_place() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("settings.toml");
+        crate::config::write_default_if_missing(&path)?;
+        let original = fs::read_to_string(&path)?;
+        let spans: ConfigurationSpans = toml::from_str(&original)?;
+        for field in DeepSettingsField::ALL {
+            assert!(spans.get(field.toml_section()).is_some(), "{field:?}");
+        }
+
+        let mut settings = Settings::load(&path)?;
+        let default_free = settings.storage.min_free_bytes;
+        for (free, total, user) in [(0, 0, 0), (0, 900, 0), (0, 900, 50), (10, 800, 40)] {
+            settings.storage.min_free_bytes = free;
+            settings.storage.max_upload_bytes = total;
+            settings.storage.max_user_upload_bytes = user;
+            write_deep_settings(&path, &settings)?;
+            let mut expected = original.clone();
+            for (key, old, new) in [
+                ("min_free_bytes", default_free, free),
+                ("max_upload_bytes", 0, total),
+                ("max_user_upload_bytes", 0, user),
+            ] {
+                expected = expected.replace(&format!("{key} = {old}"), &format!("{key} = {new}"));
+            }
+            assert_eq!(fs::read_to_string(&path)?, expected);
+            assert_eq!(
+                toml::Value::try_from(Settings::load(&path)?)?,
+                toml::Value::try_from(&settings)?
+            );
+        }
+        let before = fs::read(&path)?;
+        settings.storage.max_upload_bytes = u64::MAX;
+        assert!(write_deep_settings(&path, &settings).is_err());
+        assert_eq!(fs::read(&path)?, before);
+        Ok(())
+    }
+
+    #[test]
+    fn missing_partial_and_inline_storage_preserve_extensions_and_comments() -> anyhow::Result<()> {
+        let mut settings = Settings::default();
+        let mut legacy = toml::Table::try_from(&settings)?;
+        legacy.remove("storage");
+        settings.storage.max_upload_bytes = 600;
+        settings.storage.max_user_upload_bytes = 60;
+        for storage in [
+            "",
+            "[storage] # local\n'max_upload_bytes' = 1 # quota\nextra = { x = 2 }\n",
+            "storage = { 'max_upload_bytes' = 1, extra = { x = 2 } } # local\n",
+        ] {
+            let raw = format!("{storage}{}", toml::to_string(&legacy)?);
+            let rewritten =
+                rewrite_settings_toml(&raw, &settings, DeepSettingsField::ALL.into_iter())?;
+            let saved: toml::Value = toml::from_str(&rewritten)?;
+            assert_eq!(saved["storage"]["max_upload_bytes"].as_integer(), Some(600));
+            assert_eq!(
+                saved["storage"]["max_user_upload_bytes"].as_integer(),
+                Some(60)
+            );
+            if !storage.is_empty() {
+                assert!(rewritten.contains("] # local\n") || rewritten.contains("} # local\n"));
+                assert!(rewritten.contains("'max_upload_bytes' = 600"));
+                assert!(rewritten.contains("extra = { x = 2 }"));
+            }
+        }
+        Ok(())
+    }
 }
