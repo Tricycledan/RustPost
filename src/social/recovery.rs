@@ -2,6 +2,14 @@
 
 use super::*;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DeleteOutcome {
+    Unchanged,
+    Recoverable,
+    Final,
+}
+
+/// Returns whether this request opened an undo window.
 pub async fn delete(
     pool: &SqlitePool,
     actor: i64,
@@ -9,23 +17,71 @@ pub async fn delete(
     admin: bool,
     seconds: u64,
 ) -> anyhow::Result<bool> {
+    Ok(delete_with_outcome(pool, actor, post, admin, seconds).await? == DeleteOutcome::Recoverable)
+}
+
+pub(crate) async fn delete_with_outcome(
+    pool: &SqlitePool,
+    actor: i64,
+    post: i64,
+    admin: bool,
+    seconds: u64,
+) -> anyhow::Result<DeleteOutcome> {
     let seconds = i64::try_from(seconds.min(300))?;
     pool.call(move |conn| {
-        let tx=conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let row=tx.query_row("SELECT user_id,is_deleted FROM posts WHERE id=?",[post],|r|Ok((r.get::<_,Option<i64>>(0)?,r.get::<_,bool>(1)?))).optional()?;
-        let Some((owner,deleted))=row else{return Ok(false)};
-        anyhow::ensure!(admin || owner==Some(actor),"cannot delete this post");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let row = tx
+            .query_row(
+                "SELECT user_id, is_deleted FROM posts WHERE id = ?",
+                [post],
+                |r| Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, bool>(1)?)),
+            )
+            .optional()?;
+        let Some((owner, deleted)) = row else {
+            return Ok(DeleteOutcome::Unchanged);
+        };
+        anyhow::ensure!(admin || owner == Some(actor), "cannot delete this post");
         if deleted {
-            if admin && seconds==0 {tx.execute("DELETE FROM recoverable_deletions WHERE post_id=?",[post])?;tx.commit()?;}
-            return Ok(false);
+            // Explicit moderation can finalize an owner's pending deletion.
+            if admin
+                && seconds == 0
+                && tx.execute(
+                    "DELETE FROM recoverable_deletions WHERE post_id = ?",
+                    [post],
+                )? > 0
+            {
+                tx.commit()?;
+                return Ok(DeleteOutcome::Final);
+            }
+            return Ok(DeleteOutcome::Unchanged);
         }
-        let recoverable=owner==Some(actor) && seconds>0;
-        tx.execute("UPDATE posts SET is_deleted=1,deleted_at=CURRENT_TIMESTAMP WHERE id=?",[post])?;
-        tx.execute("UPDATE users SET pinned_post_id=NULL,updated_at=CURRENT_TIMESTAMP WHERE pinned_post_id=?",[post])?;
-        tx.execute("DELETE FROM recoverable_deletions WHERE post_id=?",[post])?;
-        if recoverable {tx.execute("INSERT INTO recoverable_deletions(post_id,user_id,expires_at) VALUES(?,?,unixepoch()+?)",params![post,actor,seconds])?;}
-        tx.commit()?;Ok(recoverable)
-    }).await
+        tx.execute(
+            "UPDATE posts SET is_deleted = 1, deleted_at = CURRENT_TIMESTAMP WHERE id = ?",
+            [post],
+        )?;
+        tx.execute(
+            "UPDATE users SET pinned_post_id = NULL, updated_at = CURRENT_TIMESTAMP
+             WHERE pinned_post_id = ?",
+            [post],
+        )?;
+        tx.execute(
+            "DELETE FROM recoverable_deletions WHERE post_id = ?",
+            [post],
+        )?;
+        let outcome = if owner == Some(actor) && seconds > 0 {
+            tx.execute(
+                "INSERT INTO recoverable_deletions(post_id, user_id, expires_at)
+                 VALUES(?, ?, unixepoch() + ?)",
+                params![post, actor, seconds],
+            )?;
+            DeleteOutcome::Recoverable
+        } else {
+            DeleteOutcome::Final
+        };
+        tx.commit()?;
+        Ok(outcome)
+    })
+    .await
 }
 
 pub async fn restore(pool: &SqlitePool, user: i64, post: i64) -> anyhow::Result<()> {

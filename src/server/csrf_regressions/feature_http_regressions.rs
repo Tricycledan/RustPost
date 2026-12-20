@@ -658,6 +658,59 @@ async fn following_switch_and_deep_thread_pages_work_through_router() -> anyhow:
 }
 
 #[tokio::test]
+async fn overlapping_delete_submissions_keep_the_attachment_for_undo() -> anyhow::Result<()> {
+    let f = Fixture::new(30, 10).await?;
+    let bytes = png()?;
+    let body = multipart(
+        &[
+            ("csrf", f.session.csrf_token.clone()),
+            ("text", "overlapping requests".into()),
+            ("post_key", "double-delete".into()),
+            ("alt_0", "Original description".into()),
+        ],
+        Some(&bytes),
+    );
+    assert_eq!(f.request("POST", "/posts", &body, MULTIPART).await?.0, 303);
+    let original = f
+        .state
+        .pool
+        .call(|conn| {
+            Ok(conn.query_row("SELECT public_path FROM media", [], |r| {
+                r.get::<_, String>(0)
+            })?)
+        })
+        .await?;
+    // Both requests must see a live post before either write can proceed.
+    f.state
+        .delete_preview_barrier
+        .get_or_init(|| tokio::sync::Barrier::new(2));
+    let fields = format!("csrf={}&return_to=%2Fhome", f.session.csrf_token);
+    let (first, second) = tokio::try_join!(
+        f.form("/posts/1/delete", &fields, ""),
+        f.form("/posts/1/delete", &fields, ""),
+    )?;
+    assert_eq!((first.0, second.0), (303, 303));
+    let redirects = [first.1, second.1];
+    assert!(
+        redirects
+            .iter()
+            .any(|r| r.contains("location: /settings/deleted-posts\r\n"))
+    );
+    assert!(redirects.iter().any(|r| r.contains("location: /home\r\n")));
+    assert_eq!(f.count("recoverable_deletions").await?, 1);
+    assert_eq!(f.count("post_media").await?, 1);
+    let csrf = format!("csrf={}", f.session.csrf_token);
+    assert_eq!(f.form("/posts/1/restore", &csrf, "").await?.0, 303);
+    let (status, page) = f.request("GET", "/posts/1", &[], "").await?;
+    assert_eq!(status, 200);
+    assert!(page.contains("Original description"));
+    let (status, response) = raw(&f, "GET", &original, None, &[], "").await?;
+    assert_eq!(status, 200);
+    assert!(response.ends_with(&bytes));
+    Ok(())
+}
+
+#[tokio::test]
 async fn undo_is_owner_bound_and_retained_media_is_not_public_while_deleted() -> anyhow::Result<()>
 {
     let f = Fixture::new(30, 10).await?;

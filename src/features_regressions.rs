@@ -896,6 +896,24 @@ async fn own_deletion_retains_media_until_undo_or_expiry_and_admin_removal_is_fi
     )
     .await?;
     assert!(social::recovery::delete(&f.pool, f.alice, post, false, 30).await?);
+    let deadline = || {
+        f.pool.call(move |conn| {
+            Ok(conn.query_row(
+                "SELECT expires_at FROM recoverable_deletions WHERE post_id=?",
+                [post],
+                |row| row.get::<_, i64>(0),
+            )?)
+        })
+    };
+    let original = deadline().await?;
+    assert_eq!(
+        social::recovery::delete_with_outcome(&f.pool, f.alice, post, false, 300).await?,
+        social::recovery::DeleteOutcome::Unchanged
+    );
+    assert_eq!(deadline().await?, original);
+    // A stale cleanup request must not detach either a recoverable or a restored post.
+    media::delete_post_media(&f.pool, &f.paths, post).await?;
+    assert_eq!(f.count("post_media").await?, 1);
     assert!(f.paths.uploads_originals.join("undo.png").is_file());
     assert!(f.view(post, None).await.is_err());
     assert!(
@@ -904,7 +922,10 @@ async fn own_deletion_retains_media_until_undo_or_expiry_and_admin_removal_is_fi
             .is_err()
     );
     social::recovery::restore(&f.pool, f.alice, post).await?;
-    assert_eq!(f.view(post, None).await?.media[0].alt_text, "");
+    media::delete_post_media(&f.pool, &f.paths, post).await?;
+    let restored = f.view(post, None).await?;
+    assert_eq!(restored.media[0].id, image);
+    assert_eq!(restored.media[0].alt_text, "");
     social::recovery::delete(&f.pool, f.alice, post, false, 30).await?;
     f.pool
         .call(move |conn| {
@@ -922,6 +943,8 @@ async fn own_deletion_retains_media_until_undo_or_expiry_and_admin_removal_is_fi
     );
     social::recovery::purge_due(&f.pool, &f.paths).await?;
     assert!(!f.paths.uploads_originals.join("undo.png").exists());
+    assert_eq!(f.count("post_media").await?, 0);
+    assert_eq!(f.count("recoverable_deletions").await?, 0);
     assert_eq!(f.count("media").await?, 0);
     let other = f.post(f.bob, "admin removal").await?;
     assert!(!social::recovery::delete(&f.pool, f.alice, other, true, 30).await?);
@@ -929,6 +952,61 @@ async fn own_deletion_retains_media_until_undo_or_expiry_and_admin_removal_is_fi
         social::recovery::restore(&f.pool, f.bob, other)
             .await
             .is_err()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn immediate_delete_only_detaches_the_final_post_and_preserves_shared_bytes()
+-> anyhow::Result<()> {
+    use social::recovery::{DeleteOutcome, delete_with_outcome};
+
+    let f = Fixture::new().await?;
+    let image = f.attachment(f.alice, "shared.png", b"shared bytes").await?;
+    let bob = f.bob;
+    let alias = f.pool.call(move |conn| {
+        conn.execute(
+            "INSERT INTO media(owner_user_id,original_filename,stored_path,public_path,mime_type,media_kind,byte_len,canonical_media_id,alt_text)
+             SELECT ?,original_filename,stored_path,public_path,mime_type,media_kind,byte_len,id,'Independent caption' FROM media WHERE id=?",
+            [bob, image],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }).await?;
+    let post = social::create_post(
+        &f.pool,
+        &f.settings,
+        Some(f.alice),
+        "remove",
+        None,
+        &[image],
+    )
+    .await?;
+    let shared =
+        social::create_post(&f.pool, &f.settings, Some(bob), "keep", None, &[alias]).await?;
+    assert_eq!(
+        delete_with_outcome(&f.pool, f.alice, post, false, 0).await?,
+        DeleteOutcome::Final
+    );
+    for id in [post, i64::MAX] {
+        assert_eq!(
+            delete_with_outcome(&f.pool, f.alice, id, false, 0).await?,
+            DeleteOutcome::Unchanged
+        );
+    }
+    assert!(
+        social::recovery::restore(&f.pool, f.alice, post)
+            .await
+            .is_err()
+    );
+    media::delete_post_media(&f.pool, &f.paths, post).await?;
+    assert_eq!(f.count("post_media").await?, 1);
+    assert_eq!(f.count("media").await?, 1);
+    let survivor = f.view(shared, None).await?;
+    assert_eq!(survivor.media[0].id, alias);
+    assert_eq!(survivor.media[0].alt_text, "Independent caption");
+    assert_eq!(
+        std::fs::read(f.paths.uploads_originals.join("shared.png"))?,
+        b"shared bytes"
     );
     Ok(())
 }
@@ -1036,12 +1114,17 @@ async fn administrative_removal_revokes_an_existing_undo_marker() -> anyhow::Res
     .await?;
     assert!(social::recovery::delete(&f.pool, f.bob, post, false, 30).await?);
     social::delete_post(&f.pool, f.alice, post, true).await?;
+    assert_eq!(
+        social::recovery::delete_with_outcome(&f.pool, f.bob, post, false, 30).await?,
+        social::recovery::DeleteOutcome::Unchanged
+    );
     assert!(
         social::recovery::restore(&f.pool, f.bob, post)
             .await
             .is_err()
     );
     media::delete_post_media(&f.pool, &f.paths, post).await?;
+    assert_eq!(f.count("post_media").await?, 0);
     assert_eq!(f.count("recoverable_deletions").await?, 0);
     assert!(!f.paths.uploads_originals.join("admin-final.png").exists());
     Ok(())

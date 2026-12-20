@@ -4,6 +4,7 @@ use super::media_routes::{cleanup_post_uploads, cleanup_unattached, set_new_desc
 use super::multipart::read_form_text;
 use super::poll_routes::poll_spec;
 use super::*;
+use crate::social::recovery::DeleteOutcome;
 
 pub(super) fn routes() -> Router<Arc<AppState>> {
     Router::new()
@@ -607,8 +608,12 @@ pub(super) async fn delete_post(
         }
         Err(err) => return Err(err),
     };
+    #[cfg(test)]
+    if let Some(barrier) = state.delete_preview_barrier.get() {
+        barrier.wait().await;
+    }
     media::validate_post_media_deletion(&state.pool, &state.paths, id).await?;
-    let recoverable = social::recovery::delete(
+    let outcome = social::recovery::delete_with_outcome(
         &state.pool,
         user.id,
         id,
@@ -616,13 +621,16 @@ pub(super) async fn delete_post(
         state.settings.posts.post_delete_recovery_seconds,
     )
     .await?;
-    if recoverable {
-        return Ok(Redirect::to("/settings/deleted-posts").into_response());
-    }
-    // The post is already deleted; a media cleanup failure should not turn a
-    // successful deletion into an error page.
-    if let Err(error) = media::delete_post_media(&state.pool, &state.paths, id).await {
-        tracing::warn!(post_id = id, error = %error, "post deleted but media cleanup failed");
+    match outcome {
+        DeleteOutcome::Recoverable => {
+            return Ok(Redirect::to("/settings/deleted-posts").into_response());
+        }
+        DeleteOutcome::Final => {
+            if let Err(error) = media::delete_post_media(&state.pool, &state.paths, id).await {
+                tracing::warn!(post_id = id, error = %error, "post deleted but media cleanup failed");
+            }
+        }
+        DeleteOutcome::Unchanged => {}
     }
     let fallback = preview.parent_post_id.map_or_else(
         || "/home".to_owned(),

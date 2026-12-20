@@ -46,6 +46,8 @@ mod csrf_regressions;
 #[derive(Clone)]
 pub struct AppState {
     pub pool: SqlitePool,
+    #[cfg(test)]
+    delete_preview_barrier: Arc<std::sync::OnceLock<tokio::sync::Barrier>>,
     pub update_discovery: Arc<tokio::sync::Mutex<Option<crate::updates::Discovery>>>,
     configuration_write_lock: Arc<tokio::sync::Mutex<()>>,
     pub settings: Settings,
@@ -71,6 +73,8 @@ impl AppState {
         let nsfw_blur_default = settings.media.nsfw_blur_enabled;
         Arc::new(Self {
             pool,
+            #[cfg(test)]
+            delete_preview_barrier: Arc::default(),
             update_discovery: Arc::new(tokio::sync::Mutex::new(None)),
             configuration_write_lock: Arc::new(tokio::sync::Mutex::new(())),
             settings,

@@ -156,7 +156,18 @@ pub async fn delete_post_media(
     let paths_to_remove = pool
         .call(move |conn| {
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            tx.execute("DELETE FROM post_media WHERE post_id = ?", [post_id])?;
+            // The post may have been restored or entered a new undo window
+            // since the caller selected it. Check finality in the detaching write.
+            let detached = tx.execute(
+                "DELETE FROM post_media WHERE post_id = ?1
+                 AND EXISTS (SELECT 1 FROM posts WHERE id = ?1 AND is_deleted = 1)
+                 AND NOT EXISTS (SELECT 1 FROM recoverable_deletions
+                                 WHERE post_id = ?1 AND expires_at > unixepoch())",
+                [post_id],
+            )?;
+            if detached == 0 {
+                return Ok(Vec::new());
+            }
             let mut paths = BTreeSet::new();
             for media_id in media_ids {
                 let referenced: bool = tx.query_row(
