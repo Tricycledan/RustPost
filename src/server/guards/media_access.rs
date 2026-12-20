@@ -5,7 +5,7 @@ use std::sync::Arc;
 use axum::extract::{Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware::Next;
-use axum::response::{IntoResponse as _, Response};
+use axum::response::{IntoResponse, Response};
 use rusqlite::params;
 
 use crate::server::{AppState, current};
@@ -15,7 +15,11 @@ use crate::server::{AppState, current};
 #[derive(Clone)]
 pub(in crate::server) struct MarkdownOriginal(pub String);
 
-/// Draft-only media URLs require their owner's session. Public deduplicated files retain public access.
+fn private_response(response: impl IntoResponse) -> Response {
+    ([(header::CACHE_CONTROL, "private, no-store")], response).into_response()
+}
+
+/// Restrict storage for owner-only uploads while keeping shared public paths cacheable.
 pub(in crate::server) async fn private_media_guard(
     State(state): State<Arc<AppState>>,
     mut request: Request,
@@ -25,15 +29,15 @@ pub(in crate::server) async fn private_media_guard(
         return next.run(request).await;
     }
     let Ok(path) = normalized_upload_path(request.uri().path()) else {
-        return StatusCode::BAD_REQUEST.into_response();
+        return private_response(StatusCode::BAD_REQUEST);
     };
-    let download =
+    let markdown_download =
         path.starts_with("/uploads/originals/") && crate::media::markdown::is_markdown_name(&path);
     let path = if let Some(key) = path.strip_prefix("/uploads/read/") {
         if !key.strip_suffix(".md").is_some_and(|stem| {
             !stem.is_empty() && stem.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
         }) {
-            return StatusCode::NOT_FOUND.into_response();
+            return private_response(StatusCode::NOT_FOUND);
         }
         request
             .extensions_mut()
@@ -48,16 +52,17 @@ pub(in crate::server) async fn private_media_guard(
         let mut statement=conn.prepare("SELECT DISTINCT d.user_id FROM drafts d JOIN draft_media dm ON dm.draft_id=d.id JOIN media m ON m.id=dm.media_id WHERE ? IN (m.public_path,m.original_public_path,m.thumbnail_public_path) UNION SELECT r.user_id FROM recoverable_deletions r JOIN post_media pm ON pm.post_id=r.post_id JOIN media m ON m.id=pm.media_id WHERE ? IN (m.public_path,m.original_public_path,m.thumbnail_public_path) AND r.expires_at>unixepoch() UNION SELECT -1 FROM post_media pm JOIN posts p ON p.id=pm.post_id JOIN media m ON m.id=pm.media_id WHERE p.is_deleted=1 AND ? IN (m.public_path,m.original_public_path,m.thumbnail_public_path) UNION SELECT m.owner_user_id FROM media m WHERE m.owner_user_id IS NOT NULL AND ? IN (m.public_path,m.original_public_path,m.thumbnail_public_path) AND NOT EXISTS(SELECT 1 FROM post_media pm JOIN posts p ON p.id=pm.post_id WHERE pm.media_id=m.id AND p.is_deleted=1)")?;
         Ok(Some(statement.query_map(params![path,path,path,path],|r|r.get::<_,i64>(0))?.collect::<Result<Vec<_>,_>>()?))
     }).await;
-    match access {
-        Ok(None) => {}
+    let restricted = match access {
+        Ok(None) => false,
         Ok(Some(owners)) => match current(&state, request.headers()).await {
-            Ok(Some(user)) if owners.contains(&user.id) => {}
-            _ => return StatusCode::NOT_FOUND.into_response(),
+            Ok(Some(user)) if owners.contains(&user.id) => true,
+            _ => return private_response(StatusCode::NOT_FOUND),
         },
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    }
+        Err(_) => return private_response(StatusCode::SERVICE_UNAVAILABLE),
+    };
     let mut response = next.run(request).await;
-    if download && response.status().is_success() {
+    let download = markdown_download && response.status().is_success();
+    if download {
         let headers = response.headers_mut();
         headers.insert(
             header::CONTENT_DISPOSITION,
@@ -72,15 +77,15 @@ pub(in crate::server) async fn private_media_guard(
             HeaderValue::from_static("nosniff"),
         );
         headers.insert(
-            header::CACHE_CONTROL,
-            HeaderValue::from_static("private, no-store"),
-        );
-        headers.insert(
             header::CONTENT_SECURITY_POLICY,
             HeaderValue::from_static("default-src 'none'; sandbox"),
         );
     }
-    response
+    if restricted || download {
+        private_response(response)
+    } else {
+        response
+    }
 }
 
 fn normalized_upload_path(path: &str) -> Result<String, ()> {

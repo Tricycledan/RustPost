@@ -34,6 +34,8 @@ Replace the example domain with your real HTTPS address; keep the rest of the ge
 
 The proxy must preserve the public **Host** header, supply a correct **X-Forwarded-Proto**, and build a trustworthy **X-Forwarded-For** chain. Strip or overwrite untrusted client-supplied forwarding headers at your public edge. Trust only the actual proxy addresses; avoid broad CIDRs that include visitors.
 
+Honor RustPost's `Cache-Control` headers on `/uploads/`, including partial responses and errors. Owner-only files and previews use `private, no-store`. A path shared with a public post can still be public. Avoid blanket caching rules for uploads because access can change when a post is deleted or restored.
+
 In v1.1.0, RustPost accepts forwarding metadata only from a direct peer listed in `trusted_proxy_cidrs`. It walks X-Forwarded-For from the right through trusted addresses to find the client IP. Untrusted peers use their direct address. Malformed or duplicate forwarding metadata can be rejected. This differs from older documentation describing the setting as unused.
 
 The request guard checks browser origin information and secure-cookie behavior against the request host and scheme. A wrong Host or scheme can cause rejected forms or login failures. Authenticated forms also require CSRF tokens. Test the whole login/posting flow through HTTPS, not just the home page.

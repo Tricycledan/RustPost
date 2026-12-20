@@ -256,6 +256,129 @@ async fn multipart_retries_preserve_committed_media_and_do_not_charge_again() ->
     Ok(())
 }
 
+async fn private_upload(
+    f: &Fixture,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    headers: &str,
+    expected: u16,
+) -> anyhow::Result<String> {
+    let (status, response) = raw(f, method, path, token, &[], headers).await?;
+    assert_eq!(status, expected, "{method} {path}");
+    let response = String::from_utf8_lossy(&response);
+    let (head, _) = response.split_once("\r\n\r\n").context("missing headers")?;
+    assert_eq!(
+        head.lines()
+            .filter_map(|line| line.strip_prefix("cache-control: "))
+            .collect::<Vec<_>>(),
+        ["private, no-store"],
+        "{method} {path}"
+    );
+    Ok(head.to_owned())
+}
+
+async fn public_upload(f: &Fixture, path: &str, token: Option<&str>) -> anyhow::Result<()> {
+    let (status, response) = raw(f, "GET", path, token, &[], "").await?;
+    assert_eq!(status, 200, "{path}");
+    let response = String::from_utf8_lossy(&response);
+    let (head, _) = response.split_once("\r\n\r\n").context("missing headers")?;
+    assert!(!head.contains("cache-control:"), "{head}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn upload_cache_policy_follows_the_exact_authorized_representation() -> anyhow::Result<()> {
+    const IMAGE: &str = "/uploads/images/aa.webp";
+    const THUMB: &str = "/uploads/thumbs/aa.webp";
+    const VIDEO: &str = "/uploads/videos/bb.webm";
+    const DOCUMENT: &str = "/uploads/originals/cc.md";
+    const READER: &str = "/uploads/read/cc.md";
+    let f = Fixture::new(30, 10).await?;
+    let pool = &f.state.pool;
+    let viewer = auth::register_user(pool, &f.state.settings, "viewer", PASSWORD, false).await?;
+    let viewer = auth::create_session(pool, viewer).await?;
+    let owner = Some(f.session.token.as_str());
+    let other = Some(viewer.token.as_str());
+    let draft = attachment_draft(&f, "cache").await?;
+    let original = draft.media[0].public_path.as_str();
+    let id = draft.media[0].id;
+    let user = f.user_id;
+    for path in [IMAGE, THUMB, VIDEO, DOCUMENT] {
+        std::fs::write(
+            f.state.paths.data_dir.join(path.trim_start_matches('/')),
+            "# Sample",
+        )?;
+    }
+    pool.call(move |conn| {
+        conn.execute(
+            "UPDATE media SET original_public_path=public_path,public_path=?,thumbnail_public_path=? WHERE id=?",
+            params![IMAGE, THUMB, id],
+        )?;
+        conn.execute(
+            "INSERT INTO media(owner_user_id,original_filename,stored_path,public_path,mime_type,media_kind,byte_len)
+             VALUES (?1,'bb.webm','bb.webm',?2,'video/webm','video',8),
+                    (?1,'cc.md','cc.md',?3,'text/markdown','document',8)",
+            params![user, VIDEO, DOCUMENT],
+        )?;
+        Ok(())
+    }).await?;
+
+    for path in [original, IMAGE, THUMB, VIDEO, DOCUMENT, READER] {
+        let head = private_upload(&f, "GET", path, owner, "", 200).await?;
+        if path == READER {
+            assert!(
+                head.contains(
+                    "content-security-policy: sandbox allow-downloads; default-src 'none'"
+                )
+            );
+            assert!(head.contains("x-frame-options: DENY"));
+            assert!(head.contains("referrer-policy: no-referrer"));
+            assert!(head.contains("x-content-type-options: nosniff"));
+        } else if path == DOCUMENT {
+            assert!(head.contains("content-disposition: attachment"));
+            assert!(head.contains("content-type: application/octet-stream"));
+            assert!(head.contains("content-security-policy: default-src 'none'; sandbox"));
+        }
+        for token in [other, None] {
+            private_upload(&f, "GET", path, token, "", 404).await?;
+        }
+    }
+    private_upload(&f, "HEAD", THUMB, owner, "", 200).await?;
+    let range = "Range: bytes=1-3\r\n";
+    for path in [VIDEO, DOCUMENT] {
+        let head = private_upload(&f, "GET", path, owner, range, 206).await?;
+        assert!(head.contains("content-range: bytes 1-3/8"));
+    }
+    private_upload(&f, "GET", VIDEO, other, range, 404).await?;
+    let conditional = "If-Modified-Since: Thu, 31 Dec 2099 23:59:59 GMT\r\n";
+    private_upload(&f, "GET", IMAGE, owner, conditional, 304).await?;
+
+    // Another row shares only the converted image with a public post.
+    pool.call(move |conn| {
+        conn.execute("INSERT INTO posts(user_id,text) VALUES(?,'shared')", [user])?;
+        let post = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO media(original_filename,stored_path,public_path,mime_type,media_kind,byte_len)
+             VALUES ('aa.webp','aa.webp',?,'image/webp','image',8)",
+            [IMAGE],
+        )?;
+        conn.execute(
+            "INSERT INTO post_media(post_id,media_id,position) VALUES(?,?,0)",
+            [post, conn.last_insert_rowid()],
+        )?;
+        Ok(())
+    }).await?;
+    for token in [owner, other, None] {
+        public_upload(&f, IMAGE, token).await?;
+    }
+    private_upload(&f, "GET", THUMB, owner, "", 200).await?;
+    private_upload(&f, "GET", THUMB, None, "", 404).await?;
+    let _snapshot = crate::runtime::snapshot_lease(&f.state.paths, true)?;
+    private_upload(&f, "GET", IMAGE, None, "", 503).await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn drafts_are_private_even_through_encoded_media_urls_and_publish_normally()
 -> anyhow::Result<()> {
@@ -278,25 +401,18 @@ async fn drafts_are_private_even_through_encoded_media_urls_and_publish_normally
         .pop()
         .ok_or_else(|| anyhow::anyhow!("missing draft"))?;
     let file = &draft.media[0];
-    assert_eq!(
-        raw(&f, "GET", &file.public_path, None, &[], "").await?.0,
-        404
-    );
+    private_upload(&f, "GET", &file.public_path, None, "", 404).await?;
     let encoded = file.public_path.replace("/originals/", "/%6friginals/");
     assert_eq!(raw(&f, "GET", &encoded, None, &[], "").await?.0, 404);
-    assert_eq!(
-        raw(
-            &f,
-            "GET",
-            &file.public_path,
-            Some(&f.session.token),
-            &[],
-            ""
-        )
-        .await?
-        .0,
-        200
-    );
+    private_upload(
+        &f,
+        "GET",
+        &file.public_path,
+        Some(&f.session.token),
+        "",
+        200,
+    )
+    .await?;
     assert_eq!(raw(&f, "GET", "/drafts", None, &[], "").await?.0, 401);
     let attacker_body = multipart(
         &[
@@ -339,10 +455,7 @@ async fn drafts_are_private_even_through_encoded_media_urls_and_publish_normally
         )
         .await?;
     assert_eq!(result.0, 303, "{}", result.1);
-    assert_eq!(
-        raw(&f, "GET", &file.public_path, None, &[], "").await?.0,
-        200
-    );
+    public_upload(&f, &file.public_path, None).await?;
     assert!(
         social::drafts::list(&f.state.pool, f.user_id)
             .await?
@@ -566,16 +679,13 @@ async fn undo_is_owner_bound_and_retained_media_is_not_public_while_deleted() ->
             })?)
         })
         .await?;
-    let deleted = f
-        .form(
-            "/posts/1/delete",
-            &format!("csrf={}&return_to=%2Fhome", f.session.csrf_token),
-            "",
-        )
-        .await?;
+    let delete_fields = format!("csrf={}&return_to=%2Fhome", f.session.csrf_token);
+    let deleted = f.form("/posts/1/delete", &delete_fields, "").await?;
     assert_eq!(deleted.0, 303);
     assert!(deleted.1.contains("/settings/deleted-posts"));
-    assert_eq!(raw(&f, "GET", &file, None, &[], "").await?.0, 404);
+    let owner = Some(f.session.token.as_str());
+    private_upload(&f, "GET", &file, None, "", 404).await?;
+    private_upload(&f, "GET", &file, owner, "", 200).await?;
     assert_eq!(f.form("/posts/1/restore", "csrf=forged", "").await?.0, 403);
     assert_eq!(
         f.form(
@@ -587,7 +697,19 @@ async fn undo_is_owner_bound_and_retained_media_is_not_public_while_deleted() ->
         .0,
         303
     );
-    assert_eq!(raw(&f, "GET", &file, None, &[], "").await?.0, 200);
+    public_upload(&f, &file, None).await?;
+    assert_eq!(f.form("/posts/1/delete", &delete_fields, "").await?.0, 303);
+    f.state
+        .pool
+        .call(|conn| {
+            conn.execute(
+                "UPDATE recoverable_deletions SET expires_at=unixepoch()-1",
+                [],
+            )?;
+            Ok(())
+        })
+        .await?;
+    private_upload(&f, "GET", &file, owner, "", 404).await?;
     Ok(())
 }
 
