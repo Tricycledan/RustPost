@@ -5,6 +5,7 @@ use super::AppError;
 
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
+        let enhanced = matches!(self, Self::PostActionDisabled { enhanced: true, .. });
         let (status, message) = match self {
             Self::BadRequest(message) | Self::InvalidComposerField(_, message) => (StatusCode::BAD_REQUEST, message),
             Self::Unauthorized => (
@@ -12,6 +13,7 @@ impl IntoResponse for AppError {
                 "authentication required".to_owned(),
             ),
             Self::Forbidden => (StatusCode::FORBIDDEN, "forbidden".to_owned()),
+            Self::PostActionDisabled { message, .. } => (StatusCode::FORBIDDEN, message.to_owned()),
             Self::Busy => (StatusCode::SERVICE_UNAVAILABLE, "The server is busy. Please retry shortly.".to_owned()),
             Self::Origin => (StatusCode::FORBIDDEN, "This request could not be verified. Open RustPost directly and submit the form again.".to_owned()),
             Self::Csrf => (StatusCode::FORBIDDEN, "This form has expired or belongs to a different sign-in. Your changes were not saved. Save any unsaved text, reload the page, and try again.".to_owned()),
@@ -26,8 +28,11 @@ impl IntoResponse for AppError {
                 )
             }
         };
-        let mut response =
-            (status, Html(crate::render::error_page(status, &message))).into_response();
+        let mut response = if enhanced {
+            (status, axum::Json(serde_json::json!({"message": message}))).into_response()
+        } else {
+            (status, Html(crate::render::error_page(status, &message))).into_response()
+        };
         response.headers_mut().insert(
             axum::http::header::CACHE_CONTROL,
             axum::http::HeaderValue::from_static("no-store"),

@@ -2,8 +2,8 @@ use std::fmt::Write as _;
 
 use crate::auth::{CurrentUser, Theme};
 use crate::social::{
-    AccountView, FollowRequestView, MediaView, NotificationGroupView, PostView, ProfileTimelineTab,
-    QuotePreview, TimelineEventKind,
+    AccountView, FollowRequestView, MediaView, NotificationGroupView, PostAction, PostActions,
+    PostView, ProfileTimelineTab, QuotePreview, TimelineEventKind,
 };
 use crate::youtube::{self, YoutubeEmbed};
 use axum::http::StatusCode;
@@ -90,10 +90,35 @@ impl<'a> EmptyState<'a> {
         Self { title, message }
     }
 
-    const fn default_posts() -> Self {
+    pub(crate) const fn default_posts() -> Self {
         Self {
             title: "No posts yet.",
             message: "The timeline will fill in once people start posting.",
+        }
+    }
+}
+
+/// Options shared by all cards in one request, including inline results.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PostControls {
+    pub blur_nsfw_media: bool,
+    pub post_edit_window_seconds: u64,
+    pub actions: PostActions,
+}
+
+impl PostControls {
+    const fn defaults(blur_nsfw_media: bool, post_edit_window_seconds: u64) -> Self {
+        Self {
+            blur_nsfw_media,
+            post_edit_window_seconds,
+            actions: PostActions::ALL,
+        }
+    }
+
+    const fn options(self, template: PostRenderOptions) -> PostRenderOptions {
+        PostRenderOptions {
+            blur_nsfw_media: self.blur_nsfw_media,
+            ..template.with_edit_window(self.post_edit_window_seconds)
         }
     }
 }
@@ -257,6 +282,7 @@ pub use forms::{
 pub(crate) mod markdown;
 mod posts;
 pub(crate) use posts::icon_svg;
+use posts::quote_preview_card;
 pub use posts::{
     linkify, pinned_post_with_controls, post_card, post_card_with_controls,
     post_card_with_nsfw_blur, posts, posts_with_controls, posts_with_controls_empty_state,
@@ -264,7 +290,6 @@ pub use posts::{
     thread_post_card_with_nsfw_blur, thread_posts, thread_posts_with_controls,
     thread_posts_with_nsfw_blur,
 };
-use posts::{posts_with_options, quote_preview_card};
 mod notifications;
 pub use notifications::notifications_page;
 use notifications::parse_timestamp;

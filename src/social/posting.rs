@@ -39,6 +39,7 @@ pub async fn create_post_with_options(
     if user_id.is_none() && !settings.accounts.anonymous_mode_enabled {
         anyhow::bail!("anonymous posting is disabled");
     }
+    settings.posts.actions().check_reply(parent_post_id)?;
     if media_ids.len() > settings.posts.max_media_per_post {
         anyhow::bail!("too many media attachments");
     }
@@ -151,6 +152,7 @@ pub(super) fn insert_post_tx(
             return Ok(id);
         }
     }
+    settings.posts.actions().check_reply(parent_post_id)?;
     if let Some(rate) = rate {
         crate::rate_limit::check_in_transaction(tx, rate)?;
     }
@@ -159,10 +161,6 @@ pub(super) fn insert_post_tx(
         "too many media attachments"
     );
     clean_post_text(text, settings.posts.max_text_chars, media_ids.len())?;
-    anyhow::ensure!(
-        parent_post_id.is_none() || settings.posts.allow_replies,
-        "replies are disabled"
-    );
     anyhow::ensure!(
         poll.is_none() || user_id.is_some(),
         "polls require an account"
@@ -495,25 +493,37 @@ pub async fn post_thread(
 }
 
 pub async fn repost(pool: &SqlitePool, user_id: i64, post_id: i64) -> anyhow::Result<bool> {
-    pool.call(move |conn| {
-        let tx = conn.transaction()?;
-        let owner = ensure_post_interaction_accessible_tx(&tx, user_id, post_id)?;
-        if !query::can_reshare(user_id, owner) {
-            anyhow::bail!("cannot repost your own post");
-        }
-        let changed = tx.execute(
-            "INSERT OR IGNORE INTO reposts (user_id, post_id) VALUES (?, ?)",
-            params![user_id, post_id],
-        )?;
-        if changed == 0 {
+    PostActions::ALL.repost(pool, user_id, post_id).await
+}
+
+impl PostActions {
+    pub async fn repost(
+        self,
+        pool: &SqlitePool,
+        user_id: i64,
+        post_id: i64,
+    ) -> anyhow::Result<bool> {
+        pool.call(move |conn| {
+            let tx = conn.transaction()?;
+            self.require(PostAction::Repost)?;
+            let owner = ensure_post_interaction_accessible_tx(&tx, user_id, post_id)?;
+            if !query::can_reshare(user_id, owner) {
+                anyhow::bail!("cannot repost your own post");
+            }
+            let changed = tx.execute(
+                "INSERT OR IGNORE INTO reposts (user_id, post_id) VALUES (?, ?)",
+                params![user_id, post_id],
+            )?;
+            if changed == 0 {
+                tx.commit()?;
+                return Ok(false);
+            }
+            notify_post_owner_tx(&tx, owner, user_id, post_id, "repost", "reposted your post")?;
             tx.commit()?;
-            return Ok(false);
-        }
-        notify_post_owner_tx(&tx, owner, user_id, post_id, "repost", "reposted your post")?;
-        tx.commit()?;
-        Ok(true)
-    })
-    .await
+            Ok(true)
+        })
+        .await
+    }
 }
 
 pub async fn create_quote_post(
@@ -523,6 +533,8 @@ pub async fn create_quote_post(
     quote_post_id: i64,
     text: &str,
 ) -> anyhow::Result<QuotePostOutcome> {
+    let actions = settings.posts.actions();
+    actions.require(PostAction::Quote)?;
     let text = clean_post_text(text, settings.posts.max_text_chars, 0)?;
     let duplicate_text = text.clone();
     let existing_post_id = pool
@@ -555,6 +567,7 @@ pub async fn create_quote_post(
     let allow_mentions = settings.posts.allow_mentions;
     pool.call(move |conn| {
         let tx = conn.transaction()?;
+        actions.require(PostAction::Quote)?;
         let quote_owner = ensure_quote_target_accessible_tx(&tx, user_id, quote_post_id)?;
         let changed = tx.execute(
             "INSERT OR IGNORE INTO posts (user_id, text, quote_post_id) VALUES (?, ?, ?)",

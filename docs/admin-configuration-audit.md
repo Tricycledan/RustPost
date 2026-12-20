@@ -61,10 +61,10 @@ All entries below live in `settings.toml` under their canonical section/key. Non
 | `posts.max_images_per_post` | `usize` | `4` | No | social, server | Restart required; Attachments per post. |
 | `posts.max_videos_per_post` | `usize` | `1` | No | social, server | Restart required; Attachments per post. |
 | `posts.max_media_per_post` | `usize` | `4` | No | social, server | Restart required; Attachments per post. |
-| `posts.allow_reposts` | `bool` | `true` | No | posts runtime | Restart required; Allow this feature. |
-| `posts.allow_replies` | `bool` | `true` | No | posts runtime | Restart required; Allow this feature. |
-| `posts.allow_likes` | `bool` | `true` | No | posts runtime | Restart required; Allow this feature. |
-| `posts.allow_bookmarks` | `bool` | `true` | No | posts runtime | Restart required; Allow this feature. |
+| `posts.allow_reposts` | `bool` | `true` | No | posts runtime | Allow new reposts and quote posts. Existing reposts can still be removed. Changes apply after restart. |
+| `posts.allow_replies` | `bool` | `true` | No | posts runtime | Allow replies, including drafts and scheduled publication. Existing replies stay readable. Changes apply after restart. |
+| `posts.allow_likes` | `bool` | `true` | No | posts runtime | Allow new likes. Existing likes can still be removed. Changes apply after restart. |
+| `posts.allow_bookmarks` | `bool` | `true` | No | posts runtime | Allow new bookmarks. Existing bookmarks can still be removed. Changes apply after restart. |
 | `posts.allow_hashtags` | `bool` | `true` | No | Reserved; hashtag extraction is unconditional | Restart required; Reserved: hashtag extraction currently operates regardless of this flag. |
 | `posts.allow_mentions` | `bool` | `true` | No | social | Restart required; Allow this feature. |
 | `storage.min_free_bytes` | `u64` | `536870912` | Yes | storage, upload, backup | Restart required; Free-space admission target in bytes, not a capacity reservation or guaranteed floor. Concurrent work can consume the same headroom. 0 disables probe. |

@@ -4,8 +4,8 @@ use std::fmt::Write as _;
 
 use super::{
     AccountView, CLIENT_BOOT_SCRIPT, CLIENT_SCRIPT, CurrentUser, EmptyState, FollowButtonState,
-    OnboardingPage, PostRenderOptions, PostView, QuotePreview, SearchRenderOptions, empty_state,
-    icon_svg, notice, posts_with_options, quote_preview_card,
+    OnboardingPage, PostControls, PostView, QuotePreview, SearchRenderOptions, empty_state,
+    icon_svg, notice, quote_preview_card,
 };
 
 pub fn login_form(username: &str, message: Option<&str>) -> String {
@@ -407,18 +407,33 @@ pub fn search_page(
     csrf: Option<&str>,
     options: SearchRenderOptions,
 ) -> String {
-    let form = search_form(site_name, query);
-    let state = if query.is_empty() {
-        empty_state(
-            "Find posts and people",
-            "Search for posts, usernames, mentions, or hashtags.",
-        )
-    } else if users.is_empty() && posts.is_empty() {
-        empty_state("No matching posts or users found.", "Try another search.")
-    } else {
-        search_results(query, users, posts, user, csrf, options)
-    };
-    format!("{form}{state}")
+    PostControls::defaults(options.blur_nsfw_media, options.post_edit_window_seconds)
+        .search_page(site_name, query, users, posts, user, csrf)
+}
+
+impl PostControls {
+    pub fn search_page(
+        self,
+        site_name: &str,
+        query: &str,
+        users: &[AccountView],
+        posts: &[PostView],
+        user: Option<&CurrentUser>,
+        csrf: Option<&str>,
+    ) -> String {
+        let form = search_form(site_name, query);
+        let state = if query.is_empty() {
+            empty_state(
+                "Find posts and people",
+                "Search for posts, usernames, mentions, or hashtags.",
+            )
+        } else if users.is_empty() && posts.is_empty() {
+            empty_state("No matching posts or users found.", "Try another search.")
+        } else {
+            search_results(query, users, posts, user, csrf, self)
+        };
+        format!("{form}{state}")
+    }
 }
 
 pub(super) fn search_form(site_name: &str, query: &str) -> String {
@@ -435,7 +450,7 @@ pub(super) fn search_results(
     posts: &[PostView],
     user: Option<&CurrentUser>,
     csrf: Option<&str>,
-    options: SearchRenderOptions,
+    controls: PostControls,
 ) -> String {
     let total = users.len() + posts.len();
     let plural = if total == 1 { "result" } else { "results" };
@@ -450,17 +465,7 @@ pub(super) fn search_results(
     } else {
         format!(
             "{posts_heading}{}",
-            posts_with_options(
-                posts,
-                user,
-                csrf,
-                PostRenderOptions {
-                    blur_nsfw_media: options.blur_nsfw_media,
-                    ..PostRenderOptions::timeline()
-                        .with_edit_window(options.post_edit_window_seconds)
-                },
-                EmptyState::default_posts(),
-            )
+            controls.timeline(posts, user, csrf, EmptyState::default_posts())
         )
     };
     format!(

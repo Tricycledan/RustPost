@@ -125,10 +125,10 @@ admin_fields! {
     MaxImagesPerPost, max_images_per_post: usize, posts.max_images_per_post, "Maximum images per post", "Attachments per post.", Number, [];
     MaxVideosPerPost, max_videos_per_post: usize, posts.max_videos_per_post, "Maximum videos per post", "Attachments per post.", Number, [];
     MaxMediaPerPost, max_media_per_post: usize, posts.max_media_per_post, "Maximum total media per post", "Attachments per post.", Number, [];
-    AllowReposts, allow_reposts: bool, posts.allow_reposts, "Allow reposts", "Allow this feature.", Boolean, [serde(default = "unchecked")];
-    AllowReplies, allow_replies: bool, posts.allow_replies, "Allow replies", "Allow this feature.", Boolean, [serde(default = "unchecked")];
-    AllowLikes, allow_likes: bool, posts.allow_likes, "Allow likes", "Allow this feature.", Boolean, [serde(default = "unchecked")];
-    AllowBookmarks, allow_bookmarks: bool, posts.allow_bookmarks, "Allow bookmarks", "Allow this feature.", Boolean, [serde(default = "unchecked")];
+    AllowReposts, allow_reposts: bool, posts.allow_reposts, "Allow reposts", "Allow new reposts and quote posts. Existing reposts can still be removed.", Boolean, [serde(default = "unchecked")];
+    AllowReplies, allow_replies: bool, posts.allow_replies, "Allow replies", "Allow replies, including drafts and scheduled publication. Existing replies stay readable.", Boolean, [serde(default = "unchecked")];
+    AllowLikes, allow_likes: bool, posts.allow_likes, "Allow likes", "Allow new likes. Existing likes can still be removed.", Boolean, [serde(default = "unchecked")];
+    AllowBookmarks, allow_bookmarks: bool, posts.allow_bookmarks, "Allow bookmarks", "Allow new bookmarks. Existing bookmarks can still be removed.", Boolean, [serde(default = "unchecked")];
     AllowHashtags, allow_hashtags: bool, posts.allow_hashtags, "Allow hashtags", "Reserved: hashtag extraction currently operates regardless of this flag.", Boolean, [serde(default = "unchecked")];
     AllowMentions, allow_mentions: bool, posts.allow_mentions, "Allow mentions", "Allow this feature.", Boolean, [serde(default = "unchecked")];
     NsfwBlurEnabled, nsfw_blur_enabled: bool, media.nsfw_blur_enabled, "Blur NSFW media", "Blur flagged media unless a user disables their own blur setting.", Boolean, [serde(default = "unchecked")];

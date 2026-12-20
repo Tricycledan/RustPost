@@ -192,6 +192,11 @@ pub(super) async fn edit(
     let csrf = form_csrf(&state, &headers)
         .await?
         .ok_or(AppError::Unauthorized)?;
+    let policy = state
+        .settings
+        .posts
+        .actions()
+        .check_reply(draft.parent_post_id);
     let mut attachments = String::new();
     for item in &draft.media {
         let image_attr = if item.media_kind == "image" {
@@ -213,6 +218,10 @@ pub(super) async fn edit(
                 esc(&item.public_path)
             )
         };
+        if policy.is_err() {
+            attachments.push_str(&preview);
+            continue;
+        }
         let _ = write!(
             attachments,
             r#"<fieldset{image_attr}><legend>Attachment {}</legend>{preview}<label><input type="checkbox" name="retain_media" value="{}" checked> Keep attachment</label><label>Image description<textarea name="existing_alt_{}" maxlength="1000">{}</textarea></label><p>Processing: {}</p></fieldset>"#,
@@ -228,16 +237,27 @@ pub(super) async fn edit(
     });
     let checked = if draft.poll_multiple { " checked" } else { "" };
     let csrf_attr = esc(&csrf);
+    let editor = if let Err(disabled) = policy {
+        format!(
+            r#"<p class="notice">{disabled} You can still read this draft, cancel its schedule or delete it.</p><pre>{}</pre>{attachments}<pre>{}</pre>"#,
+            esc(&draft.text),
+            esc(&draft.poll_options)
+        )
+    } else {
+        format!(
+            r#"<form method="post" action="/drafts/{id}" enctype="multipart/form-data"><input type="hidden" name="csrf" value="{csrf_attr}"><input type="hidden" name="revision" value="{}">{parent}<label>Post text<textarea id="draft-text" name="text" rows="5" data-character-limit="{}">{}</textarea></label>{attachments}<label>Attach more media<input name="media" type="file" multiple accept="image/*,video/mp4,video/webm,video/quicktime" data-composer-media></label><div data-image-descriptions></div><label><input type="checkbox" data-alt-reminder> Remind me if an image has no description</label><noscript><label>New attachment descriptions, one per line in selection order<textarea name="alt_lines"></textarea></label></noscript><label><input type="checkbox" name="nsfw" value="1"> Mark new media as NSFW</label><label>Publish at (UTC)<input type="datetime-local" name="scheduled_at" value="{}"></label><label>Poll choices (2–6, one per line)<textarea name="poll_options" rows="3" maxlength="606">{}</textarea></label><label><input type="checkbox" name="poll_multiple" value="1"{checked}> Allow multiple choices</label><label>Poll closes at (UTC)<input type="datetime-local" name="poll_closes_at" value="{}"></label><button type="submit" name="intent" value="draft">Save draft</button> <button type="submit" name="intent" value="schedule">Schedule</button> <button type="submit" name="intent" value="publish">Publish now</button></form>"#,
+            draft.revision,
+            state.settings.posts.max_text_chars,
+            esc(&draft.text),
+            esc(&time_value(draft.scheduled_at)),
+            esc(&draft.poll_options),
+            esc(&time_value(draft.poll_closes_at)),
+        )
+    };
     let body = format!(
-        r#"<section class="panel"><h1>Edit draft</h1><p>Status: {}. {}</p><p><a href="/drafts">All drafts</a></p><form method="post" action="/drafts/{id}" enctype="multipart/form-data"><input type="hidden" name="csrf" value="{csrf_attr}"><input type="hidden" name="revision" value="{}">{parent}<label>Post text<textarea id="draft-text" name="text" rows="5" data-character-limit="{}">{}</textarea></label>{attachments}<label>Attach more media<input name="media" type="file" multiple accept="image/*,video/mp4,video/webm,video/quicktime" data-composer-media></label><div data-image-descriptions></div><label><input type="checkbox" data-alt-reminder> Remind me if an image has no description</label><noscript><label>New attachment descriptions, one per line in selection order<textarea name="alt_lines"></textarea></label></noscript><label><input type="checkbox" name="nsfw" value="1"> Mark new media as NSFW</label><label>Publish at (UTC)<input type="datetime-local" name="scheduled_at" value="{}"></label><label>Poll choices (2–6, one per line)<textarea name="poll_options" rows="3" maxlength="606">{}</textarea></label><label><input type="checkbox" name="poll_multiple" value="1"{checked}> Allow multiple choices</label><label>Poll closes at (UTC)<input type="datetime-local" name="poll_closes_at" value="{}"></label><button type="submit" name="intent" value="draft">Save draft</button> <button type="submit" name="intent" value="schedule">Schedule</button> <button type="submit" name="intent" value="publish">Publish now</button></form><form method="post" action="/drafts/{id}/cancel"><input type="hidden" name="csrf" value="{csrf_attr}"><input type="hidden" name="revision" value="{}"><button>Cancel scheduled publication</button></form><form method="post" action="/drafts/{id}/delete"><input type="hidden" name="csrf" value="{csrf_attr}"><input type="hidden" name="revision" value="{}"><button>Delete draft</button></form></section>"#,
+        r#"<section class="panel"><h1>Edit draft</h1><p>Status: {}. {}</p><p><a href="/drafts">All drafts</a></p>{editor}<form method="post" action="/drafts/{id}/cancel"><input type="hidden" name="csrf" value="{csrf_attr}"><input type="hidden" name="revision" value="{}"><button>Cancel scheduled publication</button></form><form method="post" action="/drafts/{id}/delete"><input type="hidden" name="csrf" value="{csrf_attr}"><input type="hidden" name="revision" value="{}"><button>Delete draft</button></form></section>"#,
         esc(&draft.status),
         esc(&draft.error),
-        draft.revision,
-        state.settings.posts.max_text_chars,
-        esc(&draft.text),
-        esc(&time_value(draft.scheduled_at)),
-        esc(&draft.poll_options),
-        esc(&time_value(draft.poll_closes_at)),
         draft.revision,
         draft.revision
     );
@@ -255,6 +275,12 @@ pub(super) async fn update(
 ) -> AppResult<Response> {
     let user = require_active_user(&state, &headers).await?;
     let previous = owned(&state, user.id, id).await?;
+    state
+        .settings
+        .posts
+        .actions()
+        .check_reply(previous.parent_post_id)
+        .map_err(|err| post_actions::disabled_action(&headers, err))?;
     let mut form = posting::parse_post_create(&state, &headers, Some(user.id), multipart).await?;
     validate_csrf(&state.pool, &headers, &form.csrf_token).await?;
     if form

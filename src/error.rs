@@ -29,6 +29,11 @@ pub enum AppError {
     Unauthorized,
     #[error("forbidden")]
     Forbidden,
+    #[error("{message}")]
+    PostActionDisabled {
+        message: &'static str,
+        enhanced: bool,
+    },
     #[error("form security token expired or changed")]
     Csrf,
     #[error("request origin could not be verified")]

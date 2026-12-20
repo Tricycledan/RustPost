@@ -12,6 +12,16 @@ Cancel a schedule to return it to an editable draft, or delete it. Editing uses 
 
 The composer carries a random submission key. Retrying the same form after a lost response returns the committed post and does not consume another posting-rate allowance. A fresh composer has a new key and can intentionally publish the same text. Reloading a form after an uncertain response starts a new submission, so check your profile first. This is request deduplication, not text-based duplicate detection.
 
+## Post action switches
+
+The four switches in `[posts]` default to `true`. Changes saved in **Admin → Deep settings** take effect on restart. Existing posts, counts, bookmarks and like privacy keep their usual visibility rules.
+
+- `allow_reposts` controls both reposts and quote posts. When off, you can still undo an existing repost or delete your own quote.
+- `allow_likes` and `allow_bookmarks` control adding each relationship. You can still unlike a post or remove a bookmark.
+- `allow_replies` controls account and guest replies, including reply drafts. When off, existing reply drafts remain readable and their owners can cancel a schedule or delete the draft. A reply due while disabled stays private and shows a failure message. After replies are enabled again, its owner can edit and reschedule it. Root posts and their drafts remain available.
+
+Disabled creation attempts do not consume a rate allowance or notify anyone.
+
 ## Describe images
 
 Selecting images shows local previews and a separate description field for each image, up to 1,000 characters. Describe the relevant content rather than repeating surrounding post text. Saved drafts retain descriptions, which can be reviewed beside existing attachments. Without JavaScript, use the per-line description field in the same attachment order.

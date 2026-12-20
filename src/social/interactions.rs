@@ -20,20 +20,27 @@ pub(super) fn clean_muted_word(term: &str) -> anyhow::Result<String> {
 }
 
 pub async fn like(pool: &SqlitePool, user_id: i64, post_id: i64) -> anyhow::Result<()> {
-    pool.call(move |conn| {
-        let tx = conn.transaction()?;
-        let owner = ensure_post_interaction_accessible_tx(&tx, user_id, post_id)?;
-        let changed = tx.execute(
-            "INSERT OR IGNORE INTO likes (user_id, post_id) VALUES (?, ?)",
-            params![user_id, post_id],
-        )?;
-        if changed > 0 {
-            notify_post_owner_tx(&tx, owner, user_id, post_id, "like", "liked your post")?;
-        }
-        tx.commit()?;
-        Ok(())
-    })
-    .await
+    PostActions::ALL.like(pool, user_id, post_id).await
+}
+
+impl PostActions {
+    pub async fn like(self, pool: &SqlitePool, user_id: i64, post_id: i64) -> anyhow::Result<()> {
+        pool.call(move |conn| {
+            let tx = conn.transaction()?;
+            self.require(PostAction::Like)?;
+            let owner = ensure_post_interaction_accessible_tx(&tx, user_id, post_id)?;
+            let changed = tx.execute(
+                "INSERT OR IGNORE INTO likes (user_id, post_id) VALUES (?, ?)",
+                params![user_id, post_id],
+            )?;
+            if changed > 0 {
+                notify_post_owner_tx(&tx, owner, user_id, post_id, "like", "liked your post")?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+    }
 }
 
 pub async fn unlike(pool: &SqlitePool, user_id: i64, post_id: i64) -> anyhow::Result<()> {
@@ -48,17 +55,29 @@ pub async fn unlike(pool: &SqlitePool, user_id: i64, post_id: i64) -> anyhow::Re
 }
 
 pub async fn bookmark(pool: &SqlitePool, user_id: i64, post_id: i64) -> anyhow::Result<()> {
-    pool.call(move |conn| {
-        let tx = conn.transaction()?;
-        ensure_post_interaction_accessible_tx(&tx, user_id, post_id)?;
-        tx.execute(
-            "INSERT OR IGNORE INTO bookmarks (user_id, post_id) VALUES (?, ?)",
-            params![user_id, post_id],
-        )?;
-        tx.commit()?;
-        Ok(())
-    })
-    .await
+    PostActions::ALL.bookmark(pool, user_id, post_id).await
+}
+
+impl PostActions {
+    pub async fn bookmark(
+        self,
+        pool: &SqlitePool,
+        user_id: i64,
+        post_id: i64,
+    ) -> anyhow::Result<()> {
+        pool.call(move |conn| {
+            let tx = conn.transaction()?;
+            self.require(PostAction::Bookmark)?;
+            ensure_post_interaction_accessible_tx(&tx, user_id, post_id)?;
+            tx.execute(
+                "INSERT OR IGNORE INTO bookmarks (user_id, post_id) VALUES (?, ?)",
+                params![user_id, post_id],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+    }
 }
 
 /// A visible anonymous post has no account to notify. A missing or inaccessible

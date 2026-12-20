@@ -695,12 +695,11 @@ async fn home(
         "{}{feed_switch}{}{}",
         render::page_header("Home Feed", selected),
         composer,
-        render::posts_with_controls(
+        post_controls(&state, user.as_ref()).timeline(
             posts,
             user.as_ref(),
             csrf.as_deref(),
-            blur_nsfw_media(&state, user.as_ref()),
-            state.settings.posts.post_edit_window_seconds,
+            render::EmptyState::default_posts(),
         )
     );
     let body = format!("{body}{navigation}");
@@ -811,6 +810,14 @@ async fn page_layout(
 async fn posting_enabled_for(state: &AppState, user: Option<&CurrentUser>) -> AppResult<bool> {
     let instance = instance::load(&state.pool).await?;
     Ok(!instance.maintenance_mode || user.is_some_and(|user| user.is_admin))
+}
+
+fn post_controls(state: &AppState, user: Option<&CurrentUser>) -> render::PostControls {
+    render::PostControls {
+        blur_nsfw_media: blur_nsfw_media(state, user),
+        post_edit_window_seconds: state.settings.posts.post_edit_window_seconds,
+        actions: state.settings.posts.actions(),
+    }
 }
 
 fn blur_nsfw_media(state: &AppState, user: Option<&CurrentUser>) -> bool {

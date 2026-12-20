@@ -622,16 +622,16 @@ max_videos_per_post = {max_videos_per_post}
 # Maximum total media attachments allowed on one post.
 max_media_per_post = {max_media_per_post}
 
-# Allow users to repost posts.
+# Allow new reposts and quote posts. Existing reposts can still be removed.
 allow_reposts = {allow_reposts}
 
-# Allow replies to posts.
+# Allow replies, including drafts and scheduled publication. Existing replies stay readable.
 allow_replies = {allow_replies}
 
-# Allow likes on posts.
+# Allow new likes. Existing likes can still be removed.
 allow_likes = {allow_likes}
 
-# Allow users to bookmark posts.
+# Allow new bookmarks. Existing bookmarks can still be removed.
 allow_bookmarks = {allow_bookmarks}
 
 # Link hashtag text to hashtag feeds.

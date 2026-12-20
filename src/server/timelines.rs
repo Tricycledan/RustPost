@@ -38,14 +38,8 @@ pub(super) async fn bookmarks(
             "Use the history links to see other saved posts.",
         )
     };
-    let list = render::posts_with_controls_empty_state(
-        posts,
-        Some(&user),
-        csrf.as_deref(),
-        blur_nsfw_media(&state, Some(&user)),
-        state.settings.posts.post_edit_window_seconds,
-        empty,
-    );
+    let list =
+        post_controls(&state, Some(&user)).timeline(posts, Some(&user), csrf.as_deref(), empty);
     let template = if posts.is_empty() {
         String::new()
     } else {
@@ -125,17 +119,13 @@ pub(super) async fn search(
     let users = &result.users;
     let posts = &result.posts;
     let csrf = form_csrf(&state, &headers).await?;
-    let mut body = render::search_page(
+    let mut body = post_controls(&state, user.as_ref()).search_page(
         &state.settings.site.name,
         &q,
         users,
         posts,
         user.as_ref(),
         csrf.as_deref(),
-        render::SearchRenderOptions {
-            blur_nsfw_media: blur_nsfw_media(&state, user.as_ref()),
-            post_edit_window_seconds: state.settings.posts.post_edit_window_seconds,
-        },
     );
     let encoded = encode_query_component(&q);
     if result.has_more_posts

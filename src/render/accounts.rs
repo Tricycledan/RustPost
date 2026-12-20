@@ -4,7 +4,7 @@ use std::fmt::Write as _;
 
 use super::{
     CurrentUser, EmptyState, FollowButtonState, FollowRequestDirection, FollowRequestView,
-    PostView, ProfileTimelineTab, compact_empty_state, layout,
+    PostControls, PostView, ProfileTimelineTab, compact_empty_state, layout,
 };
 
 pub fn thread_back_control() -> String {
@@ -227,8 +227,7 @@ pub struct ProfileActivity<'a> {
     pub activity_note: Option<(&'static str, &'static str)>,
     pub viewer: Option<&'a CurrentUser>,
     pub csrf: Option<&'a str>,
-    pub blur_nsfw_media: bool,
-    pub post_edit_window_seconds: u64,
+    pub post_controls: PostControls,
 }
 
 pub fn profile_page(profile: &ProfileHeader<'_>, activity: &ProfileActivity<'_>) -> String {
@@ -295,13 +294,9 @@ pub fn profile_page(profile: &ProfileHeader<'_>, activity: &ProfileActivity<'_>)
         count_label(following, "following", "following"),
     );
     let pinned = activity.pinned.map_or_else(String::new, |post| {
-        super::pinned_post_with_controls(
-            post,
-            activity.viewer,
-            activity.csrf,
-            activity.blur_nsfw_media,
-            activity.post_edit_window_seconds,
-        )
+        activity
+            .post_controls
+            .pinned(post, activity.viewer, activity.csrf)
     });
     let tabs = super::profile_tabs(profile_username, activity.active_tab);
     let timeline = profile_timeline(activity);
@@ -327,12 +322,10 @@ fn profile_timeline(activity: &ProfileActivity<'_>) -> String {
     let mut timeline = if let Some((title, message)) = activity.activity_note {
         super::empty_state(title, message)
     } else {
-        super::posts_with_controls_empty_state(
+        activity.post_controls.timeline(
             activity.posts,
             activity.viewer,
             activity.csrf,
-            activity.blur_nsfw_media,
-            activity.post_edit_window_seconds,
             profile_tab_empty_state(activity.active_tab),
         )
     };

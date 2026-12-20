@@ -25,13 +25,82 @@ pub(super) async fn save_upload_inner(
     paths: &RuntimePaths,
     ffmpeg: &FfmpegStatus,
     owner_user_id: Option<i64>,
-    mut field: Field<'_>,
+    field: Field<'_>,
     required_image_label: Option<&'static str>,
 ) -> anyhow::Result<PendingMedia> {
     let _temp_operation = crate::runtime::begin_temp_operation();
-    let _permit = tokio::time::timeout(std::time::Duration::from_secs(30), UPLOADS.acquire())
-        .await
-        .map_err(|_| anyhow::anyhow!("uploads are busy; try again shortly"))??;
+    let _permit = upload_permit().await?;
+    let upload = stage_upload(pool, settings, paths, owner_user_id, field).await?;
+    let context = UploadContext {
+        pool,
+        settings,
+        paths,
+        ffmpeg,
+        background: required_image_label.is_none(),
+    };
+    save_staged_upload(&context, upload, required_image_label).await
+}
+
+async fn upload_permit() -> anyhow::Result<tokio::sync::SemaphorePermit<'static>> {
+    Ok(
+        tokio::time::timeout(std::time::Duration::from_secs(30), UPLOADS.acquire())
+            .await
+            .map_err(|_| anyhow::anyhow!("uploads are busy; try again shortly"))??,
+    )
+}
+
+/// Keep bytes in bounded temporary storage until all multipart fields, including
+/// a possible reply target after the file, have passed admission.
+pub struct PostUpload {
+    upload: StagedUpload,
+    _operation: crate::runtime::TempOperationGuard,
+}
+
+impl PostUpload {
+    pub async fn stage(
+        pool: &SqlitePool,
+        settings: &Settings,
+        paths: &RuntimePaths,
+        owner_user_id: Option<i64>,
+        field: Field<'_>,
+    ) -> anyhow::Result<Self> {
+        let operation = crate::runtime::begin_temp_operation();
+        let _permit = upload_permit().await?;
+        let upload = stage_upload(pool, settings, paths, owner_user_id, field).await?;
+        Ok(Self {
+            upload,
+            _operation: operation,
+        })
+    }
+
+    pub async fn save(
+        self,
+        pool: &SqlitePool,
+        settings: &Settings,
+        paths: &RuntimePaths,
+        ffmpeg: &FfmpegStatus,
+    ) -> anyhow::Result<i64> {
+        let _permit = upload_permit().await?;
+        let context = UploadContext {
+            pool,
+            settings,
+            paths,
+            ffmpeg,
+            background: true,
+        };
+        Ok(save_staged_upload(&context, self.upload, None)
+            .await?
+            .accept())
+    }
+}
+
+async fn stage_upload(
+    pool: &SqlitePool,
+    settings: &Settings,
+    paths: &RuntimePaths,
+    owner_user_id: Option<i64>,
+    mut field: Field<'_>,
+) -> anyhow::Result<StagedUpload> {
     let original_filename = field.file_name().unwrap_or("upload").to_owned();
     reject_path_tricks(&original_filename)?;
     let id = Uuid::new_v4().simple().to_string();
@@ -47,25 +116,13 @@ pub(super) async fn save_upload_inner(
         crate::storage_limits::Reservation::new(pool, settings, paths, owner_user_id).await?;
     let bytes =
         write_upload_to_staging(settings, staging.path(), &mut field, file, &reservation).await?;
-    let context = UploadContext {
-        pool,
-        settings,
-        paths,
-        ffmpeg,
-        background: required_image_label.is_none(),
-    };
-    save_staged_upload(
-        &context,
-        StagedUpload {
-            reservation,
-            owner_user_id,
-            original_filename,
-            staging,
-            bytes,
-        },
-        required_image_label,
-    )
-    .await
+    Ok(StagedUpload {
+        reservation,
+        owner_user_id,
+        original_filename,
+        staging,
+        bytes,
+    })
 }
 
 pub(super) async fn save_staged_upload(

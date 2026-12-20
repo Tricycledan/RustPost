@@ -53,12 +53,7 @@ impl Fixture {
         let session = auth::create_session(&pool, user_id).await?;
         let tor = crate::tor::validate_startup(&settings.tor);
         let state = AppState::new(pool, settings, paths, ffmpeg, tor);
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let address = listener.local_addr()?;
-        let app = router(state.clone()).into_make_service_with_connect_info::<SocketAddr>();
-        let task = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
+        let (address, task) = Self::serve(&state).await?;
         Ok(Self {
             state,
             user_id,
@@ -67,6 +62,36 @@ impl Fixture {
             task,
             directory,
         })
+    }
+
+    async fn serve(
+        state: &Arc<AppState>,
+    ) -> anyhow::Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let app = router(state.clone()).into_make_service_with_connect_info::<SocketAddr>();
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        Ok((address, task))
+    }
+
+    async fn restart(&mut self) -> anyhow::Result<()> {
+        self.task.abort();
+        let _ = (&mut self.task).await;
+        let config = crate::config::Config::load(Some(&self.state.paths.data_dir), None, false)?;
+        let pool = crate::db::connect(&config.paths.database_path).await?;
+        crate::db::migrate(&pool).await?;
+        let tor = crate::tor::validate_startup(&config.settings.tor);
+        self.state = AppState::new(
+            pool,
+            config.settings,
+            config.paths,
+            self.state.ffmpeg.clone(),
+            tor,
+        );
+        (self.address, self.task) = Self::serve(&self.state).await?;
+        Ok(())
     }
 
     async fn request(

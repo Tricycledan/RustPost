@@ -177,8 +177,7 @@ pub(super) async fn profile(
             activity_note,
             viewer: user.as_ref(),
             csrf: csrf.as_deref(),
-            blur_nsfw_media: blur_nsfw_media(&state, user.as_ref()),
-            post_edit_window_seconds: state.settings.posts.post_edit_window_seconds,
+            post_controls: post_controls(&state, user.as_ref()),
         },
     );
     Ok(Html(

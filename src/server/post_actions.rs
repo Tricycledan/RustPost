@@ -2,6 +2,13 @@
 
 use super::*;
 
+pub(super) fn disabled_action(headers: &HeaderMap, disabled: social::DisabledAction) -> AppError {
+    AppError::PostActionDisabled {
+        message: disabled.0,
+        enhanced: enhanced_request(headers),
+    }
+}
+
 pub(super) async fn ensure_parent_post_exists(pool: &SqlitePool, parent_id: i64) -> AppResult<()> {
     let exists = pool
         .call(move |conn| {
