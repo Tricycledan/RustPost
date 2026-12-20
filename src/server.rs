@@ -152,7 +152,7 @@ pub fn spawn_maintenance_scheduler_observed(
                 match crate::account::recover_pending_media_deletions(&pool, &paths).await {
                     Ok(0) => {}
                     Ok(recovered) => {
-                        tracing::info!(recovered, "recovered interrupted media cleanup")
+                        tracing::info!(recovered, "recovered interrupted media cleanup");
                     }
                     Err(error) => {
                         failed = true;

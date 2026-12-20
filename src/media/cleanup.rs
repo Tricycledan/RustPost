@@ -10,7 +10,7 @@ use rusqlite::{OptionalExtension as _, Transaction};
 
 use crate::runtime::RuntimePaths;
 
-pub(crate) struct ManagedFiles<'a> {
+pub struct ManagedFiles<'a> {
     paths: &'a RuntimePaths,
     roots: [(&'a Path, PathBuf); 4],
 }
@@ -124,7 +124,7 @@ impl<'a> ManagedFiles<'a> {
     }
 }
 
-pub(crate) fn file_metadata(path: &Path) -> anyhow::Result<Option<fs::Metadata>> {
+pub fn file_metadata(path: &Path) -> anyhow::Result<Option<fs::Metadata>> {
     match fs::symlink_metadata(path) {
         Ok(metadata) => {
             ensure!(metadata.is_file(), "not a regular media file");
@@ -141,7 +141,7 @@ const BATCH_SIZE: usize = 128;
 /// A hint for immediate work, never proof of ownership. Replay always
 /// reads the actual committed record again under the write lock.
 #[derive(Default)]
-pub(crate) struct Batch(Vec<String>);
+pub struct Batch(Vec<String>);
 
 impl Batch {
     /// Once the caller commits, a cleanup error must not turn the committed
@@ -159,7 +159,7 @@ impl Batch {
 
 /// Capture a replacement guard without reading potentially large media on
 /// the database worker. Restores independently revoke all archived records.
-pub(crate) fn fingerprint(metadata: &fs::Metadata) -> anyhow::Result<String> {
+pub fn fingerprint(metadata: &fs::Metadata) -> anyhow::Result<String> {
     let modified = metadata
         .modified()?
         .duration_since(std::time::UNIX_EPOCH)?
@@ -184,7 +184,7 @@ pub(crate) fn fingerprint(metadata: &fs::Metadata) -> anyhow::Result<String> {
     }
 }
 
-pub(crate) fn unlink_matching(
+pub fn unlink_matching(
     path: &Path,
     expected: &str,
     unlink: impl FnOnce(&Path) -> std::io::Result<()>,
@@ -203,7 +203,7 @@ pub(crate) fn unlink_matching(
     }
 }
 
-pub(crate) fn enqueue(
+pub fn enqueue(
     tx: &Transaction<'_>,
     paths: &RuntimePaths,
     candidates: BTreeSet<String>,
@@ -235,10 +235,7 @@ pub(crate) fn enqueue(
     Ok(batch)
 }
 
-pub(crate) fn recover(
-    conn: &mut rusqlite::Connection,
-    paths: &RuntimePaths,
-) -> anyhow::Result<usize> {
+pub fn recover(conn: &mut rusqlite::Connection, paths: &RuntimePaths) -> anyhow::Result<usize> {
     replay(conn, paths, None, |path| fs::remove_file(path))
 }
 

@@ -35,7 +35,7 @@ fn referenced(tx: &rusqlite::Transaction<'_>, media_id: i64) -> rusqlite::Result
 
 /// Call after detaching the subject's references, in the same transaction.
 /// Promote surviving aliases before evaluating the final set of paths.
-pub(crate) fn remove_unreferenced(
+pub fn remove_unreferenced(
     tx: &rusqlite::Transaction<'_>,
     paths: &RuntimePaths,
     media_ids: impl IntoIterator<Item = i64>,
@@ -162,7 +162,7 @@ pub async fn delete_post_media(
 
 /// Transfer responsibility from the undo marker to committed file records.
 /// A stale purge must never consume a renewed deadline or a restored post.
-pub(crate) fn detach_final_post(
+pub fn detach_final_post(
     tx: &rusqlite::Transaction<'_>,
     paths: &RuntimePaths,
     post_id: i64,
