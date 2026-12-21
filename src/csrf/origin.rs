@@ -380,14 +380,73 @@ pub async fn request_guard(
             .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     }
     if request_media || request_favicon {
-        response.headers_mut().insert(
-            header::CONTENT_SECURITY_POLICY,
-            HeaderValue::from_static("sandbox; default-src 'none'; style-src 'unsafe-inline'"),
-        );
+        // The generated Markdown reader supplies its own script-free policy.
+        // Keep the existing sandbox on all raw uploads and favicons.
+        response
+            .headers_mut()
+            .entry(header::CONTENT_SECURITY_POLICY)
+            .or_insert(HeaderValue::from_static(
+                "sandbox; default-src 'none'; style-src 'unsafe-inline'",
+            ));
     }
     response.headers_mut().insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
     response
+}
+
+#[tokio::test]
+async fn forwarded_scheme_and_client_require_a_trusted_non_onion_peer() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let paths = crate::config::RuntimePaths::from_data_dir(directory.path().join("instance"));
+    paths.ensure()?;
+    let pool = crate::db::connect(&paths.database_path).await?;
+    let mut settings = crate::config::Settings::default();
+    settings.server.cookie_secure = true;
+    settings.server.trusted_proxy_cidrs = vec!["127.0.0.0/8".to_owned()];
+    let tor = crate::tor::validate_startup(&settings.tor);
+    let ffmpeg = crate::ffmpeg::FfmpegStatus {
+        available: false,
+        version: String::new(),
+        supports_webp: false,
+        supports_vp9: false,
+        error: None,
+    };
+    let state = AppState::new(pool, settings, paths, ffmpeg, tor);
+    let check = |peer: SocketAddr,
+                 host: &str,
+                 scheme: &str,
+                 onion: bool|
+     -> anyhow::Result<RequestSecurity> {
+        let mut request = Request::builder()
+            .header(header::HOST, host)
+            .header("X-Forwarded-Proto", scheme)
+            .header("X-Forwarded-For", "198.51.100.7, 192.0.2.11, 127.0.0.3")
+            .extension(axum::extract::ConnectInfo(peer))
+            .body(axum::body::Body::empty())?;
+        if onion {
+            request.extensions_mut().insert(OnionTransport);
+        }
+        let (_, security) =
+            destination(&state, &request).map_err(|error| anyhow::anyhow!("{error:?}"))?;
+        Ok(security)
+    };
+
+    let proxy = "127.0.0.1:8080".parse::<SocketAddr>()?;
+    let proxied = check(proxy, "social.example.com", "http", false)?;
+    assert!(!proxied.secure_cookie);
+    assert_eq!(proxied.client_ip, Some("192.0.2.11".parse()?));
+    assert!(check(proxy, "social.example.com", "https", false)?.secure_cookie);
+    let peer = "203.0.113.9:8000".parse::<SocketAddr>()?;
+    let direct = check(peer, "social.example.com", "http", false)?;
+    assert!(direct.secure_cookie);
+    assert_eq!(direct.client_ip, Some(peer.ip()));
+    for (host, transport) in [("social.example.com", true), ("example.onion", false)] {
+        let onion = check(proxy, host, "https", transport)?;
+        assert!(!onion.secure_cookie);
+        assert_eq!(onion.client_ip, Some(proxy.ip()));
+        assert_eq!(onion.onion, transport);
+    }
+    Ok(())
 }

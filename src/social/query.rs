@@ -1,9 +1,11 @@
 //! Query for the social subsystem.
 
+use std::fmt::Write as _;
+
 use super::*;
 
 pub(super) fn base_post_query() -> String {
-    r#"
+    r"
     SELECT 'post' AS event_kind, 'p:' || p.id AS event_id, p.created_at AS event_created_at,
       NULL AS repost_user_id, NULL AS repost_username, NULL AS repost_display_name, NULL AS repost_created_at,
       0 AS original_unavailable,
@@ -21,11 +23,11 @@ pub(super) fn base_post_query() -> String {
     LEFT JOIN media pic ON pic.id = u.profile_picture_media_id
     WHERE p.is_deleted = 0
       AND (p.user_id IS NULL OR (u.is_deleted = 0 AND u.is_suspended = 0))
-    "#.to_owned()
+    ".to_owned()
 }
 
 pub(super) fn base_repost_query() -> String {
-    r#"
+    r"
     SELECT 'repost' AS event_kind, 'r:' || r.id AS event_id, r.created_at AS event_created_at,
       ru.id AS repost_user_id, ru.username AS repost_username, ru.display_name AS repost_display_name, r.created_at AS repost_created_at,
       CASE WHEN p.id IS NULL OR p.is_deleted != 0 THEN 1 ELSE 0 END AS original_unavailable,
@@ -47,7 +49,7 @@ pub(super) fn base_repost_query() -> String {
     LEFT JOIN media pic ON pic.id = u.profile_picture_media_id
     WHERE ru.is_deleted = 0 AND ru.is_suspended = 0
       AND (p.user_id IS NULL OR (u.is_deleted = 0 AND u.is_suspended = 0))
-    "#.to_owned()
+    ".to_owned()
 }
 
 pub(super) async fn post_events(
@@ -220,18 +222,22 @@ pub(super) fn append_viewer_filters(
     viewer_id: Option<i64>,
 ) {
     if viewer_id.is_some() {
-        sql.push_str(&format!(
+        let _ = write!(
+            sql,
             " AND ({user_column} IS NULL OR {user_column} NOT IN (SELECT blocked_id FROM blocks WHERE blocker_id = ?))"
-        ));
-        sql.push_str(&format!(
+        );
+        let _ = write!(
+            sql,
             " AND ({user_column} IS NULL OR {user_column} NOT IN (SELECT muted_id FROM mutes WHERE muter_id = ?))"
-        ));
-        sql.push_str(&format!(
+        );
+        let _ = write!(
+            sql,
             " AND ({user_column} IS NULL OR NOT EXISTS (SELECT 1 FROM blocks WHERE blocker_id = {user_column} AND blocked_id = ?))"
-        ));
-        sql.push_str(&format!(
+        );
+        let _ = write!(
+            sql,
             " AND ({user_column} IS NULL OR {user_column} = ? OR NOT EXISTS (SELECT 1 FROM muted_words mw WHERE mw.user_id = ? AND rustpost_muted_word_match({text_column}, mw.normalized_term)))"
-        ));
+        );
     }
 }
 
@@ -366,7 +372,7 @@ pub(super) fn enrich_posts(
             viewer_bookmarked: viewer_bookmarks.contains(&id),
             viewer_reposted: viewer_reposts.contains(&id),
             viewer_can_repost: viewer_id
-                .is_some_and(|user_id| !unavailable && row.user_id != Some(user_id)),
+                .is_some_and(|user_id| !unavailable && can_reshare(user_id, row.user_id)),
             pinned_by_author: row.pinned_by_author,
             original_unavailable: unavailable,
             reposted_by_user_id: row.repost_user_id,
@@ -408,13 +414,13 @@ pub(super) fn media_for_posts(
         return Ok(HashMap::new());
     }
     let sql = format!(
-        r#"
+        r"
         SELECT pm.post_id, m.public_path, m.mime_type, m.media_kind, m.alt_text, m.is_nsfw, m.id, m.conversion_state
         FROM post_media pm
         JOIN media m ON m.id = pm.media_id
         WHERE pm.post_id IN ({})
         ORDER BY pm.post_id ASC, pm.position ASC
-        "#,
+        ",
         sql_placeholders(post_ids.len())
     );
     let mut stmt = conn.prepare(&sql)?;
@@ -448,12 +454,12 @@ pub(super) fn youtube_embeds_for_posts(
         return Ok(HashMap::new());
     }
     let sql = format!(
-        r#"
+        r"
         SELECT post_id, video_id, title
         FROM post_embeds
         WHERE provider = 'youtube' AND post_id IN ({})
         ORDER BY post_id ASC, position ASC, id ASC
-        "#,
+        ",
         sql_placeholders(post_ids.len())
     );
     let mut stmt = conn.prepare(&sql)?;
@@ -508,13 +514,13 @@ pub(super) fn visible_like_counts(
         return Ok(HashMap::new());
     }
     let sql = format!(
-        r#"
+        r"
         SELECT l.post_id, COUNT(*)
         FROM likes l
         JOIN users u ON u.id = l.user_id AND u.is_deleted = 0
         WHERE l.post_id IN ({}) AND (u.liked_posts_public != 0 OR l.user_id = ?)
         GROUP BY l.post_id
-        "#,
+        ",
         sql_placeholders(post_ids.len())
     );
     let mut bindings = Vec::with_capacity(post_ids.len() + 1);
@@ -536,13 +542,13 @@ pub(super) fn quote_previews(
         return Ok(HashMap::new());
     }
     let mut sql = format!(
-        r#"
+        r"
         SELECT q.id, q.user_id, u.username, u.display_name, q.anonymous_label, q.text, q.created_at
         FROM posts q
         LEFT JOIN users u ON u.id = q.user_id
         WHERE q.id IN ({}) AND q.is_deleted = 0
           AND (q.user_id IS NULL OR (u.is_deleted = 0 AND u.is_suspended = 0))
-        "#,
+        ",
         sql_placeholders(quote_ids.len())
     );
     append_viewer_filters(&mut sql, "q.user_id", "q.text", viewer_id);
@@ -568,55 +574,29 @@ pub(super) fn map_quote_preview_row(row: &Row<'_>) -> rusqlite::Result<QuotePrev
     })
 }
 
+pub(super) fn can_reshare(user_id: i64, owner: Option<i64>) -> bool {
+    owner != Some(user_id)
+}
+
 pub(super) fn ensure_quote_target_accessible_tx(
     tx: &rusqlite::Transaction<'_>,
     user_id: i64,
     post_id: i64,
-) -> anyhow::Result<()> {
-    let owner: Option<i64> = tx
-        .query_row(
-            r#"
-            SELECT p.user_id
-            FROM posts p
-            JOIN users u ON u.id = p.user_id
-            WHERE p.id = ? AND p.is_deleted = 0
-              AND u.is_deleted = 0 AND u.is_suspended = 0
-            "#,
-            [post_id],
-            |row| row.get(0),
-        )
-        .optional()?;
-    let Some(owner) = owner else {
-        anyhow::bail!("post not found");
-    };
-    if owner == user_id {
+) -> anyhow::Result<Option<i64>> {
+    let owner = ensure_post_interaction_accessible_tx(tx, user_id, post_id)?;
+    if !can_reshare(user_id, owner) {
         anyhow::bail!("cannot quote repost your own post");
     }
-    if user_relation_exists_tx(tx, "blocks", user_id, owner)?
-        || user_relation_exists_tx(tx, "mutes", user_id, owner)?
-        || user_relation_exists_tx(tx, "blocks", owner, user_id)?
+    if let Some(owner) = owner
+        && tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM mutes WHERE muter_id = ? AND muted_id = ?)",
+            params![user_id, owner],
+            |row| row.get::<_, bool>(0),
+        )?
     {
         anyhow::bail!("post not found");
     }
-    Ok(())
-}
-
-pub(super) fn user_relation_exists_tx(
-    tx: &rusqlite::Transaction<'_>,
-    table: &str,
-    left_id: i64,
-    right_id: i64,
-) -> anyhow::Result<bool> {
-    let (left_column, right_column) = match table {
-        "blocks" => ("blocker_id", "blocked_id"),
-        "mutes" => ("muter_id", "muted_id"),
-        _ => anyhow::bail!("unsupported relation table"),
-    };
-    let sql = format!("SELECT 1 FROM {table} WHERE {left_column} = ? AND {right_column} = ?");
-    Ok(tx
-        .query_row(&sql, params![left_id, right_id], |_| Ok(()))
-        .optional()?
-        .is_some())
+    Ok(owner)
 }
 
 pub(super) fn youtube_embeds_for_post_conn(
@@ -624,12 +604,12 @@ pub(super) fn youtube_embeds_for_post_conn(
     post_id: i64,
 ) -> rusqlite::Result<Vec<YoutubeEmbed>> {
     let mut stmt = conn.prepare(
-        r#"
+        r"
         SELECT video_id, title
         FROM post_embeds
         WHERE post_id = ? AND provider = 'youtube'
         ORDER BY position ASC, id ASC
-        "#,
+        ",
     )?;
     let rows = stmt
         .query_map([post_id], |row| {
@@ -669,7 +649,7 @@ pub(super) fn replace_youtube_embeds_tx(
         let position = i64::try_from(position)?;
         let title = embed.title.as_deref();
         tx.execute(
-            r#"
+            r"
             INSERT INTO post_embeds (
                 post_id,
                 provider,
@@ -683,7 +663,7 @@ pub(super) fn replace_youtube_embeds_tx(
                 fetched_at
             )
             VALUES (?, 'youtube', ?, ?, ?, ?, ?, ?, ?, CASE WHEN ? IS NULL THEN NULL ELSE CURRENT_TIMESTAMP END)
-            "#,
+            ",
             params![
                 post_id,
                 &embed.video_id,
@@ -702,19 +682,12 @@ pub(super) fn replace_youtube_embeds_tx(
 
 pub(super) fn notify_post_owner_tx(
     tx: &rusqlite::Transaction<'_>,
-    owner_post_id: i64,
+    owner: Option<i64>,
     actor_id: i64,
     link_post_id: i64,
     kind: &str,
     message: &str,
-) -> anyhow::Result<Option<i64>> {
-    let owner: Option<i64> = tx
-        .query_row(
-            "SELECT user_id FROM posts WHERE id = ?",
-            [owner_post_id],
-            |row| row.get(0),
-        )
-        .optional()?;
+) -> anyhow::Result<()> {
     if let Some(owner) = owner
         && owner != actor_id
         && !is_blocked_tx(tx, owner, actor_id)?
@@ -722,7 +695,7 @@ pub(super) fn notify_post_owner_tx(
     {
         create_notification_tx(tx, owner, Some(actor_id), Some(link_post_id), kind, message)?;
     }
-    Ok(owner)
+    Ok(())
 }
 
 pub(super) fn likes_public_tx(
@@ -829,13 +802,13 @@ pub(super) fn create_notification_tx(
     }
     let exists = tx
         .query_row(
-            r#"
+            r"
             SELECT 1 FROM notifications
             WHERE user_id = ? AND kind = ?
               AND ((actor_user_id IS NULL AND ? IS NULL) OR actor_user_id = ?)
               AND ((post_id IS NULL AND ? IS NULL) OR post_id = ?)
             LIMIT 1
-            "#,
+            ",
             params![user_id, kind, actor_id, actor_id, post_id, post_id],
             |_| Ok(()),
         )

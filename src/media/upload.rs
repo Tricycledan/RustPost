@@ -25,28 +25,12 @@ pub(super) async fn save_upload_inner(
     paths: &RuntimePaths,
     ffmpeg: &FfmpegStatus,
     owner_user_id: Option<i64>,
-    mut field: Field<'_>,
+    field: Field<'_>,
     required_image_label: Option<&'static str>,
 ) -> anyhow::Result<PendingMedia> {
     let _temp_operation = crate::runtime::begin_temp_operation();
-    let _permit = tokio::time::timeout(std::time::Duration::from_secs(30), UPLOADS.acquire())
-        .await
-        .map_err(|_| anyhow::anyhow!("uploads are busy; try again shortly"))??;
-    let original_filename = field.file_name().unwrap_or("upload").to_owned();
-    reject_path_tricks(&original_filename)?;
-    let id = Uuid::new_v4().simple().to_string();
-    let staging_path = paths.staged_upload_path(&id);
-    // Reserve synchronously before arming cleanup: cancellation cannot race a
-    // detached create operation or remove a file that this request never owned.
-    let file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&staging_path)?;
-    let staging = StagedUploadGuard::new(staging_path);
-    let reservation =
-        crate::storage_limits::Reservation::new(pool, settings, paths, owner_user_id).await?;
-    let bytes =
-        write_upload_to_staging(settings, staging.path(), &mut field, file, &reservation).await?;
+    let _permit = upload_permit().await?;
+    let upload = stage_upload(pool, settings, paths, owner_user_id, field).await?;
     let context = UploadContext {
         pool,
         settings,
@@ -54,18 +38,94 @@ pub(super) async fn save_upload_inner(
         ffmpeg,
         background: required_image_label.is_none(),
     };
-    save_staged_upload(
-        &context,
-        StagedUpload {
-            reservation,
-            owner_user_id,
-            original_filename,
-            staging,
-            bytes,
-        },
-        required_image_label,
+    save_staged_upload(&context, upload, required_image_label).await
+}
+
+async fn upload_permit() -> anyhow::Result<tokio::sync::SemaphorePermit<'static>> {
+    Ok(
+        tokio::time::timeout(std::time::Duration::from_secs(30), UPLOADS.acquire())
+            .await
+            .map_err(|_| anyhow::anyhow!("uploads are busy; try again shortly"))??,
     )
-    .await
+}
+
+/// Keep bytes in bounded temporary storage until all multipart fields, including
+/// a possible reply target after the file, have passed admission.
+pub struct PostUpload {
+    upload: StagedUpload,
+    _operation: crate::runtime::TempOperationGuard,
+}
+
+impl PostUpload {
+    pub async fn stage(
+        pool: &SqlitePool,
+        settings: &Settings,
+        paths: &RuntimePaths,
+        owner_user_id: Option<i64>,
+        field: Field<'_>,
+    ) -> anyhow::Result<Self> {
+        let operation = crate::runtime::begin_temp_operation();
+        let _permit = upload_permit().await?;
+        let upload = stage_upload(pool, settings, paths, owner_user_id, field).await?;
+        Ok(Self {
+            upload,
+            _operation: operation,
+        })
+    }
+
+    pub async fn save(
+        self,
+        pool: &SqlitePool,
+        settings: &Settings,
+        paths: &RuntimePaths,
+        ffmpeg: &FfmpegStatus,
+    ) -> anyhow::Result<i64> {
+        let _permit = upload_permit().await?;
+        let context = UploadContext {
+            pool,
+            settings,
+            paths,
+            ffmpeg,
+            background: true,
+        };
+        Ok(save_staged_upload(&context, self.upload, None)
+            .await?
+            .accept())
+    }
+}
+
+async fn stage_upload(
+    pool: &SqlitePool,
+    settings: &Settings,
+    paths: &RuntimePaths,
+    owner_user_id: Option<i64>,
+    mut field: Field<'_>,
+) -> anyhow::Result<StagedUpload> {
+    let original_filename = field.file_name().unwrap_or("upload").to_owned();
+    reject_path_tricks(&original_filename)?;
+    let id = Uuid::new_v4().simple().to_string();
+    let staging_path = paths.staged_upload_path(&id);
+    // Return the file and its guard together. Cancellation during create
+    // must clean up only a path that the worker successfully reserved.
+    let (file, mut staging) = tokio::task::spawn_blocking(move || {
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&staging_path)?;
+        Ok::<_, std::io::Error>((file, StagedUploadGuard::new(staging_path)))
+    })
+    .await??;
+    let reservation =
+        crate::storage_limits::Reservation::new(pool, settings, paths, owner_user_id).await?;
+    let bytes =
+        write_upload_to_staging(settings, &mut staging, &mut field, file, &reservation).await?;
+    Ok(StagedUpload {
+        reservation,
+        owner_user_id,
+        original_filename,
+        staging,
+        bytes,
+    })
 }
 
 pub(super) async fn save_staged_upload(
@@ -106,11 +166,14 @@ pub(super) async fn prepare_staged_upload(
     upload: StagedUpload,
 ) -> anyhow::Result<PreparedUpload> {
     let (kind, original_sha256, prefix) = sniff_and_hash(upload.staging.path()).await?;
-    let Some(kind) = kind else {
-        anyhow::bail!("unsupported media type");
+    let (mime, media_kind) = if markdown::is_markdown_name(&upload.original_filename) {
+        markdown::validate(&upload.original_filename, upload.bytes, settings, kind)?;
+        (markdown::MIME.to_owned(), MediaKind::Markdown)
+    } else {
+        let kind = kind.ok_or_else(|| anyhow::anyhow!("unsupported media type"))?;
+        let mime = kind.mime_type();
+        (mime.to_owned(), classify(settings, mime, upload.bytes)?)
     };
-    let mime = kind.mime_type().to_owned();
-    let media_kind = classify(settings, &mime, upload.bytes)?;
     if media_kind == MediaKind::Image
         && let Some((width, height)) = image_dimensions(&prefix)
     {
@@ -135,19 +198,19 @@ pub(super) async fn store_new_upload(
     context: &UploadContext<'_>,
     mut upload: PreparedUpload,
 ) -> anyhow::Result<PendingMedia> {
-    let ext = safe_extension(&upload.mime, upload.media_kind);
-    let mut basename = stable_media_basename(&upload.original_filename, &upload.original_sha256);
-    let original_path = unique_media_path(&context.paths.uploads_originals, &basename, ext)?;
-    let original_cleanup = StagedUploadGuard::new(original_path.clone());
-    if let Some(stem) = original_path.file_stem().and_then(|stem| stem.to_str()) {
-        stem.clone_into(&mut basename);
-    }
+    let (original_path, _) = claim_media_path(
+        context.paths,
+        &context.paths.uploads_originals,
+        upload.media_kind,
+        &upload.mime,
+    )?;
+    let mut original_cleanup = StagedUploadGuard::new(original_path.clone());
     let original_public_path = public_upload_path(context.paths, &original_path)?;
     // Rename is a short metadata operation. Keep it synchronous so cancellation
     // cannot race a detached Tokio filesystem operation with guard cleanup.
     std::fs::rename(upload.staging.path(), &original_path)?;
     upload.staging.disarm();
-    let stored = initial_variant(context, &upload, &original_path, &basename).await;
+    let stored = initial_variant(context, &upload, &original_path).await;
     let normalized_sha256 = match hash_file(&stored.path).await {
         Ok(hash) => hash,
         Err(error) => {
@@ -155,8 +218,9 @@ pub(super) async fn store_new_upload(
             return Err(error);
         }
     };
-    if stored.state == "converted" && !context.settings.media.keep_original_uploads {
-        let _ = tokio::fs::remove_file(&original_path).await;
+    let keep_original = stored.state != "converted" || context.settings.media.keep_original_uploads;
+    if !keep_original {
+        original_cleanup.remove().await;
     }
 
     if let Some(media_id) = try_insert_duplicate(
@@ -171,27 +235,21 @@ pub(super) async fn store_new_upload(
         return Ok(media_id);
     }
 
-    let original_variant =
-        if stored.state == "converted" && !context.settings.media.keep_original_uploads {
-            None
-        } else {
-            Some(OriginalVariant {
-                path: original_path.clone(),
-                public_path: original_public_path,
-            })
-        };
-    let cleanup_paths = [original_path.clone(), stored.path.clone()];
-    let original_path = original_variant
-        .as_ref()
-        .map(|variant| variant.path.to_string_lossy().to_string());
+    // Only transfer published paths to the database worker. If removing an
+    // unwanted original failed, its local guard will retry on drop.
+    let cleanup = if keep_original {
+        vec![original_cleanup, stored.cleanup]
+    } else {
+        vec![stored.cleanup]
+    };
     let record = NewMediaRecord {
         reservation_id: upload.reservation.id().to_owned(),
-        cleanup: vec![original_cleanup, stored.cleanup],
+        cleanup,
         owner_user_id: upload.owner_user_id,
         original_filename: upload.original_filename.clone(),
-        original_path,
-        original_public_path: original_variant.map(|variant| variant.public_path),
-        stored_path: stored.path.to_string_lossy().to_string(),
+        original_path: keep_original.then(|| original_path.to_string_lossy().into_owned()),
+        original_public_path: keep_original.then_some(original_public_path),
+        stored_path: stored.path.to_string_lossy().into_owned(),
         public_path: stored.public_path,
         mime_type: stored.mime_type,
         media_kind: upload.media_kind.as_str().to_owned(),
@@ -208,12 +266,10 @@ pub(super) async fn store_new_upload(
                 try_insert_duplicate_after_canonical_conflict(context, &upload, &normalized_sha256)
                     .await?
             {
-                cleanup_unreferenced_uploads(context.pool, [&cleanup_paths[0], &cleanup_paths[1]])
-                    .await;
+                cleanup_unreferenced_uploads(context.pool, [&original_path, &stored.path]).await;
                 return Ok(media_id);
             }
-            cleanup_unreferenced_uploads(context.pool, [&cleanup_paths[0], &cleanup_paths[1]])
-                .await;
+            cleanup_unreferenced_uploads(context.pool, [&original_path, &stored.path]).await;
             return Err(error);
         }
     };
@@ -303,7 +359,7 @@ pub(super) fn record_media_job_in_tx(
 
 pub(super) async fn write_upload_to_staging(
     settings: &Settings,
-    staging: &Path,
+    staging: &mut StagedUploadGuard,
     field: &mut Field<'_>,
     file: std::fs::File,
     reservation: &crate::storage_limits::Reservation,
@@ -315,7 +371,7 @@ pub(super) async fn write_upload_to_staging(
     .await
     .map_err(|_| anyhow::anyhow!("upload timed out"))?;
     if result.is_err() {
-        remove_staged_upload(staging).await;
+        staging.remove().await;
     }
     result
 }
@@ -327,6 +383,15 @@ pub(super) async fn write_upload_to_staging_inner(
     reservation: &crate::storage_limits::Reservation,
 ) -> anyhow::Result<u64> {
     let mut file = tokio::fs::File::from_std(file);
+    let document = field.file_name().is_some_and(markdown::is_markdown_name);
+    let limit = if document {
+        markdown::upload_limit(settings)
+    } else {
+        settings
+            .media
+            .max_image_size
+            .max(settings.media.max_video_size)
+    };
     let mut bytes = 0_u64;
     while let Some(chunk) = tokio::time::timeout(std::time::Duration::from_secs(120), field.chunk())
         .await
@@ -336,13 +401,9 @@ pub(super) async fn write_upload_to_staging_inner(
         bytes = bytes
             .checked_add(u64::try_from(chunk.len())?)
             .ok_or_else(|| anyhow::anyhow!("upload size overflow"))?;
-        if bytes
-            > settings
-                .media
-                .max_image_size
-                .max(settings.media.max_video_size)
-        {
-            anyhow::bail!("upload exceeds maximum size");
+        anyhow::ensure!(bytes <= limit, "upload exceeds maximum size");
+        if document && markdown::has_binary_controls(&chunk) {
+            anyhow::bail!("Markdown attachments must be text");
         }
         reservation
             .grow(
@@ -362,7 +423,10 @@ pub(super) async fn remove_staged_upload(path: &Path) -> bool {
         Ok(()) => true,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
         Err(error) => {
-            tracing::debug!(error = %error, "failed to remove rejected staged upload");
+            tracing::warn!(
+                diagnostic = crate::console::operations::failure_reason(&error.into()),
+                "temp file cleanup failed"
+            );
             false
         }
     }
@@ -378,7 +442,7 @@ pub(super) async fn cleanup_unreferenced_uploads<const N: usize>(
 ) {
     let unique_paths = paths.into_iter().collect::<BTreeSet<_>>();
     for path in unique_paths {
-        let path_string = path.to_string_lossy().to_string();
+        let path_string = path.to_string_lossy().into_owned();
         let referenced = pool
             .call(move |conn| {
                 Ok(conn
@@ -390,20 +454,19 @@ pub(super) async fn cleanup_unreferenced_uploads<const N: usize>(
                     .optional()?
                     .is_some())
             })
-            .await
-            .unwrap_or(true);
-        if referenced {
-            continue;
+            .await;
+        match referenced {
+            Ok(false) => {}
+            Ok(true) => continue,
+            Err(error) => {
+                tracing::warn!(
+                    diagnostic = crate::console::operations::failure_reason(&error),
+                    "media cleanup could not verify references"
+                );
+                continue;
+            }
         }
-        if let Err(error) = tokio::fs::remove_file(path).await
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            tracing::warn!(
-                path = %path.display(),
-                error = %error,
-                "failed to remove duplicate upload scratch file"
-            );
-        }
+        remove_staged_upload(path).await;
     }
 }
 
@@ -411,29 +474,112 @@ async fn initial_variant(
     context: &UploadContext<'_>,
     upload: &PreparedUpload,
     original: &Path,
-    basename: &str,
 ) -> StoredVariant {
     if context.background
         && jobs::conversion_requested(context.settings, context.ffmpeg, upload.media_kind)
     {
-        convert::original_fallback(
-            original,
-            context.paths,
-            upload.media_kind,
-            &upload.mime,
-            "queued",
-            "",
-        )
+        convert::original_fallback(original, context.paths, &upload.mime, "queued", "")
     } else {
         convert_or_original(
             context.settings,
             context.paths,
             context.ffmpeg,
             original,
-            basename,
             upload.media_kind,
             &upload.mime,
         )
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancelling_after_rename_removes_the_unpublished_original() -> anyhow::Result<()> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()?;
+        runtime.block_on(async {
+            let dir = tempfile::tempdir()?;
+            let paths = RuntimePaths::from_data_dir(dir.path().join("instance"));
+            paths.ensure()?;
+            let pool = crate::db::connect(&paths.database_path).await?;
+            crate::db::migrate(&pool).await?;
+            let settings = Settings::default();
+            let ffmpeg = FfmpegStatus {
+                available: false,
+                version: String::new(),
+                supports_webp: false,
+                supports_vp9: false,
+                error: None,
+            };
+            let context = UploadContext {
+                pool: &pool,
+                settings: &settings,
+                paths: &paths,
+                ffmpeg: &ffmpeg,
+                background: true,
+            };
+            let staging = paths.staged_upload_path("source");
+            let bytes = b"\x89PNG\r\n\x1a\n";
+            std::fs::write(&staging, bytes)?;
+            let prepared = prepare_staged_upload(
+                &settings,
+                StagedUpload {
+                    reservation: crate::storage_limits::Reservation::new(
+                        &pool, &settings, &paths, None,
+                    )
+                    .await?,
+                    owner_user_id: None,
+                    original_filename: "cancel-marker.png".to_owned(),
+                    staging: StagedUploadGuard::new(staging.clone()),
+                    bytes: u64::try_from(bytes.len())?,
+                },
+            )
+            .await?;
+
+            // Hold the only filesystem worker. The first poll reserves and
+            // renames synchronously, then stops at the hash read before SQL.
+            let (release, wait) = tokio::sync::oneshot::channel::<()>();
+            let (started, ready) = tokio::sync::oneshot::channel();
+            let worker = tokio::task::spawn_blocking(move || {
+                let _ = started.send(());
+                let _ = wait.blocking_recv();
+            });
+            ready.await?;
+            let mut upload = Box::pin(store_new_upload(&context, prepared));
+            tokio::select! {
+                biased;
+                result = &mut upload => {
+                    result?;
+                    anyhow::bail!("upload completed before the filesystem worker resumed");
+                }
+                () = std::future::ready(()) => {}
+            }
+            assert!(!staging.try_exists()?);
+            let path = paths
+                .uploads_originals
+                .read_dir()?
+                .next()
+                .ok_or_else(|| anyhow::anyhow!("no claim"))??
+                .path();
+            assert_eq!(std::fs::read(&path)?, bytes);
+            drop(upload);
+            drop(release);
+            worker.await?;
+            assert!(!path.try_exists()?);
+            assert_eq!(paths.uploads_originals.read_dir()?.count(), 0);
+            pool.call(|conn| {
+                assert_eq!(
+                    conn.query_row("SELECT COUNT(*) FROM media", [], |r| r.get::<_, i64>(0))?,
+                    0
+                );
+                Ok(())
+            })
+            .await
+        })
     }
 }

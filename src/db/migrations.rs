@@ -22,6 +22,7 @@ fn ensure_release_baseline(conn: &Connection, state: MigrationState) -> anyhow::
     match state {
         MigrationState::Empty => initialize_release_baseline(conn)?,
         MigrationState::Baseline => {}
+        MigrationState::ReleaseVersion5 => migrate_release_v5_to_current(conn)?,
         MigrationState::ReleaseVersion4 => migrate_release_v4_to_current(conn)?,
         MigrationState::ReleaseVersion3 => migrate_release_v3_to_current(conn)?,
         MigrationState::ReleaseVersion2 => migrate_release_v2_to_current(conn)?,
@@ -68,6 +69,9 @@ pub(super) fn migration_state(conn: &Connection) -> anyhow::Result<MigrationStat
     if versions == [CURRENT_SCHEMA_VERSION] {
         return Ok(MigrationState::Baseline);
     }
+    if versions == [RELEASE_V5_SCHEMA_VERSION] {
+        return Ok(MigrationState::ReleaseVersion5);
+    }
     if versions == [RELEASE_V4_SCHEMA_VERSION] {
         return Ok(MigrationState::ReleaseVersion4);
     }
@@ -91,9 +95,9 @@ pub(super) fn migration_state(conn: &Connection) -> anyhow::Result<MigrationStat
 
 pub(super) fn initialize_release_baseline(conn: &Connection) -> anyhow::Result<()> {
     conn.execute_batch(
-        r#"
+        r"
 DROP TABLE IF EXISTS schema_migrations;
-"#,
+",
     )?;
     conn.execute_batch(BASELINE_SCHEMA)?;
     Ok(())
@@ -118,13 +122,13 @@ pub(super) fn reset_schema_migrations(conn: &Connection) -> anyhow::Result<()> {
 
 pub(super) fn reset_schema_migrations_to(conn: &Connection, version: i64) -> anyhow::Result<()> {
     conn.execute_batch(
-        r#"
+        r"
 DROP TABLE IF EXISTS schema_migrations;
 CREATE TABLE schema_migrations (
     version INTEGER PRIMARY KEY,
     applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
-"#,
+",
     )?;
     conn.execute(
         "INSERT INTO schema_migrations (version) VALUES (?)",
@@ -186,5 +190,12 @@ pub(super) fn add_column_if_missing(
 /// Adds durable drafts, polls and background media work without rewriting existing content.
 pub(super) fn migrate_release_v4_to_current(conn: &Connection) -> anyhow::Result<()> {
     conn.execute_batch(RELEASE_V5_SCHEMA)?;
+    reset_schema_migrations_to(conn, RELEASE_V5_SCHEMA_VERSION)?;
+    migrate_release_v5_to_current(conn)
+}
+
+/// Record committed file cleanup separately from the rows it outlives.
+pub(super) fn migrate_release_v5_to_current(conn: &Connection) -> anyhow::Result<()> {
+    conn.execute_batch(RELEASE_V6_SCHEMA)?;
     reset_schema_migrations(conn)
 }

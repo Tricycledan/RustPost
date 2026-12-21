@@ -1,9 +1,14 @@
 pub mod admin_fields;
+mod paths;
+
+pub use paths::RuntimePaths;
 
 use std::fs;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
+
+use crate::media::MediaKind;
 
 pub const DEFAULT_POST_EDIT_WINDOW_SECONDS: u64 = 15;
 pub const MAX_POST_EDIT_WINDOW_SECONDS: u64 = 300;
@@ -422,30 +427,35 @@ impl Settings {
             anyhow::bail!("media.vp9_crf must be 0–63");
         }
         self.media.vp9_deadline.parse::<VideoEncodingSpeed>()?;
-        for (key, types) in [
+        for (key, kind, types) in [
             (
                 "media.allowed_image_mime_types",
+                MediaKind::Image,
                 &self.media.allowed_image_mime_types,
             ),
             (
                 "media.allowed_video_mime_types",
+                MediaKind::Video,
                 &self.media.allowed_video_mime_types,
             ),
         ] {
+            let mut seen = std::collections::BTreeSet::new();
             for mime in types {
-                if mime.split_once('/').is_none_or(|(kind, subtype)| {
-                    kind.is_empty() || subtype.is_empty() || subtype.contains('/')
-                }) || !mime
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"/-+._".contains(&b))
-                {
-                    anyhow::bail!("{key} contains an invalid MIME type");
-                }
+                anyhow::ensure!(
+                    MediaKind::sniffable(mime) == Some(kind),
+                    "{key} must use supported lowercase MIME types beginning with {}/",
+                    kind.as_str()
+                );
+                anyhow::ensure!(
+                    seen.insert(mime),
+                    "{key} must list each MIME type only once"
+                );
             }
         }
-        if self.tor.max_concurrent_streams == 0
-            || self.tor.max_concurrent_streams
-                > (u32::MAX as usize).min(tokio::sync::Semaphore::MAX_PERMITS)
+        let streams = self.tor.max_concurrent_streams;
+        if streams == 0
+            || u32::try_from(streams).is_err()
+            || streams > tokio::sync::Semaphore::MAX_PERMITS
         {
             anyhow::bail!(
                 "tor.max_concurrent_streams must be positive and fit the runtime stream limit"
@@ -455,6 +465,130 @@ impl Settings {
             anyhow::bail!("tor.bootstrap_timeout_secs must be between 1 and 3600 seconds");
         }
         Ok(())
+    }
+}
+
+#[test]
+fn media_lists_have_the_same_rules_in_config_and_admin() -> anyhow::Result<()> {
+    use crate::admin::{
+        DeepSettingsField as Field, DeepSettingsForm, parse_deep_settings_form, write_deep_settings,
+    };
+    use anyhow::Context as _;
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("settings.toml");
+    let current = Settings::default();
+    let original = toml::to_string(&current)?;
+    let image = Field::AllowedImageMimeTypes;
+    let video = Field::AllowedVideoMimeTypes;
+    for (images, videos, invalid) in [
+        (
+            current.media.allowed_image_mime_types.join("\n").as_str(),
+            current.media.allowed_video_mime_types.join("\n").as_str(),
+            None,
+        ),
+        ("", "", None),
+        ("image/bmp\nimage/jpeg", "video/mpeg", None),
+        ("Image/png", "", Some(image)),
+        ("", "video/MP4", Some(video)),
+        ("image/png\nimage/png", "", Some(image)),
+        ("image/png", "image/png", Some(video)),
+        ("video/webm", "video/webm", Some(image)),
+        ("video/mp4", "", Some(image)),
+        ("", "text/markdown", Some(video)),
+        ("image//png", "", Some(image)),
+        ("", "video/", Some(video)),
+        ("image/not-sniffable", "", Some(image)),
+    ] {
+        let mut candidate = current.clone();
+        candidate.media.allowed_image_mime_types = images.lines().map(str::to_owned).collect();
+        candidate.media.allowed_video_mime_types = videos.lines().map(str::to_owned).collect();
+        let raw = toml::to_string(&candidate)?;
+        fs::write(&path, &raw)?;
+        let cli = Config::load(Some(dir.path()), None, true);
+        assert_eq!(fs::read_to_string(&path)?, raw);
+
+        fs::write(&path, &original)?;
+        let form = DeepSettingsForm::from_settings(&candidate);
+        let admin = parse_deep_settings_form(&form, &current);
+        let saved = write_deep_settings(&path, &candidate);
+        if let Some(field) = invalid {
+            let key = format!("media.{}", field.toml_key());
+            assert!(
+                cli.err()
+                    .context("CLI accepted invalid MIME list")?
+                    .to_string()
+                    .contains(&key)
+            );
+            assert!(
+                admin
+                    .err()
+                    .context("admin accepted invalid MIME list")?
+                    .to_string()
+                    .contains(field.label())
+            );
+            assert!(
+                saved
+                    .err()
+                    .context("saved invalid MIME list")?
+                    .to_string()
+                    .contains(&key)
+            );
+            assert_eq!(fs::read_to_string(&path)?, original);
+        } else {
+            cli?;
+            let values = admin?;
+            saved?;
+            let stored = Settings::load(&path)?;
+            assert_eq!(
+                stored.media.allowed_image_mime_types,
+                values.allowed_image_mime_types
+            );
+            assert_eq!(
+                stored.media.allowed_video_mime_types,
+                values.allowed_video_mime_types
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn generated_network_help_preserves_default_settings() -> anyhow::Result<()> {
+    let template = default_settings_toml();
+    let generated: Settings = toml::from_str(&template)?;
+    generated.validate()?;
+    assert_eq!(
+        toml::Value::try_from(&generated)?,
+        toml::Value::try_from(Settings::default())?
+    );
+    for phrase in [
+        "terminal display only",
+        "links remain relative",
+        "direct peer",
+        "X-Forwarded-Proto",
+        "X-Forwarded-For",
+        "Onion requests ignore",
+        "Must remain blank",
+        "running Arti service",
+    ] {
+        assert!(template.contains(phrase), "missing help about {phrase}");
+    }
+    assert!(!template.contains("used for absolute links"));
+    Ok(())
+}
+
+#[test]
+fn tor_stream_limit_must_fit_arti_and_the_runtime() {
+    let mut settings = Settings::default();
+    let maximum = usize::try_from(u32::MAX)
+        .unwrap_or(usize::MAX)
+        .min(tokio::sync::Semaphore::MAX_PERMITS);
+    settings.tor.max_concurrent_streams = maximum;
+    assert!(settings.validate().is_ok());
+    for invalid in [0, maximum + 1, usize::MAX] {
+        settings.tor.max_concurrent_streams = invalid;
+        assert!(settings.validate().is_err());
     }
 }
 
@@ -499,10 +633,6 @@ pub fn write_default_if_missing(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "the generated settings template is intentionally kept in one readable TOML block"
-)]
 fn default_settings_toml() -> String {
     let settings = Settings::default();
 
@@ -527,15 +657,18 @@ host = {server_host}
 # HTTP port for the RustPost listener.
 port = {server_port}
 
-# Public base URL used for absolute links. Leave empty for local or proxy-only setups.
+# Optional HTTP(S) URL without credentials for terminal display only.
+# Site links remain relative. This value does not configure proxy trust or routing.
 public_url = {public_url}
 
-# SECURITY: Set true only when users always reach RustPost over HTTPS.
-# This marks session cookies as Secure.
+# Set true for HTTPS origin checks and Secure session cookies when no trusted
+# X-Forwarded-Proto is supplied. Onion requests use HTTP regardless of this setting.
 cookie_secure = {cookie_secure}
 
-# SECURITY: Reverse-proxy CIDRs allowed to provide forwarded client IP headers.
-# Keep this list narrow; do not add public networks.
+# List only trusted proxy IPs or CIDRs. Only a listed direct peer can supply
+# X-Forwarded-Proto (http or https) and X-Forwarded-For. RustPost reads the
+# client address chain from right to left, skipping trusted proxies.
+# Onion requests ignore both headers, even from a trusted loopback address.
 trusted_proxy_cidrs = {trusted_proxy_cidrs}
 
 
@@ -607,16 +740,16 @@ max_videos_per_post = {max_videos_per_post}
 # Maximum total media attachments allowed on one post.
 max_media_per_post = {max_media_per_post}
 
-# Allow users to repost posts.
+# Allow new reposts and quote posts. Existing reposts can still be removed.
 allow_reposts = {allow_reposts}
 
-# Allow replies to posts.
+# Allow replies, including drafts and scheduled publication. Existing replies stay readable.
 allow_replies = {allow_replies}
 
-# Allow likes on posts.
+# Allow new likes. Existing likes can still be removed.
 allow_likes = {allow_likes}
 
-# Allow users to bookmark posts.
+# Allow new bookmarks. Existing bookmarks can still be removed.
 allow_bookmarks = {allow_bookmarks}
 
 # Link hashtag text to hashtag feeds.
@@ -651,7 +784,7 @@ max_image_size = {max_image_size}
 # SECURITY: Maximum accepted video upload size in bytes. Default is 150 MiB.
 max_video_size = {max_video_size}
 
-# Generate thumbnail images for uploaded videos.
+# Reserved for compatibility. RustPost does not currently generate video poster images.
 generate_video_thumbnails = {generate_video_thumbnails}
 
 # SECURITY: Accepted image MIME types after content sniffing.
@@ -674,26 +807,29 @@ vp9_deadline = {vp9_deadline}
 # Tor onion service
 
 [tor]
-# SECURITY: Start the embedded Arti onion service.
+# Start the embedded Arti onion service. If bootstrap fails, the public HTTP
+# listener stays available unless tor_only is enabled.
 enabled = {tor_enabled}
 
-# SECURITY: Serve only through Tor. Requires tor.enabled = true.
+# Disable the public HTTP listener. Requires tor.enabled = true.
+# In this mode RustPost stops if Arti cannot start.
 tor_only = {tor_only}
 
 # Relative directory for Tor state under the RustPost data directory.
 data_dir = {tor_data_dir}
 
-# Local name for the onion service state directory.
+# Local Arti nickname. Changing it selects a different identity on restart.
 onion_service_name = {onion_service_name}
 
-# Deprecated compatibility setting. Must remain blank; the public UI only
-# shows the active address reported by the running Arti onion service.
+# Legacy field. Must remain blank. RustPost displays the address supplied
+# by the running Arti service.
 display_onion_address = {display_onion_address}
 
-# Seconds to wait for Tor bootstrap during Tor-only startup.
+# Seconds allowed for Arti bootstrap in either mode, from 1 to 3600.
 bootstrap_timeout_secs = {bootstrap_timeout_secs}
 
-# Maximum concurrent onion streams accepted by the service.
+# Positive limit for streams per circuit and for all concurrent forwarding tasks.
+# Must fit both the 32-bit Arti limit and the runtime limit.
 max_concurrent_streams = {max_concurrent_streams}
 
 # Deprecated compatibility setting. Must remain false; Tor keys are included
@@ -755,11 +891,12 @@ automatic_enabled = {backup_automatic_enabled}
 # Interval between automatic backup attempts. The scheduler checks periodically and runs when due.
 automatic_interval_minutes = {backup_automatic_interval_minutes}
 
-# Safe retention for automatic backups. Manual and pre-restore backups are never pruned.
+# Always keep at least this many newest automatic backups, regardless of age.
+# Manual and pre-restore backups are never pruned.
 retention_keep_last = {backup_retention_keep_last}
 
-# Delete automatic backups older than this many days after retaining the newest backups.
-# Set 0 to disable age-based cleanup.
+# Remove only additional automatic backups older than this many days.
+# Set 0 to keep all automatic backups. Monitor free space as archives accumulate.
 retention_max_age_days = {backup_retention_max_age_days}
 
 # SECURITY: Include onion service keys in automatic backups.
@@ -893,7 +1030,7 @@ fn validate_display_onion_address(value: &str) -> anyhow::Result<()> {
         return Ok(());
     }
     anyhow::bail!(
-        "tor.display_onion_address must remain blank; RustPost only displays the active Arti onion address"
+        "tor.display_onion_address must remain blank. The running Arti service supplies the address."
     )
 }
 
@@ -961,4 +1098,40 @@ impl ServerSettings {
 
 const fn default_post_delete_recovery_seconds() -> u64 {
     30
+}
+
+/// Validated settings paired with the effective paths for one invocation.
+/// Keep the serialized settings independent of CLI overrides and process state.
+pub(crate) struct Config {
+    pub paths: RuntimePaths,
+    pub settings: Settings,
+}
+
+impl Config {
+    pub(crate) fn load(
+        data_dir: Option<&Path>,
+        config_path: Option<std::path::PathBuf>,
+        check_only: bool,
+    ) -> anyhow::Result<Self> {
+        let mut paths = RuntimePaths::discover(data_dir)?;
+        if !check_only {
+            paths.ensure()?;
+        }
+        crate::runtime::check_restore_recovery(&paths)?;
+        if let Some(path) = config_path {
+            paths.settings_path = path;
+        }
+        if !check_only {
+            write_default_if_missing(&paths.settings_path)?;
+        }
+        let settings = Settings::load(&paths.settings_path)?;
+        settings.validate()?;
+        paths = paths
+            .with_tor_data_dir(&settings.tor.data_dir)
+            .with_backup_dir(&settings.backup.backup_dir);
+        if !check_only {
+            paths.ensure()?;
+        }
+        Ok(Self { paths, settings })
+    }
 }

@@ -1,6 +1,16 @@
 //! Auth routes for the server subsystem.
 
+use super::multipart::read_form_text;
+use super::settings::settings_profile;
 use super::*;
+
+pub(super) fn routes() -> Router<Arc<AppState>> {
+    Router::new()
+        .route("/login", get(login_form).post(login))
+        .route("/register", get(register_form).post(register))
+        .route("/onboarding", get(onboarding).post(onboarding_update))
+        .route("/logout", post(logout))
+}
 
 pub(super) async fn login_form(State(state): State<Arc<AppState>>) -> Html<String> {
     let body = render::login_form("", None);
@@ -30,15 +40,13 @@ pub(super) async fn login(
     } else {
         ip_actor(addr)
     };
-    rate_limit::ensure_under_limit(
-        &state.pool,
+    let attempts = rate_limit::Limit::new(
         rate_limit::Scope::FailedLogin,
-        &actor,
+        actor,
         state.settings.moderation.failed_login_attempts_per_15m,
-        15 * 60,
     )
-    .await
-    .map_err(|err| AppError::RateLimited(err.to_string()))?;
+    .preflight(&state.pool)
+    .await?;
     let session = match auth::login(&state.pool, &form.username, &form.password).await? {
         Ok(session) => session,
         Err(failure) => {
@@ -47,7 +55,7 @@ pub(super) async fn login(
                 auth::LoginFailure::InvalidPassword => "The password is incorrect.",
                 auth::LoginFailure::UnavailableAccount => "This account cannot log in.",
             };
-            rate_limit::record(&state.pool, rate_limit::Scope::FailedLogin, &actor).await?;
+            rate_limit::record(&state.pool, attempts.scope, &attempts.actor).await?;
             return auth_form_response(&state, &form.username, message).await;
         }
     };
@@ -113,15 +121,13 @@ pub(super) async fn register(
     if let Some(message) = confirmation_error {
         return register_form_response(&state, &form.username, message).await;
     }
-    rate_limit::check_and_record(
-        &state.pool,
+    rate_limit::Limit::new(
         rate_limit::Scope::Registration,
-        &ip_actor(addr),
+        ip_actor(addr),
         state.settings.moderation.account_creations_per_ip_per_day,
-        24 * 60 * 60,
     )
-    .await
-    .map_err(|err| AppError::RateLimited(err.to_string()))?;
+    .check_and_record(&state.pool)
+    .await?;
     if state.settings.accounts.registration_captcha_enabled
         && let Err(err) = state
             .registration_captcha
@@ -375,10 +381,10 @@ pub(super) async fn parse_onboarding_update(
         .await
         .map_err(|err| AppError::BadRequest(err.to_string()))?
     {
-        let Some(name) = field.name().map(ToOwned::to_owned) else {
+        let Some(name) = field.name() else {
             continue;
         };
-        match name.as_str() {
+        match name {
             "csrf" => {
                 if csrf_seen {
                     return Err(AppError::Csrf);

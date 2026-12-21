@@ -2,6 +2,13 @@
 
 use super::*;
 
+pub(super) fn disabled_action(headers: &HeaderMap, disabled: social::DisabledAction) -> AppError {
+    AppError::PostActionDisabled {
+        message: disabled.0,
+        enhanced: enhanced_request(headers),
+    }
+}
+
 pub(super) async fn ensure_parent_post_exists(pool: &SqlitePool, parent_id: i64) -> AppResult<()> {
     let exists = pool
         .call(move |conn| {
@@ -33,12 +40,12 @@ pub(super) async fn delete_preview(
     let preview = pool
         .call(move |conn| {
             conn.query_row(
-                r#"
+                r"
                 SELECT p.user_id, p.text, u.username, u.display_name, p.parent_post_id
                 FROM posts p
                 LEFT JOIN users u ON u.id = p.user_id
                 WHERE p.id = ? AND p.is_deleted = 0
-                "#,
+                ",
                 [post_id],
                 |row| {
                     Ok((
@@ -78,7 +85,7 @@ pub(super) async fn edit_preview(
     let preview = pool
         .call(move |conn| {
             conn.query_row(
-                r#"
+                r"
                 SELECT p.user_id, p.text, p.parent_post_id,
                   CASE
                     WHEN ? IS NULL THEN 0
@@ -86,7 +93,7 @@ pub(super) async fn edit_preview(
                   END AS within_window
                 FROM posts p
                 WHERE p.id = ? AND p.is_deleted = 0
-                "#,
+                ",
                 params![edit_window_modifier.clone(), edit_window_modifier, post_id],
                 |row| {
                     Ok((
@@ -191,7 +198,7 @@ pub(super) async fn post_action_response(
     let state = pool
         .call(move |conn| {
             conn.query_row(
-                r#"
+                r"
                 SELECT
                   (
                     SELECT COUNT(*)
@@ -217,7 +224,7 @@ pub(super) async fn post_action_response(
                       AND NOT EXISTS (SELECT 1 FROM blocks WHERE blocker_id = p.user_id AND blocked_id = ?)
                     )
                   )
-                "#,
+                ",
                 params![
                     viewer_id, viewer_id, viewer_id, viewer_id, post_id, viewer_id, viewer_id,
                     viewer_id
@@ -345,62 +352,6 @@ pub(super) fn safe_delete_return_target(value: &str, post_id: i64) -> Option<Str
     } else {
         Some(target)
     }
-}
-
-pub(super) fn parse_notification_ids(value: &str) -> AppResult<Vec<i64>> {
-    if value.len() > 1024 {
-        return Err(AppError::BadRequest(
-            "notification group is too large".to_owned(),
-        ));
-    }
-    let mut ids = Vec::new();
-    for part in value.split(',') {
-        let trimmed = part.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let id = trimmed
-            .parse::<i64>()
-            .map_err(|_err| AppError::BadRequest("notification group is invalid".to_owned()))?;
-        if id <= 0 {
-            return Err(AppError::BadRequest(
-                "notification group is invalid".to_owned(),
-            ));
-        }
-        if !ids.contains(&id) {
-            ids.push(id);
-        }
-        if ids.len() > 80 {
-            return Err(AppError::BadRequest(
-                "notification group is too large".to_owned(),
-            ));
-        }
-    }
-    if ids.is_empty() {
-        return Err(AppError::BadRequest(
-            "notification group is invalid".to_owned(),
-        ));
-    }
-    Ok(ids)
-}
-
-pub(super) fn parse_notification_group_target(value: Option<&str>) -> AppResult<Option<i64>> {
-    let Some(value) = value else {
-        return Ok(None);
-    };
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
-        return Ok(None);
-    }
-    let target = trimmed
-        .parse::<i64>()
-        .map_err(|_err| AppError::BadRequest("notification group target is invalid".to_owned()))?;
-    if target <= 0 {
-        return Err(AppError::BadRequest(
-            "notification group target is invalid".to_owned(),
-        ));
-    }
-    Ok(Some(target))
 }
 
 pub(super) fn path_without_query_or_fragment(target: &str) -> &str {

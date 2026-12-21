@@ -1,5 +1,7 @@
 //! Notifications for the render subsystem.
 
+use std::fmt::Write as _;
+
 use super::{DateTime, NaiveDateTime, NotificationGroupView, Utc, empty_state};
 
 pub fn notifications_page(
@@ -57,10 +59,11 @@ pub(super) fn grouped_notification_rows(
         let group = notification_group(notification);
         if group != current_group {
             current_group = group;
-            html.push_str(&format!(
+            let _ = write!(
+                html,
                 r#"<h2 class="notification-group">{}</h2>"#,
                 html_escape::encode_text(group)
-            ));
+            );
         }
         html.push_str(&notification_row(notification, csrf));
     }
@@ -135,7 +138,7 @@ pub(super) fn notification_line(notification: &NotificationGroupView) -> String 
         );
     }
     format!(
-        r#"<strong>{}</strong> <span>{}</span>"#,
+        r"<strong>{}</strong> <span>{}</span>",
         html_escape::encode_text(&notification_people_label(notification.total_count)),
         html_escape::encode_text(notification_group_action_text(&notification.kind))
     )
@@ -165,18 +168,18 @@ pub(super) fn notification_actor_details(notification: &NotificationGroupView) -
     let actors = notification
         .actors
         .iter()
-        .map(|actor| {
-            format!(
-                r#"<li>{}</li>"#,
+        .fold(String::new(), |mut html, actor| {
+            let _ = write!(
+                html,
+                r"<li>{}</li>",
                 notification_actor(
                     actor.username.as_deref(),
                     actor.display_name.as_deref(),
                     actor.user_id
                 )
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("");
+            );
+            html
+        });
     format!(
         r#"<details class="notification-actors"><summary>View people</summary><ul>{actors}</ul></details>"#
     )

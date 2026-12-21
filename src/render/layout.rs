@@ -243,7 +243,7 @@ pub(super) fn dashboard_panel(user: Option<&CurrentUser>, context: &LayoutContex
         "Login required"
     };
     let account = user.map_or_else(
-        || r#"<dt>Account</dt><dd>Guest</dd>"#.to_owned(),
+        || "<dt>Account</dt><dd>Guest</dd>".to_owned(),
         |user| {
             format!(
                 r#"<dt>Account</dt><dd><a class="dashboard-account" href="/users/{}"><strong>{}</strong><br><span class="muted">@{}</span></a></dd>"#,
@@ -272,7 +272,6 @@ pub(super) fn dashboard_panel(user: Option<&CurrentUser>, context: &LayoutContex
         ""
     };
     format!(
-        r#"<aside class="right-rail" data-testid="right-rail"><section class="side-rail-card"><h2>Dashboard</h2><dl class="dashboard-list">{}<dt>Posting</dt><dd>{}</dd>{}</dl><div class="dashboard-actions">{settings}</div></section></aside>"#,
-        account, posting, social
+        r#"<aside class="right-rail" data-testid="right-rail"><section class="side-rail-card"><h2>Dashboard</h2><dl class="dashboard-list">{account}<dt>Posting</dt><dd>{posting}</dd>{social}</dl><div class="dashboard-actions">{settings}</div></section></aside>"#
     )
 }

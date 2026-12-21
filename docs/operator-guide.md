@@ -147,15 +147,29 @@ Restore validates entry paths and types, manifest hashes, settings, database int
 
 Enable scheduled backups in **Admin → Backups**. Defaults are a 1440-minute interval, at least the newest 10 automatic archives retained, and age cleanup after 30 days. Automatic backups start disabled.
 
-Retention applies to `rustpost-auto-*.tar` archives only. It protects the configured newest count and never prunes manual or pre-restore backups. Review disk usage and copy backups off the host yourself. Automatic Tor-key inclusion is a separate explicit policy.
+After an automatic backup, RustPost protects the newest `retention_keep_last` eligible automatic archives, even if all are old. It removes only additional archives whose modification time is more than `retention_max_age_days` days ago. With the defaults, seven old copies all survive. If there are 15 copies and the oldest three are over 30 days old, 12 survive.
+
+Set `retention_max_age_days = 0` to keep every automatic backup. Storage can grow without limit, so monitor free space. Only `rustpost-auto-*.tar` files with readable, recognized manifests qualify. Manual and pre-restore backups are never pruned. Copy backups off the host yourself. Automatic Tor-key inclusion is a separate explicit policy.
+
+## Runtime data paths
+
+See [Runtime data paths](runtime-data.md) for what lives under the data root, how to keep an existing instance intact, and how to handle pending media-deletion records when rolling back.
 
 ## Media and FFmpeg
 
-RustPost runs without `ffmpeg`. When available and enabled, it converts accepted images to WebP, videos to WebM/VP9, and can generate video thumbnails. The default accepted types are JPEG, PNG, GIF, WebP, MP4, WebM, and QuickTime. Profile pictures and banners use the media pipeline too.
+RustPost runs without `ffmpeg`. When available and enabled, it converts accepted images to WebP, videos to WebM/VP9, and can generate WebP profile-picture thumbnails for compact avatars. The `media.generate_video_thumbnails` flag is retained for compatibility and currently has no effect. RustPost does not generate video poster images or set a local poster URL on post videos. The default image and video types are JPEG, PNG, GIF, WebP, MP4, WebM, and QuickTime. Profile pictures and banners use the media pipeline too.
+
+Each newly stored upload, account import, conversion or profile thumbnail gets a fresh random filename with an extension selected from the verified media type or output format. Each owner keeps their submitted filename in their media record and account export. Random names do not grant access or remove metadata embedded in a file.
+
+Existing files and restored links keep their names. When an upload or import matches an existing file, RustPost reuses its URL, even if an older URL contains a descriptive filename. Publishing a duplicate can therefore make that legacy name visible. A new conversion of an old file gets its own random name.
+
+A [Markdown attachment](account-and-instance-features.md#read-a-markdown-attachment) uses one of the existing image slots and counts toward the overall attachment and storage quotas. The upload limit is 1 MiB or `media.max_image_size`, whichever is smaller. RustPost stores the original under an opaque `.md` name in `uploads/originals/` and skips conversion. The reader renders on demand with a separate 128 KiB limit. Account archives retain the original bytes and filename.
 
 Post attachments enter a durable background queue; the original is available immediately. One worker handles at most 128 queued/running conversions, with three automatic attempts and owner-requested retries bounded at nine total attempts. Startup recovers interrupted jobs. Profile media still converts during upload with bounded concurrent work. Image conversions have a 120-second timeout; videos have a 300-second timeout. Converted videos use `yuv420p` and BT.709 color metadata. An allowed original upload is used when conversion is unavailable or fails; that does not ensure every browser can play its codec.
 
-Check **Health** for executable/encoder availability, **Media processing** for your uploads and retries, and the admin **Media jobs** page for outcomes. `media.keep_original_uploads` controls retention alongside successful conversions and is false by default. Upload limits and encoding quality are listed in the [configuration reference](admin-configuration-audit.md).
+At startup RustPost checks FFmpeg’s encoders and output formats. WebP images and avatars require `libwebp` and the WebP muxer. WebM requires `libvpx-vp9`, `libopus` for audio, and the WebM muxer. RustPost does not inspect individual uploads for audio, so a missing `libopus` leaves even silent videos in their original format. If inspection fails or a listing is truncated, RustPost keeps the originals and skips conversion.
+
+Check **Health** for missing encoders or muxers, **Media processing** for your uploads and retries, and the admin **Media jobs** page for outcomes. `media.keep_original_uploads` controls retention alongside successful conversions and is false by default. Upload limits and encoding quality are listed in the [configuration reference](admin-configuration-audit.md).
 
 ## Tor / Arti
 
@@ -173,7 +187,7 @@ Leave the other generated Tor settings in place. In this dual mode, ordinary HTT
 
 For onion-only access, set both `enabled = true` and `tor_only = true`. Only the local Arti forwarder listens; startup fails if Tor cannot start. Verify onion access before depending on this mode. Onion HTTP uses virtual port 80; custom onion virtual ports are not configurable.
 
-The running server supplies the onion address shown in status, the public header, and admin health. Keep `display_onion_address` empty. State lives under `tor/cache/` and `tor/onion-service/state/`; changing the service name or moving keys without a migration can change the site's identity.
+The running server supplies the onion address shown in status, the public header, and admin health. Keep `display_onion_address` empty. Private state and cache have separate paths. See [Runtime data paths](runtime-data.md) before moving either or changing the service name.
 
 ### Verify access
 

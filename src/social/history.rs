@@ -35,16 +35,40 @@ fn decode(value: &str) -> anyhow::Result<(String, i64, String)> {
     anyhow::ensure!(value.len() <= 128, "invalid history cursor");
     let decoded =
         String::from_utf8(base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(value)?)?;
-    let parts = decoded.split('|').collect::<Vec<_>>();
-    anyhow::ensure!(parts.len() == 3, "invalid history cursor");
-    chrono::NaiveDateTime::parse_from_str(parts[0], "%Y-%m-%d %H:%M:%S")?;
-    let id = parts[1].parse::<i64>()?;
-    let kind = match parts[2] {
+    let mut parts = decoded.split('|');
+    let (Some(created), Some(id), Some(repost), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        anyhow::bail!("invalid history cursor");
+    };
+    chrono::NaiveDateTime::parse_from_str(created, "%Y-%m-%d %H:%M:%S")?;
+    let id = id.parse::<i64>()?;
+    let kind = match repost {
         "true" => "repost",
         "false" => "post",
         _ => anyhow::bail!("invalid history cursor"),
     };
-    Ok((parts[0].to_owned(), id, kind.to_owned()))
+    Ok((created.to_owned(), id, kind.to_owned()))
+}
+
+#[test]
+fn cursor_requires_exactly_three_valid_fields() -> anyhow::Result<()> {
+    let encode = |value: &str| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(value);
+    let time = "2026-01-02 03:04:05";
+    assert_eq!(
+        decode(&encode(&format!("{time}|42|true")))?,
+        (time.to_owned(), 42, "repost".to_owned())
+    );
+    for fields in [
+        "42",
+        "42|false|extra",
+        "42|",
+        "42|post",
+        "9223372036854775808|true",
+    ] {
+        assert!(decode(&encode(&format!("{time}|{fields}"))).is_err());
+    }
+    Ok(())
 }
 
 fn viewer_filters(
@@ -262,7 +286,7 @@ fn surface_queries(viewer: Option<i64>, surface: Surface) -> (String, Vec<rusqli
                 match tab {
                     ProfileTimelineTab::Posts => posts.push_str(" AND p.parent_post_id IS NULL"),
                     ProfileTimelineTab::Replies => {
-                        posts.push_str(" AND p.parent_post_id IS NOT NULL")
+                        posts.push_str(" AND p.parent_post_id IS NOT NULL");
                     }
                     ProfileTimelineTab::Media => {
                         posts.push_str(" AND ");

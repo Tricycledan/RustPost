@@ -13,12 +13,12 @@ use crate::ffmpeg::FfmpegStatus;
 use crate::runtime::RuntimePaths;
 
 const PROFILE_PICTURE_THUMB_SIZE: u16 = 96;
-const HASH_PREFIX_LEN: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MediaKind {
     Image,
     Video,
+    Markdown,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,14 +28,14 @@ pub enum ProfileMediaSlot {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum MediaHashKind {
+pub(crate) enum MediaHashKind {
     Original,
     Normalized,
 }
 
-#[derive(Debug, Clone)]
-struct StoredMedia {
-    id: i64,
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct StoredMedia {
+    pub(crate) id: i64,
     stored_path: String,
     public_path: String,
     mime_type: String,
@@ -53,12 +53,6 @@ struct StoredVariant {
     mime_type: String,
     state: String,
     stderr: String,
-}
-
-#[derive(Debug, Clone)]
-struct OriginalVariant {
-    path: PathBuf,
-    public_path: String,
 }
 
 struct UploadContext<'a> {
@@ -122,10 +116,9 @@ impl Drop for StagedUploadGuard {
         if let Err(error) = std::fs::remove_file(&self.path)
             && error.kind() != std::io::ErrorKind::NotFound
         {
-            tracing::debug!(
-                path = %self.path.display(),
-                error = %error,
-                "failed to remove staged upload during guard drop"
+            tracing::warn!(
+                diagnostic = crate::console::operations::failure_reason(&error.into()),
+                "temp file cleanup failed"
             );
         }
     }
@@ -159,10 +152,59 @@ impl ProfileMediaSlot {
 }
 
 impl MediaKind {
-    fn as_str(self) -> &'static str {
+    pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::Image => "image",
             Self::Video => "video",
+            Self::Markdown => "markdown",
+        }
+    }
+
+    /// Family agreement is independent of this instance's upload lists.
+    /// Format-1 archives can have mixed-case subtypes, checked against the
+    /// actual bytes by the importer before normalization.
+    pub(crate) fn from_mime(mime: &str) -> Option<Self> {
+        if mime == markdown::MIME {
+            return Some(Self::Markdown);
+        }
+        let (family, subtype) = mime.split_once('/')?;
+        if subtype.is_empty()
+            || !subtype
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-+._".contains(&b))
+        {
+            return None;
+        }
+        match family {
+            "image" => Some(Self::Image),
+            "video" => Some(Self::Video),
+            _ => None,
+        }
+    }
+
+    /// New binary uploads must be identifiable by the content probe.
+    pub(crate) fn sniffable(mime: &str) -> Option<Self> {
+        Self::from_mime(mime)
+            .filter(|kind| *kind != Self::Markdown && infer::is_mime_supported(mime))
+    }
+
+    /// Use fixed extensions, including the historical fallbacks for custom lists.
+    pub(crate) fn extension(self, mime: &str) -> &'static str {
+        match self {
+            Self::Image => match mime {
+                "image/jpeg" => "jpg",
+                "image/png" => "png",
+                "image/gif" => "gif",
+                "image/webp" => "webp",
+                _ => "img",
+            },
+            Self::Video => match mime {
+                "video/webm" => "webm",
+                "video/quicktime" => "mov",
+                // MP4 and historical custom video types both use .mp4.
+                _ => "mp4",
+            },
+            Self::Markdown => "md",
         }
     }
 }
@@ -179,19 +221,22 @@ const MAX_IMAGE_PIXELS: u64 = 100_000_000;
 /// megabytes of video) into memory.
 const MEDIA_SNIFF_PREFIX_BYTES: usize = 64 * 1024;
 
+pub(crate) mod markdown;
 mod upload;
+pub(crate) use upload::PostUpload;
 pub use upload::save_upload;
 use upload::{remove_staged_upload, save_upload_inner};
 mod probe;
 use probe::{image_dimensions, sniff_and_hash};
 mod deduplicate;
+pub(crate) use deduplicate::{
+    AliasMetadata, REUSE_ATTEMPTS, canonical_by_hash, find_duplicate_media,
+};
 use deduplicate::{try_insert_duplicate, try_insert_duplicate_after_canonical_conflict};
 mod storage;
 pub use storage::reject_path_tricks;
-use storage::{
-    has_parent_component, hash_file, hex_lower, public_upload_path, safe_extension,
-    safe_stored_media_path, stable_media_basename, unique_media_path,
-};
+pub(crate) use storage::{claim_media_path, public_upload_path};
+use storage::{has_parent_component, hash_file, hex_lower, safe_stored_media_path};
 mod profile;
 pub(crate) use profile::{
     ProfileMediaChange, apply_profile_media_changes, cleanup_replaced_profile_media,
@@ -199,8 +244,10 @@ pub(crate) use profile::{
 pub use profile::{
     clear_profile_media, save_banner_upload, save_profile_picture_upload, set_profile_media,
 };
+pub(crate) mod cleanup;
 mod delete;
 pub use delete::{delete_media, delete_post_media, validate_post_media_deletion};
+pub(crate) use delete::{detach_final_post, remove_unreferenced};
 mod convert;
 pub use convert::set_media_nsfw;
 use convert::{classify, convert_or_original, stderr_summary_for_db};
@@ -277,3 +324,46 @@ impl PendingMedia {
 }
 
 pub mod jobs;
+
+// Pause one selected operation without interfering with concurrent tests or
+// holding a SQLite transaction. A retry must not wait a second time.
+#[cfg(test)]
+pub(crate) mod handoff {
+    use std::cell::Cell;
+    use std::sync::Arc;
+    use tokio::sync::Barrier;
+
+    tokio::task_local! {
+        static PAUSE: Cell<Option<Arc<Barrier>>>;
+    }
+
+    pub async fn pause() {
+        if let Ok(Some(barrier)) = PAUSE.try_with(Cell::take) {
+            barrier.wait().await;
+            barrier.wait().await;
+        }
+    }
+
+    pub fn during<T: Send>(
+        operation: impl Future<Output = anyhow::Result<T>> + Send,
+        change: impl Future<Output = anyhow::Result<()>> + Send,
+    ) -> impl Future<Output = anyhow::Result<T>> + Send {
+        // A simultaneous upload and conversion can exceed the test thread's
+        // future size budget. Keep the joined future off its stack.
+        Box::pin(async move {
+            let barrier = Arc::new(Barrier::new(2));
+            let paused = PAUSE.scope(Cell::new(Some(Arc::clone(&barrier))), operation);
+            let intervene = async {
+                barrier.wait().await;
+                change.await?;
+                barrier.wait().await;
+                anyhow::Ok(())
+            };
+            let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+                tokio::try_join!(paused, intervene)
+            })
+            .await??;
+            Ok(result)
+        })
+    }
+}

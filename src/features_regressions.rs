@@ -86,9 +86,18 @@ fn unavailable() -> FfmpegStatus {
     }
 }
 
+fn available() -> FfmpegStatus {
+    FfmpegStatus {
+        available: true,
+        supports_webp: true,
+        supports_vp9: true,
+        ..unavailable()
+    }
+}
+
 #[tokio::test]
 async fn upgrades_old_releases_and_alpha_without_losing_content() -> anyhow::Result<()> {
-    for version in [1, 2, 3, 4, 13] {
+    for version in [1, 2, 3, 4, 5, 13] {
         let directory = tempfile::tempdir()?;
         let paths = RuntimePaths::from_data_dir(directory.path().join("data"));
         paths.ensure()?;
@@ -99,6 +108,9 @@ async fn upgrades_old_releases_and_alpha_without_losing_content() -> anyhow::Res
             "INSERT INTO posts(user_id,text) VALUES(1,'legacy post survives')",
             [],
         )?;
+        if version == 5 {
+            conn.execute_batch(include_str!("db/schema/release-v5.sql"))?;
+        }
         if version < 4 || version == 13 {
             for table in [
                 "follow_requests",
@@ -793,6 +805,41 @@ async fn long_conversations_and_deep_reply_links_are_navigable() -> anyhow::Resu
 }
 
 #[tokio::test]
+async fn cancelled_reservation_releases_an_insert_queued_on_the_db_worker() -> anyhow::Result<()> {
+    let f = Fixture::new().await?;
+    let (resume, gate) = std::sync::mpsc::channel();
+    let blocker = f.pool.call(move |conn| {
+        conn.execute_batch(
+            "CREATE TEMP TABLE observed(id TEXT);
+             CREATE TEMP TRIGGER note_insert AFTER INSERT ON storage_reservations
+             BEGIN INSERT INTO observed VALUES (NEW.id); END;",
+        )?;
+        gate.recv()?;
+        Ok(())
+    });
+    tokio::pin!(blocker);
+    assert!(futures_util::poll!(blocker.as_mut()).is_pending());
+    {
+        let pending =
+            storage_limits::Reservation::new(&f.pool, &f.settings, &f.paths, Some(f.alice));
+        tokio::pin!(pending);
+        assert!(futures_util::poll!(pending.as_mut()).is_pending());
+        // Cancel while the insert is queued, before a caller can get the guard.
+    }
+    resume.send(())?;
+    blocker.await?;
+    assert_eq!(f.count("observed").await?, 1);
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while f.count("storage_reservations").await? != 0 {
+            tokio::task::yield_now().await;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    Ok(())
+}
+
+#[tokio::test]
 async fn concurrent_upload_reservations_enforce_quotas_and_recover_after_restart()
 -> anyhow::Result<()> {
     let mut f = Fixture::new().await?;
@@ -833,6 +880,68 @@ fn native_disk_headroom_and_upgrade_defaults_are_valid() -> anyhow::Result<()> {
     Ok(())
 }
 
+async fn check_queue(
+    f: &Fixture,
+    expected: [i64; 4],
+) -> anyhow::Result<crate::admin::reports::ConversionReport> {
+    let report = crate::admin::reports::conversion_report(&f.pool).await?;
+    let jobs = &report.jobs;
+    assert_eq!(jobs.total, expected.iter().sum::<i64>());
+    assert_eq!(
+        [jobs.pending, jobs.running, jobs.succeeded, jobs.failed],
+        expected
+    );
+    assert_eq!(jobs.oldest_pending_age_seconds.is_some(), jobs.pending > 0);
+    assert_eq!(jobs.newest_pending_age_seconds.is_some(), jobs.pending > 0);
+    assert_eq!(jobs.recent_failures.len(), usize::try_from(jobs.failed)?);
+    Ok(report)
+}
+
+#[tokio::test]
+async fn retryable_conversion_failure_does_not_end_the_media_worker() -> anyhow::Result<()> {
+    let f = Fixture::new().await?;
+    let bad = f.attachment(f.alice, "absent.png", b"first").await?;
+    let good = f.attachment(f.alice, "present.png", b"second").await?;
+    std::fs::remove_file(f.paths.uploads_originals.join("absent.png"))?;
+    f.pool
+        .call(move |conn| {
+            conn.execute(
+                "INSERT INTO media_work(media_id,status) VALUES(?,'queued'),(?,'queued')",
+                params![bad, good],
+            )?;
+            Ok(())
+        })
+        .await?;
+    let (stop, rx) = tokio::sync::watch::channel(false);
+    let worker = tokio::spawn(crate::background::media_loop(
+        f.pool.clone(),
+        f.settings.clone(),
+        f.paths.clone(),
+        unavailable(),
+        rx,
+    ));
+    let processed = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let report = crate::admin::reports::conversion_report(&f.pool).await?;
+            if report.jobs.succeeded == 1 {
+                return anyhow::Ok(report);
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    let running = !worker.is_finished();
+    stop.send_replace(true);
+    worker.await?;
+    let report = processed??;
+    assert!(running);
+    assert_eq!(
+        (report.deferred, report.original, report.jobs.failed),
+        (1, 1, 0)
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn original_media_survives_processing_restart_and_failure() -> anyhow::Result<()> {
     let f = Fixture::new().await?;
@@ -840,8 +949,11 @@ async fn original_media_survives_processing_restart_and_failure() -> anyhow::Res
         .attachment(f.alice, "original.png", b"original bytes")
         .await?;
     f.pool.call(move |conn|{conn.execute("INSERT INTO media_work(media_id,status,attempts,lease_token) VALUES(?,'running',1,'interrupted')",[id])?;conn.execute("INSERT INTO media_jobs(media_id,status) VALUES(?,'processing')",[id])?;Ok(())}).await?;
+    check_queue(&f, [0, 1, 0, 0]).await?;
     media::jobs::recover(&f.pool).await?;
+    check_queue(&f, [1, 0, 0, 0]).await?;
     assert!(media::jobs::process_next(&f.pool, &f.settings, &f.paths, &unavailable()).await?);
+    assert_eq!(check_queue(&f, [0, 0, 1, 0]).await?.original, 1);
     assert_eq!(
         std::fs::read(f.paths.uploads_originals.join("original.png"))?,
         b"original bytes"
@@ -858,8 +970,18 @@ async fn original_media_survives_processing_restart_and_failure() -> anyhow::Res
             Ok(())
         })
         .await?;
-    for _ in 0..3 {
-        media::jobs::process_next(&f.pool, &f.settings, &f.paths, &unavailable()).await?;
+    for attempt in 1..=3 {
+        assert!(media::jobs::process_next(&f.pool, &f.settings, &f.paths, &unavailable()).await?);
+        if attempt < 3 {
+            assert_eq!(check_queue(&f, [1, 0, 1, 0]).await?.deferred, 1);
+            assert!(
+                !media::jobs::process_next(&f.pool, &f.settings, &f.paths, &unavailable()).await?
+            );
+        } else {
+            let report = check_queue(&f, [0, 0, 1, 1]).await?;
+            assert_eq!((report.retryable, report.exhausted), (1, 0));
+            assert_eq!(report.jobs.recent_failures[0].media_id, Some(missing));
+        }
         f.pool
             .call(move |conn| {
                 conn.execute(
@@ -870,8 +992,18 @@ async fn original_media_survives_processing_restart_and_failure() -> anyhow::Res
             })
             .await?;
     }
-    assert!(media::jobs::retry(&f.pool, f.bob, missing).await.is_err());
-    media::jobs::retry(&f.pool, f.alice, missing).await?;
+    assert!(
+        media::jobs::retry(&f.pool, &f.settings, &available(), f.bob, missing)
+            .await
+            .is_err()
+    );
+    assert!(
+        media::jobs::retry(&f.pool, &f.settings, &unavailable(), f.alice, missing)
+            .await
+            .is_err()
+    );
+    media::jobs::retry(&f.pool, &f.settings, &available(), f.alice, missing).await?;
+    assert_eq!(check_queue(&f, [1, 0, 1, 0]).await?.deferred, 0);
     assert_eq!(
         std::fs::read(f.paths.uploads_originals.join("original.png"))?,
         b"original bytes"
@@ -896,6 +1028,24 @@ async fn own_deletion_retains_media_until_undo_or_expiry_and_admin_removal_is_fi
     )
     .await?;
     assert!(social::recovery::delete(&f.pool, f.alice, post, false, 30).await?);
+    let deadline = || {
+        f.pool.call(move |conn| {
+            Ok(conn.query_row(
+                "SELECT expires_at FROM recoverable_deletions WHERE post_id=?",
+                [post],
+                |row| row.get::<_, i64>(0),
+            )?)
+        })
+    };
+    let original = deadline().await?;
+    assert_eq!(
+        social::recovery::delete_with_outcome(&f.pool, f.alice, post, false, 300).await?,
+        social::recovery::DeleteOutcome::Unchanged
+    );
+    assert_eq!(deadline().await?, original);
+    // A stale cleanup request must not detach either a recoverable or a restored post.
+    media::delete_post_media(&f.pool, &f.paths, post).await?;
+    assert_eq!(f.count("post_media").await?, 1);
     assert!(f.paths.uploads_originals.join("undo.png").is_file());
     assert!(f.view(post, None).await.is_err());
     assert!(
@@ -904,7 +1054,10 @@ async fn own_deletion_retains_media_until_undo_or_expiry_and_admin_removal_is_fi
             .is_err()
     );
     social::recovery::restore(&f.pool, f.alice, post).await?;
-    assert_eq!(f.view(post, None).await?.media[0].alt_text, "");
+    media::delete_post_media(&f.pool, &f.paths, post).await?;
+    let restored = f.view(post, None).await?;
+    assert_eq!(restored.media[0].id, image);
+    assert_eq!(restored.media[0].alt_text, "");
     social::recovery::delete(&f.pool, f.alice, post, false, 30).await?;
     f.pool
         .call(move |conn| {
@@ -922,6 +1075,8 @@ async fn own_deletion_retains_media_until_undo_or_expiry_and_admin_removal_is_fi
     );
     social::recovery::purge_due(&f.pool, &f.paths).await?;
     assert!(!f.paths.uploads_originals.join("undo.png").exists());
+    assert_eq!(f.count("post_media").await?, 0);
+    assert_eq!(f.count("recoverable_deletions").await?, 0);
     assert_eq!(f.count("media").await?, 0);
     let other = f.post(f.bob, "admin removal").await?;
     assert!(!social::recovery::delete(&f.pool, f.alice, other, true, 30).await?);
@@ -929,6 +1084,61 @@ async fn own_deletion_retains_media_until_undo_or_expiry_and_admin_removal_is_fi
         social::recovery::restore(&f.pool, f.bob, other)
             .await
             .is_err()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn immediate_delete_only_detaches_the_final_post_and_preserves_shared_bytes()
+-> anyhow::Result<()> {
+    use social::recovery::{DeleteOutcome, delete_with_outcome};
+
+    let f = Fixture::new().await?;
+    let image = f.attachment(f.alice, "shared.png", b"shared bytes").await?;
+    let bob = f.bob;
+    let alias = f.pool.call(move |conn| {
+        conn.execute(
+            "INSERT INTO media(owner_user_id,original_filename,stored_path,public_path,mime_type,media_kind,byte_len,canonical_media_id,alt_text)
+             SELECT ?,original_filename,stored_path,public_path,mime_type,media_kind,byte_len,id,'Independent caption' FROM media WHERE id=?",
+            [bob, image],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }).await?;
+    let post = social::create_post(
+        &f.pool,
+        &f.settings,
+        Some(f.alice),
+        "remove",
+        None,
+        &[image],
+    )
+    .await?;
+    let shared =
+        social::create_post(&f.pool, &f.settings, Some(bob), "keep", None, &[alias]).await?;
+    assert_eq!(
+        delete_with_outcome(&f.pool, f.alice, post, false, 0).await?,
+        DeleteOutcome::Final
+    );
+    for id in [post, i64::MAX] {
+        assert_eq!(
+            delete_with_outcome(&f.pool, f.alice, id, false, 0).await?,
+            DeleteOutcome::Unchanged
+        );
+    }
+    assert!(
+        social::recovery::restore(&f.pool, f.alice, post)
+            .await
+            .is_err()
+    );
+    media::delete_post_media(&f.pool, &f.paths, post).await?;
+    assert_eq!(f.count("post_media").await?, 1);
+    assert_eq!(f.count("media").await?, 1);
+    let survivor = f.view(shared, None).await?;
+    assert_eq!(survivor.media[0].id, alias);
+    assert_eq!(survivor.media[0].alt_text, "Independent caption");
+    assert_eq!(
+        std::fs::read(f.paths.uploads_originals.join("shared.png"))?,
+        b"shared bytes"
     );
     Ok(())
 }
@@ -995,7 +1205,9 @@ async fn canonical_deletion_transfers_pending_media_work_without_losing_original
         conn.execute("INSERT INTO media_work(media_id,status,attempts,lease_token) VALUES(?,'running',1,'old-claim')",[original])?;
         conn.execute("INSERT INTO media_jobs(media_id,status) VALUES(?,'processing')",[original])?;Ok(duplicate)
     }).await?;
+    check_queue(&f, [0, 1, 0, 0]).await?;
     media::delete_media(&f.pool, &f.paths, original).await?;
+    check_queue(&f, [1, 0, 0, 0]).await?;
     f.pool
         .call(move |conn| {
             assert_eq!(
@@ -1012,6 +1224,7 @@ async fn canonical_deletion_transfers_pending_media_work_without_losing_original
         })
         .await?;
     media::jobs::process_next(&f.pool, &f.settings, &f.paths, &unavailable()).await?;
+    assert_eq!(check_queue(&f, [0, 0, 1, 0]).await?.original, 1);
     assert_eq!(
         std::fs::read(f.paths.uploads_originals.join("shared.png"))?,
         b"shared bytes"
@@ -1036,12 +1249,17 @@ async fn administrative_removal_revokes_an_existing_undo_marker() -> anyhow::Res
     .await?;
     assert!(social::recovery::delete(&f.pool, f.bob, post, false, 30).await?);
     social::delete_post(&f.pool, f.alice, post, true).await?;
+    assert_eq!(
+        social::recovery::delete_with_outcome(&f.pool, f.bob, post, false, 30).await?,
+        social::recovery::DeleteOutcome::Unchanged
+    );
     assert!(
         social::recovery::restore(&f.pool, f.bob, post)
             .await
             .is_err()
     );
     media::delete_post_media(&f.pool, &f.paths, post).await?;
+    assert_eq!(f.count("post_media").await?, 0);
     assert_eq!(f.count("recoverable_deletions").await?, 0);
     assert!(!f.paths.uploads_originals.join("admin-final.png").exists());
     Ok(())
@@ -1110,9 +1328,16 @@ async fn interrupted_final_media_attempt_stays_bounded() -> anyhow::Result<()> {
         conn.execute("INSERT INTO media_work(media_id,status,attempts,lease_token) VALUES(?,'running',9,'interrupted')",[id])?;
         Ok(())
     }).await?;
+    check_queue(&f, [0, 1, 0, 0]).await?;
     media::jobs::recover(&f.pool).await?;
+    let report = check_queue(&f, [0, 0, 0, 1]).await?;
+    assert_eq!((report.retryable, report.exhausted), (0, 1));
     assert!(!media::jobs::process_next(&f.pool, &f.settings, &f.paths, &unavailable()).await?);
-    assert!(media::jobs::retry(&f.pool, f.alice, id).await.is_err());
+    assert!(
+        media::jobs::retry(&f.pool, &f.settings, &available(), f.alice, id)
+            .await
+            .is_err()
+    );
     assert_eq!(
         std::fs::read(f.paths.uploads_originals.join("final-attempt.png"))?,
         b"original"
@@ -1134,9 +1359,79 @@ async fn shared_media_retry_uses_owned_alias_without_exposing_other_uploads() ->
         conn.execute("INSERT INTO media_work(media_id,status,attempts) VALUES(?,'failed',3)",[original])?;
         Ok(alias)
     }).await?;
-    assert!(media::jobs::retry(&f.pool, f.bob, original).await.is_err());
-    media::jobs::retry(&f.pool, f.bob, alias).await?;
+    assert_eq!(check_queue(&f, [0, 0, 0, 1]).await?.retryable, 1);
+    assert!(
+        media::jobs::retry(&f.pool, &f.settings, &available(), f.bob, original)
+            .await
+            .is_err()
+    );
+    media::jobs::retry(&f.pool, &f.settings, &available(), f.bob, alias).await?;
+    check_queue(&f, [1, 0, 0, 0]).await?;
     let state = f.pool.call(move |conn| Ok(conn.query_row("SELECT w.status,m.conversion_state FROM media_work w JOIN media m ON m.canonical_media_id=w.media_id WHERE m.id=?",[alias],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?)).await?;
     assert_eq!(state, ("queued".to_owned(), "queued".to_owned()));
+    Ok(())
+}
+
+#[tokio::test]
+async fn final_deletion_and_expiry_keep_references_until_cleanup_is_durable() -> anyhow::Result<()>
+{
+    let f = Fixture::new().await?;
+    let image = f.attachment(f.alice, "final.png", b"still owned").await?;
+    let post =
+        social::create_post(&f.pool, &f.settings, Some(f.alice), "final", None, &[image]).await?;
+    f.pool
+        .call(|conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER refuse_cleanup BEFORE INSERT ON pending_media_cleanup
+             BEGIN SELECT RAISE(ABORT, 'injected intent failure'); END;",
+            )?;
+            Ok(())
+        })
+        .await?;
+    assert!(
+        social::recovery::delete(&f.pool, f.alice, post, false, 0)
+            .await
+            .is_err()
+    );
+    assert_eq!(f.view(post, None).await?.media[0].id, image);
+    assert!(social::recovery::delete(&f.pool, f.alice, post, false, 60).await?);
+    f.pool
+        .call(|conn| {
+            conn.execute(
+                "UPDATE recoverable_deletions SET expires_at=unixepoch()",
+                [],
+            )?;
+            Ok(())
+        })
+        .await?;
+    social::recovery::purge_due(&f.pool, &f.paths).await?;
+    for table in ["recoverable_deletions", "media", "post_media"] {
+        assert_eq!(f.count(table).await?, 1, "{table}");
+    }
+    let paths = f.paths.clone();
+    f.pool
+        .call(move |conn| {
+            conn.execute("DROP TRIGGER refuse_cleanup", [])?;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let _batch = media::detach_final_post(&tx, &paths, post)?;
+            tx.commit()?;
+            // Stop at the boundary before the immediate unlink.
+            Ok(())
+        })
+        .await?;
+    assert_eq!(f.count("recoverable_deletions").await?, 0);
+    assert_eq!(f.count("post_media").await?, 0);
+    assert_eq!(f.count("media").await?, 0);
+    assert_eq!(f.count("pending_media_cleanup").await?, 1);
+    let file = f.paths.uploads_originals.join("final.png");
+    assert_eq!(std::fs::read(&file)?, b"still owned");
+    let other = db::connect(&f.paths.database_path).await?;
+    let (a, b) = tokio::try_join!(
+        crate::account::recover_pending_media_deletions(&f.pool, &f.paths),
+        crate::account::recover_pending_media_deletions(&other, &f.paths),
+    )?;
+    assert_eq!(a + b, 1);
+    assert_eq!(f.count("pending_media_cleanup").await?, 0);
+    assert!(!file.exists());
     Ok(())
 }

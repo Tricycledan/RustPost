@@ -2,8 +2,8 @@ use std::fmt::Write as _;
 
 use crate::auth::{CurrentUser, Theme};
 use crate::social::{
-    AccountView, FollowRequestView, MediaView, NotificationGroupView, PostView, ProfileTimelineTab,
-    QuotePreview, TimelineEventKind,
+    AccountView, FollowRequestView, MediaView, NotificationGroupView, PostAction, PostActions,
+    PostView, ProfileTimelineTab, QuotePreview, TimelineEventKind,
 };
 use crate::youtube::{self, YoutubeEmbed};
 use axum::http::StatusCode;
@@ -90,10 +90,35 @@ impl<'a> EmptyState<'a> {
         Self { title, message }
     }
 
-    const fn default_posts() -> Self {
+    pub(crate) const fn default_posts() -> Self {
         Self {
             title: "No posts yet.",
             message: "The timeline will fill in once people start posting.",
+        }
+    }
+}
+
+/// Options shared by all cards in one request, including inline results.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PostControls {
+    pub blur_nsfw_media: bool,
+    pub post_edit_window_seconds: u64,
+    pub actions: PostActions,
+}
+
+impl PostControls {
+    const fn defaults(blur_nsfw_media: bool, post_edit_window_seconds: u64) -> Self {
+        Self {
+            blur_nsfw_media,
+            post_edit_window_seconds,
+            actions: PostActions::ALL,
+        }
+    }
+
+    const fn options(self, template: PostRenderOptions) -> PostRenderOptions {
+        PostRenderOptions {
+            blur_nsfw_media: self.blur_nsfw_media,
+            ..template.with_edit_window(self.post_edit_window_seconds)
         }
     }
 }
@@ -184,7 +209,7 @@ fn empty_state_message(message: &str) -> String {
     if message.trim().is_empty() {
         String::new()
     } else {
-        format!(r#"<p>{}</p>"#, html_escape::encode_text(message))
+        format!(r"<p>{}</p>", html_escape::encode_text(message))
     }
 }
 
@@ -233,6 +258,45 @@ pub fn error_page(status: StatusCode, message: &str) -> String {
     )
 }
 
+pub(crate) fn format_bytes(bytes: u64) -> String {
+    const KIB: u64 = 1024;
+    const MIB: u64 = KIB * 1024;
+    const GIB: u64 = MIB * 1024;
+    if bytes >= GIB {
+        return format_scaled_bytes(bytes, GIB, "GiB");
+    }
+    if bytes >= MIB {
+        return format_scaled_bytes(bytes, MIB, "MiB");
+    }
+    if bytes >= KIB {
+        return format_scaled_bytes(bytes, KIB, "KiB");
+    }
+    format!("{bytes} B")
+}
+
+fn format_scaled_bytes(bytes: u64, unit: u64, suffix: &str) -> String {
+    let tenths = u128::from(bytes) * 10 / u128::from(unit);
+    format!("{}.{:01} {suffix}", tenths / 10, tenths % 10)
+}
+
+#[test]
+fn byte_units_truncate_at_one_decimal_place_without_overflow() {
+    for (size, expected) in [
+        (0, "0 B"),
+        (1023, "1023 B"),
+        (1024, "1.0 KiB"),
+        (1126, "1.0 KiB"),
+        (1127, "1.1 KiB"),
+        ((1 << 20) - 1, "1023.9 KiB"),
+        (1 << 20, "1.0 MiB"),
+        ((1 << 30) - 1, "1023.9 MiB"),
+        (1 << 30, "1.0 GiB"),
+        (u64::MAX, "17179869183.9 GiB"),
+    ] {
+        assert_eq!(format_bytes(size), expected);
+    }
+}
+
 pub(crate) const SITE_STYLESHEET_PATH: &str = "/assets/rustpost.css";
 pub(crate) const CSS: &str = include_str!("../assets/site.css");
 
@@ -254,8 +318,10 @@ pub use forms::{
     composer, edit_post_form, follow_form, login_form, onboarding_page, password_length_attrs,
     quote_composer, register_form, search_page,
 };
+pub(crate) mod markdown;
 mod posts;
 pub(crate) use posts::icon_svg;
+use posts::quote_preview_card;
 pub use posts::{
     linkify, pinned_post_with_controls, post_card, post_card_with_controls,
     post_card_with_nsfw_blur, posts, posts_with_controls, posts_with_controls_empty_state,
@@ -263,12 +329,18 @@ pub use posts::{
     thread_post_card_with_nsfw_blur, thread_posts, thread_posts_with_controls,
     thread_posts_with_nsfw_blur,
 };
-use posts::{posts_with_options, quote_preview_card};
 mod notifications;
 pub use notifications::notifications_page;
 use notifications::parse_timestamp;
 mod accounts;
+pub(crate) use accounts::{
+    ProfileActivity, ProfileControls, ProfileHeader, block_confirmation_form, profile_page,
+    small_form,
+};
 pub use accounts::{
     follow_requests_page, historical_username_page, maintenance_page, released_username_page,
     released_username_profile_note, thread_back_control, username_history_note,
 };
+
+mod settings;
+pub(crate) use settings::{SettingsProfile, profile_editor};

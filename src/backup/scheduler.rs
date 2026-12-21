@@ -84,10 +84,10 @@ pub fn spawn_automatic_scheduler_observed(
                     info!(archive = %path.display(), "automatic backup created");
                 }
                 Ok(Ok((true, None))) => {
-                    operations.set(0, TaskState::Skipped, "no automatic backup due")
+                    operations.set(0, TaskState::Skipped, "no automatic backup due");
                 }
                 Ok(Ok((false, None))) => {
-                    operations.set(0, TaskState::Skipped, "automatic backup disabled")
+                    operations.set(0, TaskState::Skipped, "automatic backup disabled");
                 }
                 Ok(Err(error)) => {
                     operations.set(
@@ -113,30 +113,41 @@ pub fn spawn_automatic_scheduler_observed(
 }
 
 pub fn apply_retention(paths: &RuntimePaths, settings: &BackupSettings) -> anyhow::Result<usize> {
-    let mut automatic = list_backups(paths)?
+    // list_backups orders timestamped filenames newest first. Only classified,
+    // readable automatic archives count toward the protected minimum.
+    let automatic = list_backups(paths)?
         .into_iter()
         .filter(|archive| archive.automatic && archive.manifest_valid)
-        .collect::<Vec<_>>();
-    automatic.sort_by(|left, right| right.filename.cmp(&left.filename));
-    let keep_last = settings.retention_keep_last.max(1);
-    let cutoff = retention_cutoff(settings.retention_max_age_days);
-    let mut deleted = 0usize;
-    for (index, archive) in automatic.iter().enumerate() {
-        // Never prune the protected newest set, even when all copies are old.
-        if index < keep_last {
-            continue;
-        }
-        let over_count = automatic.len().saturating_sub(deleted) > keep_last;
-        let over_age = cutoff.is_some_and(|cutoff| {
-            fs::metadata(&archive.path)
-                .and_then(|metadata| metadata.modified())
-                .is_ok_and(|modified| modified < cutoff)
+        .filter_map(|archive| {
+            let metadata = archive.path.symlink_metadata().ok()?;
+            if !metadata.is_file() {
+                return None;
+            }
+            Some((archive, metadata.modified().ok()?))
         });
-        if over_count || over_age {
-            fs::remove_file(&archive.path)
-                .with_context(|| format!("failed to remove old backup {}", archive.filename))?;
-            deleted += 1;
-        }
+    remove_expired(retention_candidates(automatic, settings, SystemTime::now()))
+}
+
+fn retention_candidates<T>(
+    newest_first: impl Iterator<Item = (T, SystemTime)>,
+    settings: &BackupSettings,
+    now: SystemTime,
+) -> impl Iterator<Item = T> {
+    let max_age = Duration::from_secs(settings.retention_max_age_days.saturating_mul(86_400));
+    newest_first
+        .skip(settings.retention_keep_last.max(1))
+        .filter_map(move |(archive, modified)| {
+            let age = now.duration_since(modified).ok()?;
+            (!max_age.is_zero() && age > max_age).then_some(archive)
+        })
+}
+
+fn remove_expired(archives: impl Iterator<Item = BackupArchiveInfo>) -> anyhow::Result<usize> {
+    let mut deleted = 0;
+    for archive in archives {
+        fs::remove_file(&archive.path)
+            .with_context(|| format!("failed to remove old backup {}", archive.filename))?;
+        deleted += 1;
     }
     Ok(deleted)
 }
@@ -157,9 +168,99 @@ pub(super) fn automatic_backup_due(
     Ok(modified.elapsed().unwrap_or(Duration::ZERO) >= interval)
 }
 
-pub(super) fn retention_cutoff(days: u64) -> Option<SystemTime> {
-    if days == 0 {
-        return None;
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retention_protects_the_minimum_and_includes_the_exact_cutoff() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let survivors = |days, ages: &[u64]| {
+            let settings = BackupSettings {
+                retention_keep_last: 2,
+                retention_max_age_days: days,
+                ..BackupSettings::default()
+            };
+            let inventory = ages
+                .iter()
+                .map(|&age| now - Duration::from_secs(age))
+                .enumerate();
+            let expired = retention_candidates(inventory, &settings, now).collect::<Vec<_>>();
+            (0..ages.len())
+                .filter(|i| !expired.contains(i))
+                .collect::<Vec<_>>()
+        };
+        let day = 86_400;
+        assert_eq!(survivors(1, &[day + 1]), [0]);
+        assert_eq!(survivors(1, &[day + 1; 2]), [0, 1]);
+        assert_eq!(survivors(1, &[day + 1; 4]), [0, 1]);
+        assert_eq!(survivors(1, &[1, 2, 3]), [0, 1, 2]);
+        assert_eq!(survivors(1, &[1, 2, day - 1, day, day + 1]), [0, 1, 2, 3]);
+        assert_eq!(survivors(0, &[day + 1; 4]), [0, 1, 2, 3]);
     }
-    SystemTime::now().checked_sub(Duration::from_secs(days.saturating_mul(86_400)))
+
+    #[test]
+    fn retention_only_removes_eligible_automatic_archives() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let paths = RuntimePaths::from_data_dir(dir.path().to_owned());
+        paths.ensure()?;
+        let mut builder = Builder::new(Vec::new());
+        let manifest = create::build_manifest(None, false, &BTreeSet::new(), &[]);
+        create::append_bytes(
+            &mut builder,
+            MANIFEST_PATH,
+            toml::to_string(&manifest)?.as_bytes(),
+            0o600,
+            EntryType::Regular,
+        )?;
+        let bytes = builder.into_inner()?;
+        let newest = "rustpost-auto-20260103T000000000000Z.tar";
+        let fresh = "rustpost-auto-20260102T000000000000Z.tar";
+        let expired = "rustpost-auto-20260101T000000000000Z.tar";
+        let manual = "rustpost-20260104T000000000000Z.tar";
+        let safety = "rustpost-pre-restore-20260105T000000000000Z.tar";
+        let unknown = "rustpost-unknown.tar";
+        let unreadable = "rustpost-auto-20260106T000000000000Z.tar";
+        for name in [newest, fresh, expired, manual, safety, unknown, unreadable] {
+            let mut file = File::create(paths.backups_dir.join(name))?;
+            file.write_all(if name == unreadable {
+                b"invalid"
+            } else {
+                &bytes
+            })?;
+            if name != fresh {
+                file.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000))?;
+            }
+        }
+        let mut settings = BackupSettings {
+            retention_keep_last: 1,
+            retention_max_age_days: 0,
+            ..BackupSettings::default()
+        };
+        assert_eq!(apply_retention(&paths, &settings)?, 0);
+        settings.retention_max_age_days = 30;
+        assert_eq!(apply_retention(&paths, &settings)?, 1);
+        assert!(!paths.backups_dir.join(expired).exists());
+        for name in [newest, fresh, manual, safety, unknown, unreadable] {
+            assert!(paths.backups_dir.join(name).is_file(), "{name}");
+        }
+
+        // A file disappearing after selection must surface as a failed operation.
+        let selected = list_backups(&paths)?
+            .into_iter()
+            .filter(|a| a.filename == fresh);
+        fs::rename(
+            paths.backups_dir.join(fresh),
+            paths.backups_dir.join("moved"),
+        )?;
+        let error = remove_expired(selected)
+            .err()
+            .context("expected a removal error")?;
+        assert!(error.to_string().contains(fresh));
+        assert_eq!(
+            crate::console::operations::failure_reason(&error),
+            "required file/directory missing"
+        );
+        Ok(())
+    }
 }

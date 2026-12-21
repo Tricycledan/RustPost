@@ -1,6 +1,34 @@
 //! Posting for the server subsystem.
 
+use super::media_routes::{cleanup_post_uploads, cleanup_unattached, set_new_descriptions};
+use super::multipart::read_form_text;
+use super::poll_routes::poll_spec;
+use super::post_actions::disabled_action;
 use super::*;
+use crate::social::PostAction;
+use crate::social::recovery::DeleteOutcome;
+
+pub(super) fn routes() -> Router<Arc<AppState>> {
+    Router::new()
+        .route("/posts", post(create_post))
+        .route("/posts/{id}", get(thread))
+        .route("/posts/{id}/edit", get(edit_post_form).post(edit_post))
+        .route("/posts/{id}/delete", get(delete_confirm).post(delete_post))
+        .route("/posts/{id}/like", post(toggle_like))
+        .route("/posts/{id}/bookmark", post(toggle_bookmark))
+        .route("/posts/{id}/pin", post(toggle_pin_post))
+        .route("/posts/{id}/repost", post(repost))
+        .route("/posts/{id}/quote", get(quote_form).post(quote_post))
+        .route("/posts/{id}/reply", post(reply_redirect))
+}
+
+enum Submission {
+    Draft(Response),
+    Published {
+        post_id: i64,
+        native_redirect: String,
+    },
+}
 
 pub(super) async fn create_post(
     State(state): State<Arc<AppState>>,
@@ -28,7 +56,9 @@ pub(super) async fn create_post(
             Err(err) => return Err(err),
         };
     let outcome = if matches!(form.intent.as_str(), "draft" | "schedule") {
-        drafts_routes::save_new(&state, &headers, user.as_ref(), &form).await
+        drafts_routes::save_new(&state, &headers, user.as_ref(), &form)
+            .await
+            .map(Submission::Draft)
     } else if !form.retained_media.is_empty() || !matches!(form.intent.as_str(), "" | "publish") {
         Err(AppError::BadRequest("invalid posting action".to_owned()))
     } else {
@@ -36,11 +66,21 @@ pub(super) async fn create_post(
     };
     if outcome.is_err() {
         cleanup_post_uploads(&state, &form.media_ids).await;
-    }
-    if outcome.is_ok() {
+    } else {
         form.pending_uploads.commit();
     }
     match outcome {
+        Ok(Submission::Draft(response)) => Ok(response),
+        Ok(Submission::Published {
+            post_id,
+            native_redirect,
+        }) => {
+            if enhanced_request(&headers) {
+                Ok(enhanced_post_response(&state, &headers, user.as_ref(), post_id).await)
+            } else {
+                Ok(Redirect::to(&native_redirect).into_response())
+            }
+        }
         Err(AppError::InvalidComposerField(field, message)) if enhanced_request(&headers) => Ok((
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "field": field.name(), "message": message })),
@@ -52,7 +92,7 @@ pub(super) async fn create_post(
         Err(AppError::BadRequest(message)) if !enhanced_request(&headers) => {
             rejected_composer(&state, user.as_ref(), &form, None, &message).await
         }
-        result => result,
+        Err(error) => Err(error),
     }
 }
 
@@ -100,13 +140,13 @@ async fn rejected_composer(
         .into_response())
 }
 
-pub(super) async fn finish_post_create(
+async fn finish_post_create(
     state: &AppState,
     headers: &HeaderMap,
     addr: SocketAddr,
     user: Option<&CurrentUser>,
     form: &ParsedPostCreate,
-) -> AppResult<Response> {
+) -> AppResult<Submission> {
     let viewer_id = user.map(|u| u.id);
     if user.is_some() {
         validate_csrf(&state.pool, headers, &form.csrf_token).await?;
@@ -121,12 +161,11 @@ pub(super) async fn finish_post_create(
         .await
         .map_err(|e| AppError::BadRequest(e.to_string()))?
     {
-        drafts_routes::cleanup_unattached(state, &form.media_ids).await;
-        let redirect = format!("/posts/{post_id}");
-        if enhanced_request(headers) {
-            return enhanced_post_response(state, headers, user, post_id).await;
-        }
-        return Ok(Redirect::to(&redirect).into_response());
+        cleanup_unattached(state, &form.media_ids).await;
+        return Ok(Submission::Published {
+            post_id,
+            native_redirect: format!("/posts/{post_id}"),
+        });
     }
     if let Some(parent) = form.parent_post_id {
         ensure_parent_post_exists(&state.pool, parent).await?;
@@ -134,28 +173,22 @@ pub(super) async fn finish_post_create(
     if form.is_nsfw {
         media::set_media_nsfw(&state.pool, &form.media_ids, true).await?;
     }
-    let viewer_id = user.map(|user| user.id);
-    let (scope, actor, max_events, window_secs) = if viewer_id.is_none() {
-        (
+    let rate = match viewer_id {
+        None => rate_limit::Limit::new(
             rate_limit::Scope::AnonymousPost,
             ip_actor(addr),
             state.settings.moderation.anonymous_posts_per_ip_per_hour,
-            60 * 60,
-        )
-    } else if form.parent_post_id.is_some() {
-        (
+        ),
+        Some(id) if form.parent_post_id.is_some() => rate_limit::Limit::new(
             rate_limit::Scope::Reply,
-            user_actor(viewer_id.unwrap_or_default()),
+            user_actor(id),
             state.settings.moderation.replies_per_minute,
-            60,
-        )
-    } else {
-        (
+        ),
+        Some(id) => rate_limit::Limit::new(
             rate_limit::Scope::Post,
-            user_actor(viewer_id.unwrap_or_default()),
+            user_actor(id),
             state.settings.moderation.posts_per_minute,
-            60,
-        )
+        ),
     };
     let descriptions = form
         .media_ids
@@ -163,8 +196,8 @@ pub(super) async fn finish_post_create(
         .enumerate()
         .map(|(i, id)| (*id, form.descriptions.get(&i).cloned().unwrap_or_default()))
         .collect();
-    drafts_routes::set_new_descriptions(&state.pool, viewer_id, descriptions).await?;
-    let poll = drafts_routes::poll_spec(form)?;
+    set_new_descriptions(&state.pool, viewer_id, descriptions).await?;
+    let poll = poll_spec(form)?;
     if poll.is_some() && viewer_id.is_none() {
         return Err(AppError::Forbidden);
     }
@@ -178,45 +211,20 @@ pub(super) async fn finish_post_create(
         social::PostOptions {
             poll,
             request: Some((request_actor, request_key)),
-            rate: Some(rate_limit::Limit {
-                scope,
-                actor,
-                max_events,
-                window_secs,
-            }),
+            rate: Some(rate),
         },
     )
     .await
-    .map_err(|err| {
-        if err.is::<rate_limit::LimitExceeded>() {
-            AppError::RateLimited(err.to_string())
-        } else {
-            AppError::BadRequest(err.to_string())
-        }
-    })?;
-    drafts_routes::cleanup_unattached(state, &form.media_ids).await;
-    let redirect = form.parent_post_id.map_or_else(
+    .map_err(AppError::post_write)?;
+    cleanup_unattached(state, &form.media_ids).await;
+    let native_redirect = form.parent_post_id.map_or_else(
         || format!("/home#post-{post_id}"),
         |_| format!("/posts/{post_id}#reply-{post_id}"),
     );
-    if enhanced_request(headers) {
-        return enhanced_post_response(state, headers, user, post_id).await;
-    }
-    Ok(Redirect::to(&redirect).into_response())
-}
-
-/// Deletes media rows and files that were uploaded for a post that was never
-/// created, so rejected or failed submissions do not leave orphaned uploads.
-pub(super) async fn cleanup_post_uploads(state: &AppState, media_ids: &[i64]) {
-    for media_id in media_ids {
-        if let Err(error) = media::delete_media(&state.pool, &state.paths, *media_id).await {
-            tracing::warn!(
-                media_id,
-                error = %error,
-                "failed to clean up media uploaded for a rejected post"
-            );
-        }
-    }
+    Ok(Submission::Published {
+        post_id,
+        native_redirect,
+    })
 }
 
 pub(super) async fn parse_post_create(
@@ -250,10 +258,6 @@ pub(super) async fn parse_post_create(
     outcome.map(|()| form)
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "ordered multipart parsing keeps CSRF-before-upload checks and cleanup ownership together"
-)]
 pub(super) async fn fill_post_create_form(
     state: &AppState,
     headers: &HeaderMap,
@@ -262,15 +266,17 @@ pub(super) async fn fill_post_create_form(
     form: &mut ParsedPostCreate,
 ) -> AppResult<()> {
     let mut csrf_seen = false;
+    let actions = state.settings.posts.actions();
+    let mut staged = Vec::new();
     while let Some(field) = multipart
         .next_field()
         .await
         .map_err(|err| AppError::BadRequest(err.to_string()))?
     {
-        let Some(name) = field.name().map(ToOwned::to_owned) else {
+        let Some(name) = field.name() else {
             continue;
         };
-        match name.as_str() {
+        match name {
             "text" => {
                 // Multipart encodes a textarea line break as CRLF. Count it as one.
                 form.text = read_form_text(field).await?.replace("\r\n", "\n");
@@ -286,6 +292,9 @@ pub(super) async fn fill_post_create_form(
                 }
             }
             "parent_post_id" => {
+                actions
+                    .require(PostAction::Reply)
+                    .map_err(|err| disabled_action(headers, err))?;
                 let value = read_form_text(field).await?;
                 let value = value.trim();
                 if value.is_empty() {
@@ -336,8 +345,8 @@ pub(super) async fn fill_post_create_form(
                     }
                 }
             }
-            name if name.starts_with("alt_") => {
-                let index: usize = name[4..]
+            name if let Some(index) = name.strip_prefix("alt_") => {
+                let index: usize = index
                     .parse()
                     .map_err(|_| AppError::BadRequest("invalid description index".to_owned()))?;
                 let text = read_form_text(field).await?;
@@ -346,8 +355,8 @@ pub(super) async fn fill_post_create_form(
                 }
                 form.descriptions.insert(index, text);
             }
-            name if name.starts_with("existing_alt_") => {
-                let id: i64 = name[13..].parse().map_err(|_| {
+            name if let Some(id) = name.strip_prefix("existing_alt_") => {
+                let id: i64 = id.parse().map_err(|_| {
                     AppError::BadRequest("invalid attachment description".to_owned())
                 })?;
                 let text = read_form_text(field).await?;
@@ -367,13 +376,27 @@ pub(super) async fn fill_post_create_form(
                     .file_name()
                     .is_some_and(|name| !name.trim().is_empty()) =>
             {
-                if form.media_ids.len() >= state.settings.posts.max_media_per_post {
+                if form.media_ids.len() + staged.len() >= state.settings.posts.max_media_per_post {
                     return Err(AppError::BadRequest(
                         "too many media attachments".to_owned(),
                     ));
                 }
                 if user_id.is_some() {
                     validate_csrf(&state.pool, headers, &form.csrf_token).await?;
+                }
+                if !actions.allows(PostAction::Reply) {
+                    staged.push(
+                        media::PostUpload::stage(
+                            &state.pool,
+                            &state.settings,
+                            &state.paths,
+                            user_id,
+                            field,
+                        )
+                        .await
+                        .map_err(|err| AppError::BadRequest(err.to_string()))?,
+                    );
+                    continue;
                 }
                 let media_id = media::save_upload(
                     &state.pool,
@@ -390,6 +413,14 @@ pub(super) async fn fill_post_create_form(
             }
             _ => {}
         }
+    }
+    for upload in staged {
+        let id = upload
+            .save(&state.pool, &state.settings, &state.paths, &state.ffmpeg)
+            .await
+            .map_err(|err| AppError::BadRequest(err.to_string()))?;
+        form.pending_uploads.track(id);
+        form.media_ids.push(id);
     }
     Ok(())
 }
@@ -448,7 +479,8 @@ pub(super) async fn thread(
     }
     navigation.push_str("</nav>");
     let csrf = form_csrf(&state, &headers).await?;
-    let composer = if (user.is_some() || state.settings.accounts.anonymous_mode_enabled)
+    let composer = if state.settings.posts.actions().allows(PostAction::Reply)
+        && (user.is_some() || state.settings.accounts.anonymous_mode_enabled)
         && posting_enabled_for(&state, user.as_ref()).await?
     {
         render::composer_with_values(
@@ -470,13 +502,7 @@ pub(super) async fn thread(
     let body = format!(
         "{}{navigation}{}{}",
         render::thread_back_control(),
-        render::thread_posts_with_controls(
-            &posts,
-            user.as_ref(),
-            csrf.as_deref(),
-            blur_nsfw_media(&state, user.as_ref()),
-            state.settings.posts.post_edit_window_seconds,
-        ),
+        post_controls(&state, user.as_ref()).thread(&posts, user.as_ref(), csrf.as_deref()),
         composer
     );
     let body = format!("{body}{navigation}");
@@ -604,8 +630,12 @@ pub(super) async fn delete_post(
         }
         Err(err) => return Err(err),
     };
+    #[cfg(test)]
+    if let Some(barrier) = state.delete_preview_barrier.get() {
+        barrier.wait().await;
+    }
     media::validate_post_media_deletion(&state.pool, &state.paths, id).await?;
-    let recoverable = social::recovery::delete(
+    let outcome = social::recovery::delete_with_outcome(
         &state.pool,
         user.id,
         id,
@@ -613,19 +643,13 @@ pub(super) async fn delete_post(
         state.settings.posts.post_delete_recovery_seconds,
     )
     .await?;
-    if recoverable {
+    if outcome == DeleteOutcome::Recoverable {
         return Ok(Redirect::to("/settings/deleted-posts").into_response());
     }
-    // The post is already deleted; a media cleanup failure should not turn a
-    // successful deletion into an error page.
-    if let Err(error) = media::delete_post_media(&state.pool, &state.paths, id).await {
-        tracing::warn!(post_id = id, error = %error, "post deleted but media cleanup failed");
-    }
-    let fallback = if let Some(parent_id) = preview.parent_post_id {
-        format!("/posts/{parent_id}#post-{parent_id}")
-    } else {
-        "/home".to_owned()
-    };
+    let fallback = preview.parent_post_id.map_or_else(
+        || "/home".to_owned(),
+        |parent_id| format!("/posts/{parent_id}#post-{parent_id}"),
+    );
     let target = safe_delete_return_target(&form.return_to, id).unwrap_or(fallback);
     Ok(Redirect::to(&target).into_response())
 }
@@ -642,7 +666,11 @@ pub(super) async fn toggle_like(
     if user_post_relation_exists(&state.pool, "likes", user.id, id).await? {
         social::unlike(&state.pool, user.id, id).await?;
     } else {
-        social::like(&state.pool, user.id, id).await?;
+        let actions = state.settings.posts.actions();
+        actions
+            .require(PostAction::Like)
+            .map_err(|err| disabled_action(&headers, err))?;
+        actions.like(&state.pool, user.id, id).await?;
     }
     if enhanced_request(&headers) {
         return Ok(Json(post_action_response(&state.pool, user.id, id).await?).into_response());
@@ -662,7 +690,11 @@ pub(super) async fn toggle_bookmark(
     if user_post_relation_exists(&state.pool, "bookmarks", user.id, id).await? {
         social::unbookmark(&state.pool, user.id, id).await?;
     } else {
-        social::bookmark(&state.pool, user.id, id).await?;
+        let actions = state.settings.posts.actions();
+        actions
+            .require(PostAction::Bookmark)
+            .map_err(|err| disabled_action(&headers, err))?;
+        actions.bookmark(&state.pool, user.id, id).await?;
     }
     if enhanced_request(&headers) {
         return Ok(Json(post_action_response(&state.pool, user.id, id).await?).into_response());
@@ -704,16 +736,24 @@ pub(super) async fn repost(
     let user = require_active_user(&state, &headers).await?;
     validate_csrf(&state.pool, &headers, &form.csrf).await?;
     let is_reply = post_is_reply(&state.pool, id).await?;
-    rate_limit::check_and_record(
-        &state.pool,
-        rate_limit::Scope::Repost,
-        &user_actor(user.id),
-        state.settings.moderation.reposts_per_minute,
-        60,
-    )
-    .await
-    .map_err(|err| AppError::RateLimited(err.to_string()))?;
-    if user_post_relation_exists(&state.pool, "reposts", user.id, id).await? {
+    let actions = state.settings.posts.actions();
+    let existing = user_post_relation_exists(&state.pool, "reposts", user.id, id).await?;
+    // Keep the normal toggle budget. When creation is off, an existing
+    // relationship can still be removed even if the budget is exhausted.
+    match actions.require(PostAction::Repost) {
+        Ok(()) => {
+            rate_limit::Limit::new(
+                rate_limit::Scope::Repost,
+                user_actor(user.id),
+                state.settings.moderation.reposts_per_minute,
+            )
+            .check_and_record(&state.pool)
+            .await?;
+        }
+        Err(err) if !existing => return Err(disabled_action(&headers, err)),
+        Err(_) => {}
+    }
+    if existing {
         social::unrepost(&state.pool, user.id, id)
             .await
             .map_err(|err| {
@@ -721,7 +761,8 @@ pub(super) async fn repost(
                 AppError::BadRequest(err.to_string())
             })?;
     } else {
-        social::repost(&state.pool, user.id, id)
+        actions
+            .repost(&state.pool, user.id, id)
             .await
             .map_err(|err| {
                 tracing::warn!(post_id = id, user_id = user.id, error = %err, "repost rejected");
@@ -740,6 +781,12 @@ pub(super) async fn quote_form(
     Path(id): Path<i64>,
 ) -> AppResult<Html<String>> {
     let user = require_active_user(&state, &headers).await?;
+    state
+        .settings
+        .posts
+        .actions()
+        .require(PostAction::Quote)
+        .map_err(|err| disabled_action(&headers, err))?;
     let csrf = form_csrf(&state, &headers)
         .await?
         .ok_or(AppError::Unauthorized)?;
@@ -767,23 +814,37 @@ pub(super) async fn quote_post(
 ) -> AppResult<Response> {
     let user = require_active_user(&state, &headers).await?;
     validate_csrf(&state.pool, &headers, &form.csrf).await?;
-    rate_limit::check_and_record(
-        &state.pool,
+    state
+        .settings
+        .posts
+        .actions()
+        .require(PostAction::Quote)
+        .map_err(|err| disabled_action(&headers, err))?;
+    rate_limit::Limit::new(
         rate_limit::Scope::Repost,
-        &user_actor(user.id),
+        user_actor(user.id),
         state.settings.moderation.reposts_per_minute,
-        60,
     )
-    .await
-    .map_err(|err| AppError::RateLimited(err.to_string()))?;
+    .check_and_record(&state.pool)
+    .await?;
     let outcome = social::create_quote_post(&state.pool, &state.settings, user.id, id, &form.text)
         .await
         .map_err(|err| AppError::BadRequest(err.to_string()))?;
     Ok(Redirect::to(&format!("/home#post-{}", outcome.post_id)).into_response())
 }
 
-pub(super) async fn reply_redirect(Path(id): Path<i64>) -> Redirect {
-    Redirect::to(&format!("/posts/{id}"))
+pub(super) async fn reply_redirect(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> AppResult<Redirect> {
+    state
+        .settings
+        .posts
+        .actions()
+        .require(PostAction::Reply)
+        .map_err(|err| disabled_action(&headers, err))?;
+    Ok(Redirect::to(&format!("/posts/{id}")))
 }
 
 async fn enhanced_post_response(
@@ -791,35 +852,37 @@ async fn enhanced_post_response(
     headers: &HeaderMap,
     user: Option<&CurrentUser>,
     post_id: i64,
-) -> AppResult<Response> {
+) -> Response {
+    let (parent_post_id, html) = match inline_post_card(state, headers, user, post_id).await {
+        Ok(card) => card,
+        Err(error) => {
+            tracing::warn!(post_id, %error, "post saved but inline card unavailable");
+            (None, String::new())
+        }
+    };
+    Json(PostCreateResponse {
+        kind: "post-created",
+        post_id,
+        parent_post_id,
+        redirect: format!("/posts/{post_id}"),
+        html,
+    })
+    .into_response()
+}
+
+async fn inline_post_card(
+    state: &AppState,
+    headers: &HeaderMap,
+    user: Option<&CurrentUser>,
+    post_id: i64,
+) -> AppResult<(Option<i64>, String)> {
     let viewer_id = user.map(|u| u.id);
     let posts = social::post_thread(&state.pool, viewer_id, post_id).await?;
     let post = posts
         .iter()
         .find(|post| post.id == post_id)
         .ok_or(AppError::NotFound)?;
-    Ok(Json(PostCreateResponse {
-        kind: "post-created",
-        post_id,
-        parent_post_id: post.parent_post_id,
-        redirect: format!("/posts/{post_id}"),
-        html: if post.parent_post_id.is_some() {
-            render::thread_post_card_with_controls(
-                post,
-                user,
-                form_csrf(state, headers).await?.as_deref(),
-                blur_nsfw_media(state, user),
-                state.settings.posts.post_edit_window_seconds,
-            )
-        } else {
-            render::post_card_with_controls(
-                post,
-                user,
-                form_csrf(state, headers).await?.as_deref(),
-                blur_nsfw_media(state, user),
-                state.settings.posts.post_edit_window_seconds,
-            )
-        },
-    })
-    .into_response())
+    let html =
+        post_controls(state, user).inline(post, user, form_csrf(state, headers).await?.as_deref());
+    Ok((post.parent_post_id, html))
 }

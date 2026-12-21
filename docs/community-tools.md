@@ -12,6 +12,16 @@ Cancel a schedule to return it to an editable draft, or delete it. Editing uses 
 
 The composer carries a random submission key. Retrying the same form after a lost response returns the committed post and does not consume another posting-rate allowance. A fresh composer has a new key and can intentionally publish the same text. Reloading a form after an uncertain response starts a new submission, so check your profile first. This is request deduplication, not text-based duplicate detection.
 
+## Post action switches
+
+The four switches in `[posts]` default to `true`. Changes saved in **Admin → Deep settings** take effect on restart. Existing posts, counts, bookmarks and like privacy keep their usual visibility rules.
+
+- `allow_reposts` controls both reposts and quote posts. When off, you can still undo an existing repost or delete your own quote.
+- `allow_likes` and `allow_bookmarks` control adding each relationship. You can still unlike a post or remove a bookmark.
+- `allow_replies` controls account and guest replies, including reply drafts. When off, existing reply drafts remain readable and their owners can cancel a schedule or delete the draft. A reply due while disabled stays private and shows a failure message. After replies are enabled again, its owner can edit and reschedule it. Root posts and their drafts remain available.
+
+Disabled creation attempts do not consume a rate allowance or notify anyone.
+
 ## Describe images
 
 Selecting images shows local previews and a separate description field for each image, up to 1,000 characters. Describe the relevant content rather than repeating surrounding post text. Saved drafts retain descriptions, which can be reviewed beside existing attachments. Without JavaScript, use the per-line description field in the same attachment order.
@@ -54,9 +64,9 @@ After expiry, cleanup runs in the background. Operator downtime can delay physic
 
 ## Operator controls and upgrade
 
-Back up the complete site before upgrading. Startup migrates supported older databases to the **RustPost v1.2.0** format in one transaction, preserving existing posts and media. RustPost v1.0.0 and v1.1.0 share a database format, so migration messages name both releases. Supported pre-release databases use a legacy label. Existing settings receive safe defaults for new fields.
+Back up the complete site before upgrading. Startup migrates supported older databases to the current format in one transaction, preserving existing posts and media. RustPost v1.0.0 and v1.1.0 share a database format, so migration messages name both releases. Supported pre-release databases use a legacy label. Existing settings receive safe defaults for new fields.
 
-The internal migration ledger uses schema 4 for the shared v1.0.0/v1.1.0 format and schema 5 for v1.2.0. Downgrading requires the matching older binary and a pre-upgrade full-site backup. Backup format **1** and account archive format **1** are unchanged.
+The internal migration ledger uses schema 4 for the shared v1.0.0/v1.1.0 format and schema 5 for the original v1.2.0 release. Schema 6 adds a queue for [committed media cleanup](runtime-data.md#media-deletion-records-and-rollback). Downgrading requires the matching older binary and a pre-upgrade full-site backup. Backup format **1** and account archive format **1** are unchanged.
 
 Full-site backups include drafts, schedules, polls/votes, media work, and recovery state. Account export/import remains a selected-content format: it does **not** transfer drafts, schedules, poll definitions/votes, or deletion recovery. Exported poll post text/media can transfer without its poll. Use a full-site backup to preserve these features.
 

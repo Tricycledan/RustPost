@@ -16,7 +16,7 @@ pub async fn notifications(
 ) -> anyhow::Result<Vec<NotificationView>> {
     pool.call(move |conn| {
         let sql = format!(
-            r#"
+            r"
             SELECT n.id, n.kind, n.actor_user_id, u.username, u.display_name,
               n.post_id, p.text, p.is_deleted, p.parent_post_id, p.quote_post_id,
               n.read_at, n.created_at
@@ -32,7 +32,7 @@ pub async fn notifications(
               {NOTIFICATION_VISIBLE_SQL}
             ORDER BY n.id DESC
             LIMIT 80
-            "#,
+            ",
         );
         let mut stmt = conn.prepare(&sql)?;
         let mut bindings = vec![user_id];
@@ -157,7 +157,7 @@ pub(super) fn push_notification_group_item(
 pub async fn unread_notification_count(pool: &SqlitePool, user_id: i64) -> anyhow::Result<i64> {
     pool.call(move |conn| {
         let sql = format!(
-            r#"
+            r"
             SELECT COUNT(*)
             FROM notifications n
             LEFT JOIN users u ON u.id = n.actor_user_id AND u.is_deleted = 0
@@ -169,7 +169,7 @@ pub async fn unread_notification_count(pool: &SqlitePool, user_id: i64) -> anyho
                 OR COALESCE(u.liked_posts_public, 0) != 0
               )
               {NOTIFICATION_VISIBLE_SQL}
-            "#,
+            ",
         );
         let mut bindings = vec![user_id];
         push_notification_filter_bindings(&mut bindings, user_id);
@@ -239,14 +239,14 @@ pub(super) fn notification_group_counts_tx(
 ) -> anyhow::Result<(i64, i64)> {
     if kind == "follow" {
         let sql = format!(
-            r#"
+            r"
             SELECT COUNT(*), COALESCE(SUM(CASE WHEN n.read_at IS NULL THEN 1 ELSE 0 END), 0)
             FROM notifications n
             LEFT JOIN users actor ON actor.id = n.actor_user_id AND actor.is_deleted = 0
             LEFT JOIN posts p ON p.id = n.post_id
             WHERE n.user_id = ? AND n.kind = 'follow'
               {NOTIFICATION_VISIBLE_SQL}
-            "#
+            "
         );
         let mut bindings = vec![user_id];
         push_notification_filter_bindings(&mut bindings, user_id);
@@ -261,7 +261,7 @@ pub(super) fn notification_group_counts_tx(
         return Ok((0, 0));
     };
     let sql = format!(
-        r#"
+        r"
         SELECT COUNT(*), COALESCE(SUM(CASE WHEN n.read_at IS NULL THEN 1 ELSE 0 END), 0)
         FROM notifications n
         LEFT JOIN users actor ON actor.id = n.actor_user_id AND actor.is_deleted = 0
@@ -273,7 +273,7 @@ pub(super) fn notification_group_counts_tx(
             OR COALESCE(actor.liked_posts_public, 0) != 0
           )
           {NOTIFICATION_VISIBLE_SQL}
-        "#
+        "
     );
     let mut bindings = vec![
         rusqlite::types::Value::Integer(user_id),
@@ -331,7 +331,7 @@ pub async fn mark_notification_group_read(
             anyhow::bail!("notification group target is invalid");
         };
         let sql = format!(
-            r#"
+            r"
             UPDATE notifications
             SET read_at = CURRENT_TIMESTAMP
             WHERE user_id = ? AND read_at IS NULL AND id IN (
@@ -340,7 +340,7 @@ pub async fn mark_notification_group_read(
               LEFT JOIN posts p ON p.id = n.post_id
               WHERE n.user_id = ? AND n.kind = ? AND {target_expr} = ?
             )
-            "#
+            "
         );
         conn.execute(&sql, params![user_id, user_id, kind, target_post_id])?;
         Ok(())

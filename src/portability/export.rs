@@ -16,12 +16,24 @@ pub async fn export_account(
     destination: &Path,
     limits: ArchiveLimits,
 ) -> anyhow::Result<ExportReport> {
+    export_account_with(pool, paths, user_id, destination.to_owned(), limits, Ok).await
+}
+
+/// Finish inside the worker so a cancelled HTTP request drops an owned
+/// temporary file even when it never receives the completed export.
+pub(crate) async fn export_account_with<T: Send + 'static>(
+    pool: &SqlitePool,
+    paths: &RuntimePaths,
+    user_id: i64,
+    destination: PathBuf,
+    limits: ArchiveLimits,
+    finish: impl FnOnce(ExportReport) -> anyhow::Result<T> + Send + 'static,
+) -> anyhow::Result<T> {
     let snapshot = load_export_snapshot(pool, user_id).await?;
     let paths = paths.clone();
-    let destination = destination.to_owned();
     tokio::task::spawn_blocking(move || {
         let _operation = crate::runtime::begin_temp_operation();
-        write_export_snapshot(&paths, &snapshot, &destination, limits, user_id)
+        write_export_snapshot(&paths, &snapshot, &destination, limits, user_id).and_then(finish)
     })
     .await
     .context("account export worker failed")?
@@ -39,14 +51,12 @@ fn write_export_snapshot(
     let mut media_archive_ids: HashMap<i64, i64> = HashMap::with_capacity(snapshot.media.len());
     for (index, media) in snapshot.media.iter().enumerate() {
         let archive_id = i64::try_from(index)?;
-        let source = validate_export_media_source(
-            paths,
-            &media.media_kind,
-            &media.mime_type,
-            &media.stored_path,
-        )?;
+        let kind = crate::media::MediaKind::from_mime(&media.mime_type)
+            .filter(|kind| kind.as_str() == media.media_kind)
+            .context("media row mime type does not match its media kind")?;
+        let source = validate_export_media_source(paths, kind, &media.stored_path)?;
         let (byte_len, sha256) = hash_file_streaming(&source)?;
-        let extension = export_media_extension(&media.mime_type, &media.media_kind);
+        let extension = kind.extension(&media.mime_type);
         media_archive_ids.insert(media.id, archive_id);
         media_plans.push(ExportMediaPlan {
             archive_id,
@@ -203,10 +213,6 @@ pub(super) fn keep_exported_reference(
 /// Reads every exportable record in one consistent snapshot. Only non-deleted
 /// posts authored by the account are considered, and media is limited to rows
 /// owned by the account that are attached to one of those posts.
-#[expect(
-    clippy::too_many_lines,
-    reason = "one consistent read of every exportable record family keeps the snapshot coherent"
-)]
 pub(super) async fn load_export_snapshot(
     pool: &SqlitePool,
     user_id: i64,
@@ -215,11 +221,11 @@ pub(super) async fn load_export_snapshot(
         let tx = conn.transaction()?;
         let account = tx
             .query_row(
-                r#"
+                r"
                 SELECT username, display_name, bio, location, website, theme,
                   nsfw_blur_enabled, liked_posts_public, follow_approval_required, created_at
                 FROM users WHERE id = ? AND is_deleted = 0
-                "#,
+                ",
                 [user_id],
                 |row| {
                     Ok((
@@ -266,10 +272,10 @@ pub(super) async fn load_export_snapshot(
 
         let mut posts = {
             let mut statement = tx.prepare(
-                r#"
+                r"
                 SELECT id, text, created_at, edited_at, parent_post_id, root_post_id, quote_post_id
                 FROM posts WHERE user_id = ? AND is_deleted = 0 ORDER BY id ASC
-                "#,
+                ",
             )?;
             statement
                 .query_map([user_id], |row| {
@@ -294,13 +300,13 @@ pub(super) async fn load_export_snapshot(
             .collect();
         {
             let mut statement = tx.prepare(
-                r#"
+                r"
                 SELECT pm.post_id, pm.media_id
                 FROM post_media pm
                 JOIN posts p ON p.id = pm.post_id
                 WHERE p.user_id = ? AND p.is_deleted = 0
                 ORDER BY pm.post_id ASC, pm.position ASC, pm.media_id ASC
-                "#,
+                ",
             )?;
             for row in statement.query_map([user_id], |row| {
                 Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
@@ -313,13 +319,13 @@ pub(super) async fn load_export_snapshot(
         }
         {
             let mut statement = tx.prepare(
-                r#"
+                r"
                 SELECT post_id, provider, video_id, original_url, canonical_url, title,
                   thumbnail_url, embed_url, position
                 FROM post_embeds
                 WHERE post_id IN (SELECT id FROM posts WHERE user_id = ? AND is_deleted = 0)
                 ORDER BY post_id ASC, position ASC
-                "#,
+                ",
             )?;
             for row in statement.query_map([user_id], |row| {
                 Ok((
@@ -345,7 +351,7 @@ pub(super) async fn load_export_snapshot(
 
         let media = {
             let mut statement = tx.prepare(
-                r#"
+                r"
                 SELECT DISTINCT m.id, m.original_filename, m.mime_type, m.media_kind,
                   m.alt_text, m.is_nsfw, m.conversion_state, m.stored_path
                 FROM media m
@@ -353,7 +359,7 @@ pub(super) async fn load_export_snapshot(
                 JOIN posts p ON p.id = pm.post_id
                 WHERE p.user_id = ? AND p.is_deleted = 0 AND m.owner_user_id = ?
                 ORDER BY m.id ASC
-                "#,
+                ",
             )?;
             statement
                 .query_map(params![user_id, user_id], |row| {
@@ -373,12 +379,12 @@ pub(super) async fn load_export_snapshot(
 
         let follows = {
             let mut statement = tx.prepare(
-                r#"
+                r"
                 SELECT u.username, f.created_at
                 FROM follows f JOIN users u ON u.id = f.followed_id
                 WHERE f.follower_id = ?
                 ORDER BY u.normalized_username ASC, u.id ASC
-                "#,
+                ",
             )?;
             statement
                 .query_map([user_id], |row| {
@@ -422,18 +428,15 @@ pub(super) async fn load_export_snapshot(
 /// treated as untrusted after a restore.
 pub(super) fn validate_export_media_source(
     paths: &RuntimePaths,
-    media_kind: &str,
-    mime_type: &str,
+    media_kind: crate::media::MediaKind,
     stored_path: &str,
 ) -> anyhow::Result<PathBuf> {
-    let allowed_roots: [&Path; 2] = match media_kind {
-        "image" => [&paths.uploads_images, &paths.uploads_originals],
-        "video" => [&paths.uploads_videos, &paths.uploads_originals],
-        _ => anyhow::bail!("media row has an unsupported media kind"),
+    use crate::media::MediaKind;
+    let allowed_roots: &[&Path] = match media_kind {
+        MediaKind::Image => &[&paths.uploads_images, &paths.uploads_originals],
+        MediaKind::Markdown => &[&paths.uploads_originals],
+        MediaKind::Video => &[&paths.uploads_videos, &paths.uploads_originals],
     };
-    if mime_type.is_empty() || !mime_type.starts_with(&format!("{media_kind}/")) {
-        anyhow::bail!("media row mime type does not match its media kind");
-    }
     let path = PathBuf::from(stored_path);
     if !path.is_absolute()
         || path
@@ -465,12 +468,13 @@ pub(super) fn write_export_archive(
         anyhow::bail!("export destination must be a plain file name");
     };
     let temp_path = destination_dir.join(format!(".{file_name}.{}.tmp", Uuid::new_v4().simple()));
-    let mut guard = TempOutputGuard::new(temp_path.clone());
     let file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&temp_path)
         .with_context(|| format!("failed to create account archive {}", temp_path.display()))?;
+    // Only a successful exclusive create gives us the right to unlink this path.
+    let mut guard = TempOutputGuard::new(temp_path.clone());
     let writer = CappedWriter::new(file, limits.compressed_bytes);
     let encoder = GzEncoder::new(writer, Compression::default());
     let mut builder = Builder::new(encoder);
@@ -569,20 +573,4 @@ pub(super) fn hash_file_streaming(path: &Path) -> anyhow::Result<(u64, String)> 
         hasher.update(&buffer[..read]);
     }
     Ok((size, hex_lower(hasher.finalize().as_ref())))
-}
-
-/// Maps an archive mime type to a sanitized extension. The stored host path
-/// and original file name are never used for archive entry names.
-pub(super) fn export_media_extension(mime_type: &str, media_kind: &str) -> &'static str {
-    match (media_kind, mime_type) {
-        ("image", "image/jpeg") => "jpg",
-        ("image", "image/png") => "png",
-        ("image", "image/gif") => "gif",
-        ("image", "image/webp") => "webp",
-        ("image", _) => "img",
-        ("video", "video/webm") => "webm",
-        ("video", "video/quicktime") => "mov",
-        ("video", _) => "mp4",
-        _ => "bin",
-    }
 }

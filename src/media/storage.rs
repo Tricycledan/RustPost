@@ -10,11 +10,21 @@ pub(super) fn safe_stored_media_path(
     if !path.is_absolute() || has_parent_component(path) {
         return false;
     }
-    let allowed_roots = match media_kind {
-        MediaKind::Image => [&paths.uploads_images, &paths.uploads_originals],
-        MediaKind::Video => [&paths.uploads_videos, &paths.uploads_originals],
+    allowed_roots(paths, media_kind).any(|root| path.starts_with(root))
+}
+
+pub(super) fn allowed_roots(
+    paths: &RuntimePaths,
+    kind: MediaKind,
+) -> impl Iterator<Item = &PathBuf> {
+    let converted = match kind {
+        MediaKind::Image => Some(&paths.uploads_images),
+        MediaKind::Video => Some(&paths.uploads_videos),
+        MediaKind::Markdown => None,
     };
-    allowed_roots.iter().any(|root| path.starts_with(root))
+    converted
+        .into_iter()
+        .chain(std::iter::once(&paths.uploads_originals))
 }
 
 pub(super) async fn hash_file(path: &Path) -> anyhow::Result<String> {
@@ -43,73 +53,39 @@ pub(super) fn hex_lower(bytes: &[u8]) -> String {
     encoded
 }
 
-pub(super) fn stable_media_basename(original_filename: &str, original_sha256: &str) -> String {
-    let stem = Path::new(original_filename)
-        .file_stem()
-        .and_then(|stem| stem.to_str())
-        .unwrap_or("upload");
-    let mut sanitized = String::with_capacity(stem.len().min(64) + 1 + HASH_PREFIX_LEN);
-    let mut last_was_separator = false;
-    for character in stem.chars().flat_map(char::to_lowercase) {
-        let next = if character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.') {
-            Some(character)
-        } else if character.is_ascii_whitespace() {
-            Some('-')
-        } else {
-            None
-        };
-        let Some(next) = next else {
-            continue;
-        };
-        if matches!(next, '-' | '_' | '.') {
-            if sanitized.is_empty() || last_was_separator {
-                continue;
-            }
-            last_was_separator = true;
-        } else {
-            last_was_separator = false;
-        }
-        sanitized.push(next);
-        if sanitized.len() >= 64 {
-            break;
-        }
-    }
-    while sanitized.ends_with(['-', '_', '.']) {
-        sanitized.pop();
-    }
-    if sanitized.is_empty() {
-        sanitized.push_str("upload");
-    }
-    let prefix_len = original_sha256.len().min(HASH_PREFIX_LEN);
-    format!("{}-{}", sanitized, &original_sha256[..prefix_len])
+/// Reserve one independent, opaque key per new managed file. Neither an
+/// owner's filename nor a previous variant's key is an allocation input.
+/// Imports write through the handle. Rename and ffmpeg callers close it and
+/// arm their cleanup guard before yielding.
+pub fn claim_media_path(
+    paths: &RuntimePaths,
+    directory: &Path,
+    kind: MediaKind,
+    mime: &str,
+) -> anyhow::Result<(PathBuf, std::fs::File)> {
+    let uploads = paths.data_dir.join("uploads");
+    anyhow::ensure!(
+        (allowed_roots(paths, kind).any(|root| root == directory)
+            || (kind == MediaKind::Image && directory == paths.uploads_thumbs))
+            && directory.parent() == Some(uploads.as_path())
+            && std::fs::symlink_metadata(&uploads)?.is_dir()
+            && std::fs::symlink_metadata(directory)?.is_dir(),
+        "unsafe media upload directory"
+    );
+    claim_with(directory, kind, mime, Uuid::new_v4)
 }
 
-/// Picks an unused output path and claims it atomically.
-///
-/// Concurrent uploads of identical bytes derive the same basename, so a plain
-/// `exists()` check would let two conversions target the same file. Creating
-/// the file with `create_new` claims the name at the filesystem level; callers
-/// overwrite or rename over the claimed (empty) file.
-pub(super) fn unique_media_path(
-    dir: &Path,
-    basename: &str,
-    extension: &str,
-) -> anyhow::Result<PathBuf> {
-    for attempt in 0..8 {
-        let candidate = if attempt == 0 {
-            dir.join(format!("{basename}.{extension}"))
-        } else {
-            dir.join(format!(
-                "{basename}-{}.{extension}",
-                Uuid::new_v4().simple()
-            ))
-        };
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
-            Ok(_) => return Ok(candidate),
+fn claim_with(
+    directory: &Path,
+    kind: MediaKind,
+    mime: &str,
+    mut next_key: impl FnMut() -> Uuid,
+) -> anyhow::Result<(PathBuf, std::fs::File)> {
+    let extension = safe_extension(mime, kind)?;
+    for _ in 0..8 {
+        let candidate = directory.join(format!("{}.{extension}", next_key().simple()));
+        match std::fs::File::create_new(&candidate) {
+            Ok(file) => return Ok((candidate, file)),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error.into()),
         }
@@ -117,7 +93,7 @@ pub(super) fn unique_media_path(
     anyhow::bail!("unable to reserve an unused media filename")
 }
 
-pub(super) fn public_upload_path(paths: &RuntimePaths, path: &Path) -> anyhow::Result<String> {
+pub fn public_upload_path(paths: &RuntimePaths, path: &Path) -> anyhow::Result<String> {
     let filename = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -156,15 +132,86 @@ pub fn reject_path_tricks(filename: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub(super) fn safe_extension(mime: &str, kind: MediaKind) -> &'static str {
-    match (kind, mime) {
-        (MediaKind::Image, "image/jpeg") => "jpg",
-        (MediaKind::Image, "image/png") => "png",
-        (MediaKind::Image, "image/gif") => "gif",
-        (MediaKind::Image, "image/webp") => "webp",
-        (MediaKind::Video, "video/webm") => "webm",
-        (MediaKind::Video, "video/quicktime") => "mov",
-        (MediaKind::Video, _) => "mp4",
-        (MediaKind::Image, _) => "img",
+fn safe_extension(mime: &str, kind: MediaKind) -> anyhow::Result<&'static str> {
+    anyhow::ensure!(
+        MediaKind::sniffable(mime) == Some(kind)
+            || (kind == MediaKind::Markdown && mime == markdown::MIME),
+        "unsupported media type for upload path"
+    );
+    Ok(kind.extension(mime))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn new_claims_refuse_mismatched_and_redirected_directories() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let paths = RuntimePaths::from_data_dir(dir.path().join("instance"));
+        std::fs::create_dir_all(&paths.uploads_videos)?;
+        let outside = dir.path().join("elsewhere");
+        std::fs::create_dir(&outside)?;
+        std::os::unix::fs::symlink(&outside, &paths.uploads_images)?;
+        for root in [&paths.uploads_videos, &paths.uploads_images, &outside] {
+            assert!(claim_media_path(&paths, root, MediaKind::Image, "image/png").is_err());
+            assert_eq!(root.read_dir()?.count(), 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn collision_retries_with_an_independent_key_and_never_overwrites() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let taken = Uuid::new_v4();
+        let fresh = Uuid::new_v4();
+        let existing = dir.path().join(format!("{}.png", taken.simple()));
+        std::fs::write(&existing, b"existing")?;
+        let mut first = Some(taken);
+        let (claimed, _) = claim_with(dir.path(), MediaKind::Image, "image/png", || {
+            first.take().unwrap_or(fresh)
+        })?;
+        assert_eq!(claimed, dir.path().join(format!("{}.png", fresh.simple())));
+        assert_eq!(std::fs::metadata(claimed)?.len(), 0);
+        let mut attempts = 0;
+        assert!(
+            claim_with(dir.path(), MediaKind::Image, "image/png", || {
+                attempts += 1;
+                taken
+            })
+            .is_err()
+        );
+        assert_eq!(attempts, 8);
+        assert_eq!(std::fs::read(existing)?, b"existing");
+        assert_eq!(dir.path().read_dir()?.count(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn only_verified_formats_choose_extensions() -> anyhow::Result<()> {
+        for (kind, mime, extension) in [
+            (MediaKind::Image, "image/jpeg", "jpg"),
+            (MediaKind::Image, "image/png", "png"),
+            (MediaKind::Image, "image/gif", "gif"),
+            (MediaKind::Image, "image/webp", "webp"),
+            (MediaKind::Video, "video/quicktime", "mov"),
+            (MediaKind::Video, "video/mp4", "mp4"),
+            (MediaKind::Video, "video/webm", "webm"),
+            (MediaKind::Markdown, markdown::MIME, "md"),
+        ] {
+            assert_eq!(safe_extension(mime, kind)?, extension);
+        }
+        let dir = tempfile::tempdir()?;
+        for (kind, mime) in [
+            (MediaKind::Image, "image/../../marker"),
+            (MediaKind::Image, "video/webm"),
+            (MediaKind::Video, "video/mp4.exe"),
+            (MediaKind::Markdown, "text/html"),
+        ] {
+            assert!(claim_with(dir.path(), kind, mime, Uuid::new_v4).is_err());
+        }
+        assert_eq!(dir.path().read_dir()?.count(), 0);
+        Ok(())
     }
 }

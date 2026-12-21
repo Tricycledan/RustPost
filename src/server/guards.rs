@@ -2,6 +2,9 @@
 
 use super::*;
 
+mod media_access;
+pub(super) use media_access::{MarkdownOriginal, private_media_guard};
+
 /// Refuse new requests while an exclusive backup snapshot is active. Existing
 /// requests keep their lease until their database/filesystem work is complete.
 pub(super) async fn snapshot_guard(

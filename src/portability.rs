@@ -157,7 +157,6 @@ const MEDIA_SNIFF_PREFIX_BYTES: usize = 512;
 /// Longest accepted media entry file name, in bytes. Longer names are rejected
 /// because they cannot be represented safely on common filesystems.
 const MAX_MEDIA_FILE_NAME_BYTES: usize = 255;
-const HASH_PREFIX_LEN: usize = 16;
 const COPY_BUFFER_BYTES: usize = 64 * 1024;
 const ALREADY_IMPORTED_MESSAGE: &str = "this archive has already been imported into this account";
 
@@ -399,10 +398,9 @@ impl Drop for TempOutputGuard {
         if let Err(error) = fs::remove_file(&self.path)
             && error.kind() != io::ErrorKind::NotFound
         {
-            tracing::debug!(
-                path = %self.path.display(),
-                error = %error,
-                "failed to remove staged account archive"
+            tracing::warn!(
+                diagnostic = crate::console::operations::failure_reason(&error.into()),
+                "temp file cleanup failed"
             );
         }
     }
@@ -523,40 +521,15 @@ enum MediaInstallDecision {
         stored_path: PathBuf,
         public_path: String,
     },
-    /// An existing canonical row already stores these bytes.
-    Canonical {
-        canonical_id: i64,
-        stored_path: String,
-        public_path: String,
-    },
+    /// Existing bytes and their metadata were validated outside the DB worker.
+    Canonical(crate::media::StoredMedia),
+    /// An earlier entry in this archive already planned this kind and hash.
+    Repeated,
 }
 
 struct InstalledMedia {
     decisions: Vec<MediaInstallDecision>,
     cleanup: Vec<TempOutputGuard>,
-}
-
-struct CanonicalMedia {
-    id: i64,
-    stored_path: String,
-    public_path: String,
-}
-
-// ---------------------------------------------------------------------------
-// Import: database transaction
-// ---------------------------------------------------------------------------
-
-struct ImportPlan {
-    reservation_id: String,
-    cleanup: Vec<TempOutputGuard>,
-    archive_id: String,
-    archive_username: String,
-    profile: ProfileDocument,
-    posts: Vec<ValidatedPost>,
-    media: Vec<ValidatedMedia>,
-    media_install: Vec<MediaInstallDecision>,
-    follows: Vec<FollowDocument>,
-    muted_words: Vec<MutedWordDocument>,
 }
 
 struct DestinationRow {
@@ -572,12 +545,10 @@ struct DestinationRow {
 
 mod export;
 pub use export::export_account;
+pub(crate) use export::export_account_with;
 mod extract;
 pub use extract::import_account;
 mod media;
-use media::{
-    archive_already_imported, ensure_import_destination, install_media_files,
-    remove_files_best_effort,
-};
+use media::{archive_already_imported, ensure_import_destination, install_media_files};
 mod apply;
 use apply::{apply_import, hex_lower};

@@ -16,7 +16,7 @@ pub fn spawn(
     })
 }
 
-async fn scheduled_loop(
+pub(crate) async fn scheduled_loop(
     pool: SqlitePool,
     settings: Settings,
     paths: RuntimePaths,
@@ -40,7 +40,7 @@ async fn scheduled_loop(
                 }
                 Ok(_) => {}
                 Err(error) => {
-                    tracing::warn!(error=%error,"cannot read scheduled publication policy")
+                    tracing::warn!(error=%error,"cannot read scheduled publication policy");
                 }
             }
         }
@@ -48,7 +48,7 @@ async fn scheduled_loop(
     }
 }
 
-async fn media_loop(
+pub(crate) async fn media_loop(
     pool: SqlitePool,
     settings: Settings,
     paths: RuntimePaths,

@@ -82,6 +82,7 @@ pub async fn check_available(
 pub(crate) struct Reservation {
     id: String,
     pool: SqlitePool,
+    runtime: tokio::runtime::Handle,
     settings: StorageSettings,
     directory: PathBuf,
     owner: Option<i64>,
@@ -95,22 +96,27 @@ impl Reservation {
         owner: Option<i64>,
     ) -> anyhow::Result<Self> {
         let id = uuid::Uuid::new_v4().to_string();
-        let key = id.clone();
+        let runtime = tokio::runtime::Handle::try_current()?;
+        let cleanup_pool = pool.clone();
+        let settings = settings.storage.clone();
+        let directory = paths.data_dir.clone();
         pool.call(move |conn| {
             conn.execute(
                 "INSERT INTO storage_reservations(id,owner_user_id,bytes) VALUES(?,?,0)",
-                params![key, owner],
+                params![id, owner],
             )?;
-            Ok(())
+            // The DB worker may finish after the request was cancelled. Send
+            // the guard itself so a closed receiver also releases the row.
+            Ok(Self {
+                id,
+                pool: cleanup_pool,
+                runtime,
+                settings,
+                directory,
+                owner,
+            })
         })
-        .await?;
-        Ok(Self {
-            id,
-            pool: pool.clone(),
-            settings: settings.storage.clone(),
-            directory: paths.data_dir.clone(),
-            owner,
-        })
+        .await
     }
 
     pub(crate) fn id(&self) -> &str {
@@ -141,17 +147,21 @@ impl Reservation {
 
 impl Drop for Reservation {
     fn drop(&mut self) {
-        let id = self.id.clone();
+        let id = std::mem::take(&mut self.id);
         let pool = self.pool.clone();
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn(async move {
-                let _ = pool
-                    .call(move |conn| {
-                        conn.execute("DELETE FROM storage_reservations WHERE id=?", [id])?;
-                        Ok(())
-                    })
-                    .await;
-            });
-        }
+        self.runtime.spawn(async move {
+            if let Err(error) = pool
+                .call(move |conn| {
+                    conn.execute("DELETE FROM storage_reservations WHERE id=?", [id])?;
+                    Ok(())
+                })
+                .await
+            {
+                tracing::warn!(
+                    diagnostic = crate::console::operations::failure_reason(&error),
+                    "upload reservation cleanup failed"
+                );
+            }
+        });
     }
 }

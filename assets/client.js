@@ -758,6 +758,10 @@ if (blockTrigger && typeof blockDialog?.showModal === "function") {
 }
 
 function setButtonState(button, active, label) {
+  if (!active && button.hasAttribute("data-remove-only")) {
+    button.form?.remove();
+    return;
+  }
   button.classList.toggle("active", active);
   button.setAttribute("aria-pressed", active ? "true" : "false");
   button.setAttribute("aria-label", label);
@@ -864,7 +868,7 @@ function showPublishedPost(form, data) {
   const view = form.closest(".primary-column");
   const query = new URLSearchParams(location.search);
   const paged = ["older", "newer", "before", "after"].some(key => query.has(key));
-  if (view && !paged && !document.getElementById(`post-${data.post_id}`)) {
+  if (data.html && view && !paged && !document.getElementById(`post-${data.post_id}`)) {
     let timeline = view.querySelector(".timeline");
     const empty = view.querySelector(".empty-state");
     if (!timeline && empty) {
@@ -939,6 +943,11 @@ document.addEventListener("submit", async (event) => {
       credentials: "same-origin"
     });
     if (!response.ok) {
+      if (response.status === 403 && response.headers.get("content-type")?.includes("application/json")) {
+        const error = await response.json();
+        showFormError(form, error.message || enhancedErrorMessage(response.status));
+        return;
+      }
       if (composer && response.status === 400 && response.headers.get("content-type")?.includes("application/json")) {
         const error = await response.json();
         if (showComposerFieldError(form, error.field, error.message)) {
@@ -970,6 +979,9 @@ document.addEventListener("submit", async (event) => {
         node.textContent = `${data.following_count} following`;
       });
     } else if (data.kind === "post-action") {
+      if (!data.bookmarked && submitter?.dataset.actionKind === "bookmark") {
+        removeUnsavedBookmark(form);
+      }
       document.querySelectorAll(`[data-post-id="${data.post_id}"]`).forEach((post) => {
         const likes = post.querySelector('[data-count="likes"]');
         const reposts = post.querySelector('[data-count="reposts"]');
@@ -992,9 +1004,6 @@ document.addEventListener("submit", async (event) => {
           setButtonState(reposted, data.reposted, data.reposted ? "Unrepost" : "Repost");
         }
       });
-      if (!data.bookmarked && submitter?.dataset.actionKind === "bookmark") {
-        removeUnsavedBookmark(form);
-      }
     } else if (data.kind === "post-created") {
       showPublishedPost(form, data);
     } else if (data.kind === "draft-saved") {

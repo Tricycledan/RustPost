@@ -7,7 +7,6 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 use arti_client::{TorClient, config::TorClientConfigBuilder};
-use futures_util::StreamExt as _;
 use safelog::DisplayRedacted as _;
 use tokio::net::TcpStream;
 use tor_cell::relaycell::msg::{Connected, End, EndReason};
@@ -16,7 +15,9 @@ use tor_proto::stream::IncomingStreamRequest;
 use tracing::{info, warn};
 
 mod activity;
+mod forwarding;
 use activity::ObservedIo;
+use forwarding::Forwarder;
 
 use crate::config::TorSettings;
 use crate::runtime::RuntimePaths;
@@ -41,14 +42,8 @@ struct TorStatusSnapshot {
 struct TorRuntime {
     _client: Arc<TorClient<tor_rtcompat::PreferredRuntime>>,
     service: Arc<RunningOnionService>,
-    stream_task: tokio::task::JoinHandle<()>,
+    forwarder: Forwarder,
     status: Arc<RwLock<TorStatusSnapshot>>,
-}
-
-impl Drop for TorRuntime {
-    fn drop(&mut self) {
-        self.stream_task.abort();
-    }
 }
 
 impl fmt::Debug for TorStatus {
@@ -177,22 +172,39 @@ impl TorStatus {
 
     pub(crate) fn fail(&self, reason: &str) {
         if let Ok(mut snapshot) = self.source().write() {
-            snapshot.running = false;
-            snapshot.error = Some(reason.to_owned());
-            "failed".clone_into(&mut snapshot.state);
+            snapshot.terminate(Some(reason));
+        }
+        self.request_stop();
+    }
+
+    pub(crate) fn request_stop(&self) {
+        if let Ok(runtime) = self.runtime.read()
+            && let Some(runtime) = runtime.as_ref()
+        {
+            runtime.forwarder.request_stop();
         }
     }
 
-    pub(crate) fn stop(&self) {
+    pub(crate) async fn stop(&self) -> anyhow::Result<()> {
+        // Hold the client and service through the join, without a blocking lock.
+        let runtime = self.runtime.read().ok().and_then(|slot| slot.clone());
+        let result = if let Some(runtime) = runtime {
+            runtime.forwarder.finish().await.map_err(|_| {
+                self.fail("onion forwarding task failed");
+                anyhow::anyhow!("onion forwarding task failed")
+            })
+        } else {
+            Ok(())
+        };
         let mut final_status = self.snapshot();
-        final_status.running = false;
-        "stopped".clone_into(&mut final_status.state);
+        final_status.terminate(None);
         if let Ok(mut snapshot) = self.inner.write() {
             *snapshot = final_status;
         }
         if let Ok(mut runtime) = self.runtime.write() {
             *runtime = None;
         }
+        result
     }
 
     /// Arti publication state and observed traffic are independent of address assignment.
@@ -217,6 +229,7 @@ impl TorStatus {
         let publication = self.runtime.read().ok().and_then(|runtime| {
             runtime
                 .as_ref()
+                .filter(|_| snapshot.running)
                 .map(|runtime| runtime.service.status().state())
         });
         let state = match publication {
@@ -252,6 +265,31 @@ impl TorStatus {
 }
 
 impl TorStatusSnapshot {
+    fn terminate(&mut self, failure: Option<&str>) {
+        // Once stopped, a listener or source failure is the terminal reason.
+        // A transient error on a running stream is not a shutdown failure.
+        if !self.running && self.error.is_some() {
+            return;
+        }
+        self.running = false;
+        self.error = failure.map(str::to_owned);
+        let state = if failure.is_some() {
+            "failed"
+        } else {
+            "stopped"
+        };
+        state.clone_into(&mut self.state);
+    }
+
+    fn traffic_observed(&mut self) {
+        self.last_traffic = Some(Instant::now());
+        if self.running {
+            "traffic observed; current external reachability unverified"
+                .clone_into(&mut self.state);
+            self.error = None;
+        }
+    }
+
     fn poisoned() -> Self {
         Self {
             enabled: true,
@@ -370,16 +408,25 @@ async fn start_inner(
         last_traffic: None,
     }));
     let runtime_slot = Arc::new(RwLock::new(None));
-    let stream_task = spawn_stream_forwarder(
+    let forwarder = Forwarder::spawn(
         tor_hsservice::handle_rend_requests(rend_requests),
-        onion_target,
-        Arc::downgrade(&inner),
-        settings.max_concurrent_streams,
+        Arc::clone(&inner),
+        Arc::new(tokio::sync::Semaphore::new(settings.max_concurrent_streams)),
+        Duration::from_secs(30),
+        move |request| forward_stream_request(request, onion_target),
+        |request| async move {
+            if let Err(error) = request
+                .reject(End::new_with_reason(EndReason::RESOURCELIMIT))
+                .await
+            {
+                warn!(error = %error, "reject busy onion stream failed");
+            }
+        },
     );
     let runtime = Arc::new(TorRuntime {
         _client: client,
         service,
-        stream_task,
+        forwarder,
         status: inner.clone(),
     });
     if let Ok(mut slot) = runtime_slot.write() {
@@ -392,66 +439,6 @@ async fn start_inner(
     Ok(TorStatus {
         inner,
         runtime: runtime_slot,
-    })
-}
-
-/// Bound total onion forwarding tasks across circuits without retaining the
-/// owning runtime through a status cycle.
-fn spawn_stream_forwarder(
-    mut stream_requests: impl futures_util::Stream<Item = tor_hsservice::StreamRequest>
-    + Send
-    + Unpin
-    + 'static,
-    onion_target: SocketAddr,
-    task_status: std::sync::Weak<RwLock<TorStatusSnapshot>>,
-    max_streams: usize,
-) -> tokio::task::JoinHandle<()> {
-    let stream_permits = Arc::new(tokio::sync::Semaphore::new(max_streams));
-    tokio::spawn(async move {
-        while let Some(request) = stream_requests.next().await {
-            let Ok(permit) = Arc::clone(&stream_permits).try_acquire_owned() else {
-                if let Err(error) = request
-                    .reject(End::new_with_reason(EndReason::RESOURCELIMIT))
-                    .await
-                {
-                    warn!(error = %error, "reject busy onion stream failed");
-                }
-                continue;
-            };
-            let task_status = task_status.clone();
-            tokio::spawn(async move {
-                let _permit = permit;
-                match forward_stream_request(request, onion_target).await {
-                    Ok(true) => {
-                        if let Some(status) = task_status.upgrade()
-                            && let Ok(mut snapshot) = status.write()
-                        {
-                            "traffic observed; current external reachability unverified"
-                                .clone_into(&mut snapshot.state);
-                            snapshot.last_traffic = Some(Instant::now());
-                            snapshot.error = None;
-                        }
-                    }
-                    Ok(false) => {}
-                    Err(error) => {
-                        let message = format!("{error:#}");
-                        if let Some(status) = task_status.upgrade()
-                            && let Ok(mut snapshot) = status.write()
-                        {
-                            snapshot.error = Some(message.clone());
-                        }
-                        warn!(error = %message, "Tor onion stream forwarding failed");
-                    }
-                }
-            });
-        }
-        if let Some(status) = task_status.upgrade()
-            && let Ok(mut snapshot) = status.write()
-        {
-            snapshot.running = false;
-            "stopped".clone_into(&mut snapshot.state);
-            snapshot.error = Some("onion stream handler closed".to_owned());
-        }
     })
 }
 
@@ -510,7 +497,7 @@ async fn forward_stream_request(
 }
 
 fn is_supported_http_begin(request: &IncomingStreamRequest) -> bool {
-    matches!(request, IncomingStreamRequest::Begin(begin) if begin.port() == 80)
+    matches!(request, IncomingStreamRequest::Begin(begin) if begin.port().get() == 80)
 }
 
 fn is_clean_stream_close(error: &io::Error) -> bool {
@@ -547,6 +534,51 @@ fn restrict_dir(path: &Path) -> anyhow::Result<()> {
 #[cfg(test)]
 mod terminal_tests {
     use super::*;
+
+    #[test]
+    fn local_listener_failure_survives_late_traffic() -> anyhow::Result<()> {
+        let status = TorStatus::starting();
+        status
+            .inner
+            .write()
+            .map_err(|_| anyhow::anyhow!("test lock"))?
+            .running = true;
+        status.fail("onion forwarding listener failed");
+        status
+            .inner
+            .write()
+            .map_err(|_| anyhow::anyhow!("test lock"))?
+            .traffic_observed();
+        assert!(!status.running());
+        assert_eq!(
+            status.error().as_deref(),
+            Some("onion forwarding listener failed")
+        );
+        assert_eq!(status.state(), "failed");
+        assert!(status.operational_summary().starts_with("[FAILED]"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn startup_failure_is_optional_only_with_a_clearnet_listener() -> anyhow::Result<()> {
+        let mut settings = crate::config::Settings::default().tor;
+        settings.enabled = true;
+        settings.tor_only = false;
+        let optional = tor_startup_error(&settings, "fixture startup failed".into(), None)?;
+        assert!(!optional.running());
+        assert_eq!(
+            optional.operational_summary(),
+            "[FAILED] fixture startup failed"
+        );
+        optional.stop().await?;
+        assert_eq!(optional.error().as_deref(), Some("fixture startup failed"));
+
+        settings.tor_only = true;
+        let required = tor_startup_error(&settings, "fixture startup failed".into(), None);
+        assert!(required.is_err_and(|e| e.to_string().contains("fixture startup failed")));
+        Ok(())
+    }
+
     #[test]
     fn assigned_address_is_not_publication_and_forwarding_errors_take_precedence()
     -> anyhow::Result<()> {

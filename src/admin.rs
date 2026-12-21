@@ -12,6 +12,9 @@ use crate::auth;
 use crate::config::{BackupSettings, Settings};
 use crate::db::SqlitePool;
 
+pub(crate) mod reports;
+pub use reports::{media_jobs_report, recent_media_jobs};
+
 pub use crate::config::admin_fields::{
     DeepSettingsField, DeepSettingsForm, DeepSettingsInputKind, DeepSettingsValues,
     parse_deep_settings_form,
@@ -167,6 +170,7 @@ struct ConfigurationSpans {
     tor: Option<toml::Spanned<SpannedFields>>,
     moderation: Option<toml::Spanned<SpannedFields>>,
     admin: Option<toml::Spanned<SpannedFields>>,
+    storage: Option<toml::Spanned<SpannedFields>>,
     backup: Option<toml::Spanned<SpannedFields>>,
 }
 impl ConfigurationSpans {
@@ -180,6 +184,7 @@ impl ConfigurationSpans {
             "tor" => self.tor.as_ref(),
             "moderation" => self.moderation.as_ref(),
             "admin" => self.admin.as_ref(),
+            "storage" => self.storage.as_ref(),
             "backup" => self.backup.as_ref(),
             _ => None,
         }
@@ -195,9 +200,7 @@ fn rewrite_settings_toml(
 ) -> anyhow::Result<String> {
     use std::collections::BTreeMap;
     let spans: ConfigurationSpans = toml::from_str(raw)?;
-    let raw_values: toml::Value = toml::from_str(raw)?;
     let fields = fields.collect::<Vec<_>>();
-    let mut inline_sections = std::collections::BTreeSet::new();
     let before: Settings = toml::from_str(raw)?;
     let before_values = toml::Value::try_from(&before)?;
     let after_values = toml::Value::try_from(settings)?;
@@ -206,23 +209,8 @@ fn rewrite_settings_toml(
     for field in &fields {
         let section = field.toml_section();
         let key = field.toml_key();
-        let value = &after_values[section][key];
-        if value == &before_values[section][key] {
-            continue;
-        }
-        if let Some(table) = spans.get(section)
-            && raw[table.span()].trim_start().starts_with('{')
-        {
-            if inline_sections.insert(section) {
-                let mut replacement = raw_values[section].clone();
-                for field in &fields {
-                    if field.toml_section() == section {
-                        replacement[field.toml_key()] =
-                            after_values[section][field.toml_key()].clone();
-                    }
-                }
-                edits.push((table.span(), replacement.to_string()));
-            }
+        let value = setting_value(&after_values, section, key)?;
+        if value == setting_value(&before_values, section, key)? {
             continue;
         }
         if let Some(existing) = spans
@@ -234,36 +222,66 @@ fn rewrite_settings_toml(
             missing
                 .entry(section)
                 .or_default()
-                .push(format!("{key} = {value}\n"));
+                .push(format!("{key} = {value}"));
         }
     }
     for (section, lines) in missing {
         if let Some(table) = spans.get(section) {
-            let end = table.span().end;
-            // Missing fields can only be inserted in a normal table. Refuse
-            // unsupported shapes instead of silently producing corrupt TOML.
-            if raw[..end].trim_end().ends_with('}') {
-                anyhow::bail!(
-                    "Missing setting in inline {section} table; expand the table before editing"
-                );
+            let span = table.span();
+            let table_text = raw.get(span.clone()).context("invalid TOML table span")?;
+            if table_text.starts_with('{') {
+                // Insert inside the opening brace, preserving existing keys and comments.
+                let start = span.start + 1;
+                let comma = if table.get_ref().is_empty() { "" } else { "," };
+                edits.push((start..start, format!(" {}{comma}", lines.join(", "))));
+            } else {
+                // Keep any trailing comment on the table header.
+                let end = raw
+                    .get(span.end..)
+                    .context("invalid TOML table end")?
+                    .find('\n')
+                    .map_or(raw.len(), |i| span.end + i);
+                edits.push((end..end, format!("\n{}", lines.join("\n"))));
             }
-            edits.push((end..end, format!("\n{}", lines.join(""))));
         } else {
             edits.push((
                 raw.len()..raw.len(),
-                format!("\n[{section}]\n{}", lines.join("")),
+                format!("\n[{section}]\n{}\n", lines.join("\n")),
             ));
         }
     }
     edits.sort_by_key(|(left, _)| std::cmp::Reverse(left.start));
     let mut rewritten = raw.to_owned();
     for (span, value) in edits {
+        rewritten
+            .get(span.clone())
+            .context("invalid TOML edit span")?;
         rewritten.replace_range(span, &value);
     }
     let parsed: Settings =
         toml::from_str(&rewritten).context("Updated TOML could not be parsed")?;
     parsed.validate()?;
+    let saved = toml::Value::try_from(&parsed)?;
+    for field in fields {
+        let section = field.toml_section();
+        let key = field.toml_key();
+        anyhow::ensure!(
+            setting_value(&saved, section, key)? == setting_value(&after_values, section, key)?,
+            "Failed to update {section}.{key}"
+        );
+    }
     Ok(rewritten)
+}
+
+fn setting_value<'a>(
+    settings: &'a toml::Value,
+    section: &str,
+    key: &str,
+) -> anyhow::Result<&'a toml::Value> {
+    settings
+        .get(section)
+        .and_then(|table| table.get(key))
+        .with_context(|| format!("Missing setting {section}.{key}"))
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
@@ -658,7 +676,7 @@ fn admin_users_sql(search: &AdminUserSearch) -> (String, Vec<String>) {
 }
 
 fn name_match_sql(user_query: Option<&str>, sql_params: &mut Vec<String>) -> &'static str {
-    if let Some(user_query) = user_query {
+    user_query.map_or("SELECT id FROM users WHERE 0", |user_query| {
         let like = format!("%{}%", escape_like(user_query));
         sql_params.extend([like.clone(), like.clone(), like]);
         r"
@@ -668,9 +686,7 @@ fn name_match_sql(user_query: Option<&str>, sql_params: &mut Vec<String>) -> &'s
            OR lower(username) LIKE ? ESCAPE '\'
            OR lower(display_name) LIKE ? ESCAPE '\'
         "
-    } else {
-        "SELECT id FROM users WHERE 0"
-    }
+    })
 }
 
 fn admin_user_from_row(row: &Row<'_>) -> rusqlite::Result<AdminUserInvestigation> {
@@ -726,87 +742,76 @@ fn escape_like(value: &str) -> String {
     escaped
 }
 
-pub async fn recent_media_jobs(pool: &SqlitePool) -> anyhow::Result<Vec<(i64, String, String)>> {
-    pool.call(|conn| {
-        let mut stmt = conn.prepare(
-            "SELECT id, status, stderr_summary FROM media_jobs ORDER BY id DESC LIMIT 50",
-        )?;
-        let rows = stmt
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(rows)
-    })
-    .await
-}
+#[cfg(test)]
+mod deep_settings_tests {
+    use super::*;
 
-pub async fn media_jobs_report(pool: &SqlitePool) -> anyhow::Result<MediaJobsReport> {
-    pool.call(|conn| {
-        let (total, pending, running, succeeded, failed, newest_pending_age, oldest_pending_age) =
-            conn.query_row(
-                r"
-                SELECT
-                    COUNT(*),
-                    COALESCE(SUM(CASE WHEN status IN ('pending', 'queued') THEN 1 ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN status = 'running' THEN 1 ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN status IN ('succeeded', 'success', 'converted') THEN 1 ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN status IN ('failed', 'error', 'fallback') THEN 1 ELSE 0 END), 0),
-                    MIN(CASE WHEN status IN ('pending', 'queued') THEN CAST(strftime('%s', 'now') - strftime('%s', created_at) AS INTEGER) END),
-                    MAX(CASE WHEN status IN ('pending', 'queued') THEN CAST(strftime('%s', 'now') - strftime('%s', created_at) AS INTEGER) END)
-                FROM media_jobs
-                ",
-                [],
-                |row| {
-                    Ok((
-                        row.get(0)?,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
-                        row.get(5)?,
-                        row.get(6)?,
-                    ))
-                },
-            )?;
+    #[test]
+    fn generated_storage_limits_round_trip_in_place() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("settings.toml");
+        crate::config::write_default_if_missing(&path)?;
+        let original = fs::read_to_string(&path)?;
+        let spans: ConfigurationSpans = toml::from_str(&original)?;
+        for field in DeepSettingsField::ALL {
+            assert!(spans.get(field.toml_section()).is_some(), "{field:?}");
+        }
 
-        let mut stmt = conn.prepare(
-            r"
-            SELECT
-                j.id,
-                j.media_id,
-                COALESCE(NULLIF(m.public_path, ''), NULLIF(m.original_filename, ''), NULLIF(m.stored_path, '')),
-                NULLIF(m.media_kind, ''),
-                CAST(strftime('%s', 'now') - strftime('%s', COALESCE(j.finished_at, j.created_at)) AS INTEGER),
-                j.stderr_summary
-            FROM media_jobs j
-            LEFT JOIN media m ON m.id = j.media_id
-            WHERE j.status IN ('failed', 'error', 'fallback')
-            ORDER BY j.id DESC
-            LIMIT 5
-            ",
-        )?;
-        let recent_failures = stmt
-            .query_map([], |row| {
-                Ok(MediaJobFailure {
-                    id: row.get(0)?,
-                    media_id: row.get(1)?,
-                    media_path: row.get(2)?,
-                    job_kind: row.get(3)?,
-                    age_seconds: row.get(4)?,
-                    error_summary: row.get(5)?,
-                })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
+        let mut settings = Settings::load(&path)?;
+        let default_free = settings.storage.min_free_bytes;
+        for (free, total, user) in [(0, 0, 0), (0, 900, 0), (0, 900, 50), (10, 800, 40)] {
+            settings.storage.min_free_bytes = free;
+            settings.storage.max_upload_bytes = total;
+            settings.storage.max_user_upload_bytes = user;
+            write_deep_settings(&path, &settings)?;
+            let mut expected = original.clone();
+            for (key, old, new) in [
+                ("min_free_bytes", default_free, free),
+                ("max_upload_bytes", 0, total),
+                ("max_user_upload_bytes", 0, user),
+            ] {
+                expected = expected.replace(&format!("{key} = {old}"), &format!("{key} = {new}"));
+            }
+            assert_eq!(fs::read_to_string(&path)?, expected);
+            assert_eq!(
+                toml::Value::try_from(Settings::load(&path)?)?,
+                toml::Value::try_from(&settings)?
+            );
+        }
+        let before = fs::read(&path)?;
+        settings.storage.max_upload_bytes = u64::MAX;
+        assert!(write_deep_settings(&path, &settings).is_err());
+        assert_eq!(fs::read(&path)?, before);
+        Ok(())
+    }
 
-        Ok(MediaJobsReport {
-            total,
-            pending,
-            running,
-            succeeded,
-            failed,
-            newest_pending_age_seconds: newest_pending_age,
-            oldest_pending_age_seconds: oldest_pending_age,
-            recent_failures,
-        })
-    })
-    .await
+    #[test]
+    fn missing_partial_and_inline_storage_preserve_extensions_and_comments() -> anyhow::Result<()> {
+        let mut settings = Settings::default();
+        let mut legacy = toml::Table::try_from(&settings)?;
+        legacy.remove("storage");
+        settings.storage.max_upload_bytes = 600;
+        settings.storage.max_user_upload_bytes = 60;
+        for storage in [
+            "",
+            "[storage] # local\n'max_upload_bytes' = 1 # quota\nextra = { x = 2 }\n",
+            "storage = { 'max_upload_bytes' = 1, extra = { x = 2 } } # local\n",
+        ] {
+            let raw = format!("{storage}{}", toml::to_string(&legacy)?);
+            let rewritten =
+                rewrite_settings_toml(&raw, &settings, DeepSettingsField::ALL.into_iter())?;
+            let saved: toml::Value = toml::from_str(&rewritten)?;
+            assert_eq!(saved["storage"]["max_upload_bytes"].as_integer(), Some(600));
+            assert_eq!(
+                saved["storage"]["max_user_upload_bytes"].as_integer(),
+                Some(60)
+            );
+            if !storage.is_empty() {
+                assert!(rewritten.contains("] # local\n") || rewritten.contains("} # local\n"));
+                assert!(rewritten.contains("'max_upload_bytes' = 600"));
+                assert!(rewritten.contains("extra = { x = 2 }"));
+            }
+        }
+        Ok(())
+    }
 }

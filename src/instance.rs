@@ -169,10 +169,10 @@ fn validate_setting_text(
 
 fn upsert_setting_tx(tx: &rusqlite::Transaction<'_>, key: &str, value: &str) -> anyhow::Result<()> {
     tx.execute(
-        r#"
+        r"
         INSERT INTO instance_settings (key, value) VALUES (?, ?)
         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP
-        "#,
+        ",
         rusqlite::params![key, value],
     )?;
     Ok(())

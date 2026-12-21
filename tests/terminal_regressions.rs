@@ -225,3 +225,126 @@ fn closed_result_pipe_exits_cleanly() -> anyhow::Result<()> {
     assert!(!String::from_utf8_lossy(&output.stderr).contains("command failed"));
     Ok(())
 }
+
+struct ServerProcess(std::process::Child);
+
+impl ServerProcess {
+    fn stop(&mut self) -> std::io::Result<()> {
+        if self.0.try_wait()?.is_none() {
+            self.0.kill()?;
+            self.0.wait()?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ServerProcess {
+    fn drop(&mut self) {
+        let _ = self.stop();
+    }
+}
+
+fn start_local_server(
+    paths: &RuntimePaths,
+) -> anyhow::Result<(ServerProcess, std::net::SocketAddr)> {
+    let port_reservation = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let address = port_reservation.local_addr()?;
+    let mut settings = config::Settings::load(&paths.settings_path)?;
+    settings.server.port = address.port();
+    std::fs::write(&paths.settings_path, toml::to_string(&settings)?)?;
+    drop(port_reservation);
+    let child = cli(&paths.data_dir)
+        .args(["--console", "off", "serve"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    Ok((ServerProcess(child), address))
+}
+
+fn local_server_ready(address: std::net::SocketAddr) -> bool {
+    use std::io::Read as _;
+    use std::net::TcpStream;
+    use std::time::Duration;
+
+    let deadline = Duration::from_millis(300);
+    let check = || -> std::io::Result<bool> {
+        let mut connection = TcpStream::connect_timeout(&address, deadline)?;
+        connection.set_read_timeout(Some(deadline))?;
+        connection.set_write_timeout(Some(deadline))?;
+        write!(
+            connection,
+            "GET /health/ready HTTP/1.0\r\nHost: {address}\r\nConnection: close\r\n\r\n"
+        )?;
+        let mut response = String::new();
+        connection.read_to_string(&mut response)?;
+        Ok(response.split_whitespace().nth(1) == Some("200")
+            && response.contains(r#"{"status":"ready"}"#))
+    };
+    check().unwrap_or(false)
+}
+
+fn wait_for_local_server(
+    server: &mut ServerProcess,
+    condition: impl Fn() -> bool,
+) -> anyhow::Result<()> {
+    use std::time::{Duration, Instant};
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline {
+        anyhow::ensure!(
+            server.0.try_wait()?.is_none(),
+            "disposable server stopped unexpectedly"
+        );
+        if condition() {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    anyhow::bail!("timed out waiting on the disposable server")
+}
+
+#[test]
+fn serve_restart_recovers_both_pending_media_journal_locations() -> anyhow::Result<()> {
+    let (_dir, paths) = fixture()?;
+    let admin = cli(&paths.data_dir)
+        .args(["create-admin", "auditadmin", "fixture-only-password"])
+        .output()?;
+    assert!(
+        admin.status.success(),
+        "{}",
+        String::from_utf8_lossy(&admin.stderr)
+    );
+
+    let (mut first, address) = start_local_server(&paths)?;
+    wait_for_local_server(&mut first, || local_server_ready(address))?;
+    first.stop()?;
+
+    let journal_dir = paths.data_dir.join("state").join("media-deletion");
+    std::fs::create_dir_all(&journal_dir)?;
+    let legacy_file = paths.uploads_originals.join("legacy.png");
+    let durable_file = paths.uploads_images.join("durable.webp");
+    let legacy = paths
+        .tmp_dir
+        .join("pending-media-deletion-101-legacy.journal");
+    let durable = journal_dir.join("pending-media-deletion-102-durable.journal");
+    let malformed = journal_dir.join("pending-media-deletion-malformed.journal");
+    let unrelated = paths.uploads_images.join("unrelated.webp");
+    for (media, record, id) in [(&legacy_file, &legacy, 101), (&durable_file, &durable, 102)] {
+        std::fs::write(media, b"disposable")?;
+        std::fs::write(record, format!("{id}\n{}\n", media.display()))?;
+    }
+    std::fs::write(&malformed, b"not a numeric owner id")?;
+    std::fs::write(&unrelated, b"leave this intact")?;
+
+    let (mut restarted, address) = start_local_server(&paths)?;
+    wait_for_local_server(&mut restarted, || {
+        local_server_ready(address) && !legacy.exists() && !durable.exists()
+    })?;
+    assert!(!legacy_file.exists());
+    assert!(!durable_file.exists());
+    assert_eq!(std::fs::read(&malformed)?, b"not a numeric owner id");
+    assert_eq!(std::fs::read(&unrelated)?, b"leave this intact");
+    restarted.stop()?;
+    assert!(cli(&paths.data_dir).arg("check").output()?.status.success());
+    Ok(())
+}

@@ -235,7 +235,7 @@ pub async fn incoming_follow_requests(
 ) -> anyhow::Result<Vec<FollowRequestView>> {
     pool.call(move |conn| {
         let mut stmt = conn.prepare(
-            r#"
+            r"
             SELECT u.id, u.username, u.display_name, u.bio,
               COALESCE(pic.thumbnail_public_path, pic.public_path),
               r.created_at
@@ -246,7 +246,7 @@ pub async fn incoming_follow_requests(
               AND NOT EXISTS (SELECT 1 FROM blocks WHERE blocker_id = ? AND blocked_id = u.id)
               AND NOT EXISTS (SELECT 1 FROM blocks WHERE blocker_id = u.id AND blocked_id = ?)
             ORDER BY r.created_at ASC, r.requester_id ASC
-            "#,
+            ",
         )?;
         let rows = stmt
             .query_map(params![user_id, user_id, user_id], map_follow_request_row)?
@@ -265,7 +265,7 @@ pub async fn outgoing_follow_requests(
 ) -> anyhow::Result<Vec<FollowRequestView>> {
     pool.call(move |conn| {
         let mut stmt = conn.prepare(
-            r#"
+            r"
             SELECT u.id, u.username, u.display_name, u.bio,
               COALESCE(pic.thumbnail_public_path, pic.public_path),
               r.created_at
@@ -276,7 +276,7 @@ pub async fn outgoing_follow_requests(
               AND NOT EXISTS (SELECT 1 FROM blocks WHERE blocker_id = ? AND blocked_id = u.id)
               AND NOT EXISTS (SELECT 1 FROM blocks WHERE blocker_id = u.id AND blocked_id = ?)
             ORDER BY r.created_at ASC, r.target_id ASC
-            "#,
+            ",
         )?;
         let rows = stmt
             .query_map(params![user_id, user_id, user_id], map_follow_request_row)?
@@ -301,14 +301,14 @@ pub(super) fn map_follow_request_row(row: &Row<'_>) -> rusqlite::Result<FollowRe
 pub async fn pending_follow_request_count(pool: &SqlitePool, user_id: i64) -> anyhow::Result<i64> {
     pool.call(move |conn| {
         Ok(conn.query_row(
-            r#"
+            r"
             SELECT COUNT(*)
             FROM follow_requests r
             JOIN users u ON u.id = r.requester_id
             WHERE r.target_id = ? AND u.is_deleted = 0
               AND NOT EXISTS (SELECT 1 FROM blocks WHERE blocker_id = ? AND blocked_id = u.id)
               AND NOT EXISTS (SELECT 1 FROM blocks WHERE blocker_id = u.id AND blocked_id = ?)
-            "#,
+            ",
             params![user_id, user_id, user_id],
             |row| row.get(0),
         )?)
@@ -407,14 +407,14 @@ pub async fn profile_relationship(
     }
     pool.call(move |conn| {
         Ok(conn.query_row(
-            r#"
+            r"
             SELECT
               EXISTS(SELECT 1 FROM follows WHERE follower_id = ? AND followed_id = ?),
               EXISTS(SELECT 1 FROM blocks WHERE blocker_id = ? AND blocked_id = ?),
               EXISTS(SELECT 1 FROM mutes WHERE muter_id = ? AND muted_id = ?),
               EXISTS(SELECT 1 FROM blocks WHERE blocker_id = ? AND blocked_id = ?),
               EXISTS(SELECT 1 FROM follow_requests WHERE requester_id = ? AND target_id = ?)
-            "#,
+            ",
             params![
                 viewer_id, profile_id, viewer_id, profile_id, viewer_id, profile_id, profile_id,
                 viewer_id, viewer_id, profile_id
@@ -497,7 +497,7 @@ pub(super) async fn follow_account_list(
         FollowEdge::Following => ("followed_id", "follower_id"),
     };
     let mut sql = format!(
-        r#"
+        r"
         SELECT u.id, u.username, u.display_name, u.bio,
           COALESCE(pic.thumbnail_public_path, pic.public_path),
           EXISTS(
@@ -508,7 +508,7 @@ pub(super) async fn follow_account_list(
         JOIN users u ON u.id = f.{edge_column}
         LEFT JOIN media pic ON pic.id = u.profile_picture_media_id
         WHERE f.{anchor_column} = ? AND u.is_deleted = 0 AND u.is_suspended = 0
-        "#
+        "
     );
     let mut bindings = vec![
         rusqlite::types::Value::Integer(viewer_id.unwrap_or(0)),
@@ -520,11 +520,11 @@ pub(super) async fn follow_account_list(
     }
     if viewer_id.is_some() {
         sql.push_str(
-            r#"
+            r"
             AND u.id NOT IN (SELECT blocked_id FROM blocks WHERE blocker_id = ?)
             AND u.id NOT IN (SELECT muted_id FROM mutes WHERE muter_id = ?)
             AND NOT EXISTS (SELECT 1 FROM blocks WHERE blocker_id = u.id AND blocked_id = ?)
-            "#,
+            ",
         );
         if let Some(viewer_id) = viewer_id {
             bindings.extend(std::iter::repeat_n(
@@ -583,7 +583,7 @@ pub async fn onboarding_suggestions(
     let limit = i64::try_from(limit)?;
     pool.call(move |conn| {
         let mut stmt = conn.prepare(
-            r#"
+            r"
             SELECT u.id, u.username, u.display_name, u.bio,
               COALESCE(pic.thumbnail_public_path, pic.public_path),
               EXISTS(
@@ -600,7 +600,7 @@ pub async fn onboarding_suggestions(
               AND NOT EXISTS (SELECT 1 FROM blocks WHERE blocker_id = u.id AND blocked_id = ?)
             ORDER BY lower(u.username), u.id
             LIMIT ?
-            "#,
+            ",
         )?;
         let rows = stmt
             .query_map(
@@ -682,13 +682,13 @@ pub async fn blocked_users(
 ) -> anyhow::Result<Vec<(i64, String, String)>> {
     pool.call(move |conn| {
         let mut stmt = conn.prepare(
-            r#"
+            r"
             SELECT u.id, u.username, u.display_name
             FROM blocks b
             JOIN users u ON u.id = b.blocked_id
             WHERE b.blocker_id = ? AND u.is_deleted = 0
             ORDER BY lower(u.username)
-            "#,
+            ",
         )?;
         let rows = stmt
             .query_map([blocker_id], |row| {
@@ -755,13 +755,13 @@ pub async fn muted_users(
 ) -> anyhow::Result<Vec<(i64, String, String)>> {
     pool.call(move |conn| {
         let mut stmt = conn.prepare(
-            r#"
+            r"
             SELECT u.id, u.username, u.display_name
             FROM mutes m
             JOIN users u ON u.id = m.muted_id
             WHERE m.muter_id = ? AND u.is_deleted = 0
             ORDER BY lower(u.username)
-            "#,
+            ",
         )?;
         let rows = stmt
             .query_map([muter_id], |row| {

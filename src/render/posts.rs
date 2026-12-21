@@ -2,11 +2,77 @@
 
 use super::*;
 
+impl PostControls {
+    pub fn timeline(
+        self,
+        posts: &[PostView],
+        user: Option<&CurrentUser>,
+        csrf: Option<&str>,
+        empty: EmptyState<'_>,
+    ) -> String {
+        posts_with_options(
+            posts,
+            user,
+            csrf,
+            self.actions,
+            self.options(PostRenderOptions::timeline()),
+            empty,
+        )
+    }
+
+    pub fn thread(
+        self,
+        posts: &[PostView],
+        user: Option<&CurrentUser>,
+        csrf: Option<&str>,
+    ) -> String {
+        thread_posts_with_options(
+            posts,
+            user,
+            csrf,
+            self.actions,
+            self.options(PostRenderOptions::thread()),
+        )
+    }
+
+    pub(super) fn pinned(
+        self,
+        post: &PostView,
+        user: Option<&CurrentUser>,
+        csrf: Option<&str>,
+    ) -> String {
+        let card = self.card(post, user, csrf, PostRenderOptions::timeline());
+        format!(
+            r#"<section class="timeline pinned-timeline" aria-label="Pinned post"><h2 class="section-title">Pinned post</h2>{card}</section>"#
+        )
+    }
+
+    pub fn inline(self, post: &PostView, user: Option<&CurrentUser>, csrf: Option<&str>) -> String {
+        let template = if post.parent_post_id.is_some() {
+            PostRenderOptions::thread()
+        } else {
+            PostRenderOptions::timeline()
+        };
+        self.card(post, user, csrf, template)
+    }
+
+    fn card(
+        self,
+        post: &PostView,
+        user: Option<&CurrentUser>,
+        csrf: Option<&str>,
+        template: PostRenderOptions,
+    ) -> String {
+        post_card_with_options(post, user, csrf, self.actions, self.options(template))
+    }
+}
+
 pub fn posts(posts: &[PostView], user: Option<&CurrentUser>, csrf: Option<&str>) -> String {
     posts_with_options(
         posts,
         user,
         csrf,
+        PostActions::ALL,
         PostRenderOptions::timeline(),
         EmptyState::default_posts(),
     )
@@ -22,6 +88,7 @@ pub fn posts_with_nsfw_blur(
         posts,
         user,
         csrf,
+        PostActions::ALL,
         PostRenderOptions {
             blur_nsfw_media,
             ..PostRenderOptions::timeline()
@@ -55,16 +122,8 @@ pub fn posts_with_controls_empty_state(
     post_edit_window_seconds: u64,
     empty: EmptyState<'_>,
 ) -> String {
-    posts_with_options(
-        posts,
-        user,
-        csrf,
-        PostRenderOptions {
-            blur_nsfw_media,
-            ..PostRenderOptions::timeline().with_edit_window(post_edit_window_seconds)
-        },
-        empty,
-    )
+    PostControls::defaults(blur_nsfw_media, post_edit_window_seconds)
+        .timeline(posts, user, csrf, empty)
 }
 
 pub fn profile_tabs(username: &str, active: ProfileTimelineTab) -> String {
@@ -74,24 +133,22 @@ pub fn profile_tabs(username: &str, active: ProfileTimelineTab) -> String {
         (ProfileTimelineTab::Media, "Media"),
         (ProfileTimelineTab::Likes, "Likes"),
     ];
-    let links = tabs
-        .iter()
-        .map(|(tab, label)| {
-            let href = profile_tab_href(username, *tab);
-            let active_attrs = if *tab == active {
-                r#" class="active" aria-current="page""#
-            } else {
-                ""
-            };
-            format!(
-                r#"<a href="{}"{}>{}</a>"#,
-                html_escape::encode_double_quoted_attribute(&href),
-                active_attrs,
-                html_escape::encode_text(label)
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("");
+    let links = tabs.iter().fold(String::new(), |mut html, (tab, label)| {
+        let href = profile_tab_href(username, *tab);
+        let active_attrs = if *tab == active {
+            r#" class="active" aria-current="page""#
+        } else {
+            ""
+        };
+        let _ = write!(
+            html,
+            r#"<a href="{}"{}>{}</a>"#,
+            html_escape::encode_double_quoted_attribute(&href),
+            active_attrs,
+            html_escape::encode_text(label)
+        );
+        html
+    });
     format!(
         r#"<nav class="profile-tabs" data-testid="profile-tabs" aria-label="Profile timelines">{links}</nav>"#
     )
@@ -113,22 +170,17 @@ pub fn pinned_post_with_controls(
     blur_nsfw_media: bool,
     post_edit_window_seconds: u64,
 ) -> String {
-    let card = post_card_with_options(
-        post,
-        user,
-        csrf,
-        PostRenderOptions {
-            blur_nsfw_media,
-            ..PostRenderOptions::timeline().with_edit_window(post_edit_window_seconds)
-        },
-    );
-    format!(
-        r#"<section class="timeline pinned-timeline" aria-label="Pinned post"><h2 class="section-title">Pinned post</h2>{card}</section>"#
-    )
+    PostControls::defaults(blur_nsfw_media, post_edit_window_seconds).pinned(post, user, csrf)
 }
 
 pub fn thread_posts(posts: &[PostView], user: Option<&CurrentUser>, csrf: Option<&str>) -> String {
-    thread_posts_with_options(posts, user, csrf, PostRenderOptions::thread())
+    thread_posts_with_options(
+        posts,
+        user,
+        csrf,
+        PostActions::ALL,
+        PostRenderOptions::thread(),
+    )
 }
 
 pub fn thread_posts_with_nsfw_blur(
@@ -141,6 +193,7 @@ pub fn thread_posts_with_nsfw_blur(
         posts,
         user,
         csrf,
+        PostActions::ALL,
         PostRenderOptions {
             blur_nsfw_media,
             ..PostRenderOptions::thread()
@@ -155,21 +208,14 @@ pub fn thread_posts_with_controls(
     blur_nsfw_media: bool,
     post_edit_window_seconds: u64,
 ) -> String {
-    thread_posts_with_options(
-        posts,
-        user,
-        csrf,
-        PostRenderOptions {
-            blur_nsfw_media,
-            ..PostRenderOptions::thread().with_edit_window(post_edit_window_seconds)
-        },
-    )
+    PostControls::defaults(blur_nsfw_media, post_edit_window_seconds).thread(posts, user, csrf)
 }
 
 pub(super) fn thread_posts_with_options(
     posts: &[PostView],
     user: Option<&CurrentUser>,
     csrf: Option<&str>,
+    actions: PostActions,
     options: PostRenderOptions,
 ) -> String {
     if posts.is_empty() {
@@ -186,10 +232,9 @@ pub(super) fn thread_posts_with_options(
                 if index == 0 {
                     card_options.clickable_card = false;
                 }
-                post_card_with_options(post, user, csrf, card_options)
+                post_card_with_options(post, user, csrf, actions, card_options)
             })
-            .collect::<Vec<_>>()
-            .join("")
+            .collect::<String>()
     )
 }
 
@@ -197,6 +242,7 @@ pub(super) fn posts_with_options(
     posts: &[PostView],
     user: Option<&CurrentUser>,
     csrf: Option<&str>,
+    actions: PostActions,
     options: PostRenderOptions,
     empty: EmptyState<'_>,
 ) -> String {
@@ -207,14 +253,19 @@ pub(super) fn posts_with_options(
         r#"<section class="timeline" aria-label="Posts">{}</section>"#,
         posts
             .iter()
-            .map(|post| post_card_with_options(post, user, csrf, options))
-            .collect::<Vec<_>>()
-            .join("")
+            .map(|post| post_card_with_options(post, user, csrf, actions, options))
+            .collect::<String>()
     )
 }
 
 pub fn post_card(post: &PostView, user: Option<&CurrentUser>, csrf: Option<&str>) -> String {
-    post_card_with_options(post, user, csrf, PostRenderOptions::timeline())
+    post_card_with_options(
+        post,
+        user,
+        csrf,
+        PostActions::ALL,
+        PostRenderOptions::timeline(),
+    )
 }
 
 pub fn post_card_with_nsfw_blur(
@@ -227,6 +278,7 @@ pub fn post_card_with_nsfw_blur(
         post,
         user,
         csrf,
+        PostActions::ALL,
         PostRenderOptions {
             blur_nsfw_media,
             ..PostRenderOptions::timeline()
@@ -241,19 +293,22 @@ pub fn post_card_with_controls(
     blur_nsfw_media: bool,
     post_edit_window_seconds: u64,
 ) -> String {
-    post_card_with_options(
+    PostControls::defaults(blur_nsfw_media, post_edit_window_seconds).card(
         post,
         user,
         csrf,
-        PostRenderOptions {
-            blur_nsfw_media,
-            ..PostRenderOptions::timeline().with_edit_window(post_edit_window_seconds)
-        },
+        PostRenderOptions::timeline(),
     )
 }
 
 pub fn thread_post_card(post: &PostView, user: Option<&CurrentUser>, csrf: Option<&str>) -> String {
-    post_card_with_options(post, user, csrf, PostRenderOptions::thread())
+    post_card_with_options(
+        post,
+        user,
+        csrf,
+        PostActions::ALL,
+        PostRenderOptions::thread(),
+    )
 }
 
 pub fn thread_post_card_with_nsfw_blur(
@@ -266,6 +321,7 @@ pub fn thread_post_card_with_nsfw_blur(
         post,
         user,
         csrf,
+        PostActions::ALL,
         PostRenderOptions {
             blur_nsfw_media,
             ..PostRenderOptions::thread()
@@ -280,40 +336,22 @@ pub fn thread_post_card_with_controls(
     blur_nsfw_media: bool,
     post_edit_window_seconds: u64,
 ) -> String {
-    post_card_with_options(
+    PostControls::defaults(blur_nsfw_media, post_edit_window_seconds).card(
         post,
         user,
         csrf,
-        PostRenderOptions {
-            blur_nsfw_media,
-            ..PostRenderOptions::thread().with_edit_window(post_edit_window_seconds)
-        },
+        PostRenderOptions::thread(),
     )
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "post card markup is centralized to keep timeline and thread rendering identical"
-)]
 pub(super) fn post_card_with_options(
     post: &PostView,
     user: Option<&CurrentUser>,
     csrf: Option<&str>,
+    actions: PostActions,
     options: PostRenderOptions,
 ) -> String {
-    let repost_banner = if post.event_kind == TimelineEventKind::Repost {
-        let name = post
-            .reposted_by_display_name
-            .as_deref()
-            .or(post.reposted_by_username.as_deref())
-            .unwrap_or("Someone");
-        format!(
-            r#"<div class="repost-banner">{} reposted</div>"#,
-            html_escape::encode_text(name)
-        )
-    } else {
-        String::new()
-    };
+    let repost_banner = repost_banner(post);
     if post.original_unavailable {
         return format!(
             r#"<article class="post unavailable" data-testid="post-card" id="post-{}" data-event-id="{}">{}<div class="text">This post is no longer available.</div></article>"#,
@@ -322,37 +360,7 @@ pub(super) fn post_card_with_options(
             repost_banner
         );
     }
-    let author = match (&post.username, &post.anonymous_label) {
-        (Some(username), _) => format!(
-            r#"<a class="author-name" href="/users/{}">{}</a> <span class="username">@{}</span>"#,
-            html_escape::encode_double_quoted_attribute(username),
-            html_escape::encode_text(post.display_name.as_deref().unwrap_or(username)),
-            html_escape::encode_text(username)
-        ),
-        (None, Some(label)) => html_escape::encode_text(label).to_string(),
-        _ => "Deleted user".to_owned(),
-    };
-    let avatar = post.profile_picture_path.as_ref().map_or_else(
-        || {
-            let initial = post
-                .display_name
-                .as_deref()
-                .or(post.username.as_deref())
-                .or(post.anonymous_label.as_deref())
-                .and_then(|value| value.chars().next())
-                .unwrap_or('R');
-            format!(
-                r#"<span class="post-avatar placeholder" aria-hidden="true">{}</span>"#,
-                html_escape::encode_text(&initial.to_string())
-            )
-        },
-        |path| {
-            format!(
-                r#"<img class="post-avatar" src="{}" alt="" loading="lazy">"#,
-                html_escape::encode_double_quoted_attribute(path)
-            )
-        },
-    );
+    let (author, avatar) = post_author(post);
     let text = linkify(&post.text);
     let youtube_previews = render_youtube_previews(post);
     let media = post
@@ -360,87 +368,13 @@ pub(super) fn post_card_with_options(
         .iter()
         .enumerate()
         .map(|(index, media)| render_media(media, post.id, index, options.blur_nsfw_media))
-        .collect::<Vec<_>>()
-        .join("");
+        .collect::<String>();
     let media = format!("{}{}", media, render_poll(post, user, csrf));
-    let controls = if let (Some(user), Some(csrf)) = (user, csrf) {
-        let delete = if post.user_id == Some(user.id) || user.is_admin {
-            icon_link(&format!("/posts/{}/delete", post.id), "Delete", "trash")
-        } else {
-            String::new()
-        };
-        let edit = if post.user_id == Some(user.id)
-            && post_edit_available(&post.created_at, options.post_edit_window_seconds)
-        {
-            icon_link(&format!("/posts/{}/edit", post.id), "Edit", "edit")
-        } else {
-            String::new()
-        };
-        let pin = if post.user_id == Some(user.id) {
-            pin_action_form(
-                &format!("/posts/{}/pin", post.id),
-                csrf,
-                if post.pinned_by_author {
-                    "Unpin from profile"
-                } else {
-                    "Pin to profile"
-                },
-                post.pinned_by_author,
-            )
-        } else {
-            String::new()
-        };
-        let nsfw = if user.is_admin && !post.media.is_empty() {
-            admin_nsfw_form(post, csrf)
-        } else {
-            String::new()
-        };
-        let reply_link = icon_link(&format!("/posts/{}#reply", post.id), "Reply", "reply");
-        format!(
-            r#"<div class="actions" data-testid="post-actions">{}{}{}{}{}{}{}{}</div>"#,
-            icon_action_form(
-                &format!("/posts/{}/like", post.id),
-                csrf,
-                if post.viewer_liked { "Unlike" } else { "Like" },
-                "like",
-                "heart",
-                post.viewer_liked
-            ),
-            if post.viewer_can_repost {
-                repost_action_with_quote(
-                    &format!("/posts/{}/repost", post.id),
-                    &format!("/posts/{}/quote", post.id),
-                    csrf,
-                    if post.viewer_reposted {
-                        "Unrepost"
-                    } else {
-                        "Repost"
-                    },
-                    post.viewer_reposted,
-                )
-            } else {
-                disabled_icon_button("Repost unavailable for your own post", "repost")
-            },
-            reply_link,
-            icon_action_form(
-                &format!("/posts/{}/bookmark", post.id),
-                csrf,
-                if post.viewer_bookmarked {
-                    "Unbookmark"
-                } else {
-                    "Bookmark"
-                },
-                "bookmark",
-                "bookmark",
-                post.viewer_bookmarked
-            ),
-            pin,
-            edit,
-            delete,
-            nsfw,
-        )
-    } else {
-        String::new()
+    let controls = match (user, csrf) {
+        (Some(user), Some(csrf)) => {
+            authenticated_post_actions(post, user, csrf, options.post_edit_window_seconds, actions)
+        }
+        _ => String::new(),
     };
     let post_class = if post.parent_post_id.is_some() {
         "post reply-post"
@@ -511,6 +445,154 @@ pub(super) fn post_card_with_options(
     )
 }
 
+fn repost_banner(post: &PostView) -> String {
+    if post.event_kind == TimelineEventKind::Repost {
+        let name = post
+            .reposted_by_display_name
+            .as_deref()
+            .or(post.reposted_by_username.as_deref())
+            .unwrap_or("Someone");
+        format!(
+            r#"<div class="repost-banner">{} reposted</div>"#,
+            html_escape::encode_text(name)
+        )
+    } else {
+        String::new()
+    }
+}
+
+fn post_author(post: &PostView) -> (String, String) {
+    let author = match (&post.username, &post.anonymous_label) {
+        (Some(username), _) => format!(
+            r#"<a class="author-name" href="/users/{}">{}</a> <span class="username">@{}</span>"#,
+            html_escape::encode_double_quoted_attribute(username),
+            html_escape::encode_text(post.display_name.as_deref().unwrap_or(username)),
+            html_escape::encode_text(username)
+        ),
+        (None, Some(label)) => html_escape::encode_text(label).to_string(),
+        _ => "Deleted user".to_owned(),
+    };
+    let avatar = post.profile_picture_path.as_ref().map_or_else(
+        || {
+            let initial = post
+                .display_name
+                .as_deref()
+                .or(post.username.as_deref())
+                .or(post.anonymous_label.as_deref())
+                .and_then(|value| value.chars().next())
+                .unwrap_or('R');
+            format!(
+                r#"<span class="post-avatar placeholder" aria-hidden="true">{}</span>"#,
+                html_escape::encode_text(&initial.to_string())
+            )
+        },
+        |path| {
+            format!(
+                r#"<img class="post-avatar" src="{}" alt="" loading="lazy">"#,
+                html_escape::encode_double_quoted_attribute(path)
+            )
+        },
+    );
+    (author, avatar)
+}
+
+fn authenticated_post_actions(
+    post: &PostView,
+    user: &CurrentUser,
+    csrf: &str,
+    post_edit_window_seconds: u64,
+    actions: PostActions,
+) -> String {
+    let delete = if post.user_id == Some(user.id) || user.is_admin {
+        icon_link(&format!("/posts/{}/delete", post.id), "Delete", "trash")
+    } else {
+        String::new()
+    };
+    let edit = if post.user_id == Some(user.id)
+        && post_edit_available(&post.created_at, post_edit_window_seconds)
+    {
+        icon_link(&format!("/posts/{}/edit", post.id), "Edit", "edit")
+    } else {
+        String::new()
+    };
+    let pin = if post.user_id == Some(user.id) {
+        pin_action_form(
+            &format!("/posts/{}/pin", post.id),
+            csrf,
+            if post.pinned_by_author {
+                "Unpin from profile"
+            } else {
+                "Pin to profile"
+            },
+            post.pinned_by_author,
+        )
+    } else {
+        String::new()
+    };
+    let nsfw = if user.is_admin && !post.media.is_empty() {
+        admin_nsfw_form(post, csrf)
+    } else {
+        String::new()
+    };
+    let reply_link = if actions.allows(PostAction::Reply) {
+        icon_link(&format!("/posts/{}#reply", post.id), "Reply", "reply")
+    } else {
+        String::new()
+    };
+    let repost = match (actions.allows(PostAction::Repost), post.viewer_can_repost) {
+        (false, _) => icon_action_form(
+            &format!("/posts/{}/repost", post.id),
+            csrf,
+            "Unrepost",
+            "repost",
+            "repost",
+            post.viewer_reposted,
+            false,
+        ),
+        (true, true) => repost_action_with_quote(
+            &format!("/posts/{}/repost", post.id),
+            &format!("/posts/{}/quote", post.id),
+            csrf,
+            if post.viewer_reposted {
+                "Unrepost"
+            } else {
+                "Repost"
+            },
+            post.viewer_reposted,
+        ),
+        (true, false) => disabled_icon_button("Repost unavailable for your own post", "repost"),
+    };
+    format!(
+        r#"<div class="actions" data-testid="post-actions">{}{repost}{reply_link}{}{}{}{}{}</div>"#,
+        icon_action_form(
+            &format!("/posts/{}/like", post.id),
+            csrf,
+            if post.viewer_liked { "Unlike" } else { "Like" },
+            "like",
+            "heart",
+            post.viewer_liked,
+            actions.allows(PostAction::Like),
+        ),
+        icon_action_form(
+            &format!("/posts/{}/bookmark", post.id),
+            csrf,
+            if post.viewer_bookmarked {
+                "Unbookmark"
+            } else {
+                "Bookmark"
+            },
+            "bookmark",
+            "bookmark",
+            post.viewer_bookmarked,
+            actions.allows(PostAction::Bookmark),
+        ),
+        pin,
+        edit,
+        delete,
+        nsfw,
+    )
+}
+
 pub(super) fn post_edit_available(created_at: &str, window_seconds: u64) -> bool {
     if window_seconds == 0 {
         return false;
@@ -559,9 +641,14 @@ pub(super) fn icon_action_form(
     kind: &str,
     icon: &str,
     active: bool,
+    can_create: bool,
 ) -> String {
+    if !active && !can_create {
+        return String::new();
+    }
+    let remove_only = if can_create { "" } else { " data-remove-only" };
     format!(
-        r#"<form method="post" action="{}" data-enhance="post-action"><input type="hidden" name="csrf" value="{}"><button class="icon-button{}" type="submit" data-action-kind="{}" aria-pressed="{}" aria-label="{}" title="{}">{}<span class="sr-only" data-button-label>{}</span></button></form>"#,
+        r#"<form method="post" action="{}" data-enhance="post-action"><input type="hidden" name="csrf" value="{}"><button class="icon-button{}" type="submit" data-action-kind="{}"{remove_only} aria-pressed="{}" aria-label="{}" title="{}">{}<span class="sr-only" data-button-label>{}</span></button></form>"#,
         html_escape::encode_double_quoted_attribute(action),
         html_escape::encode_double_quoted_attribute(csrf),
         if active { " active" } else { "" },
@@ -716,7 +803,9 @@ pub(super) fn render_media(
 ) -> String {
     let path = html_escape::encode_double_quoted_attribute(&media.public_path);
     let alt = html_escape::encode_double_quoted_attribute(&media.alt_text);
-    let item = if media.media_kind == "video" {
+    let item = if media.media_kind == "markdown" {
+        super::markdown::actions(&media.public_path)
+    } else if media.media_kind == "video" {
         format!(
             r#"<div class="post-video"><video controls playsinline preload="metadata" src="{path}">Your browser cannot play this video.</video><p><a href="{path}" download>Download video</a></p></div>"#
         )
@@ -759,8 +848,7 @@ pub(super) fn render_youtube_previews(post: &PostView) -> String {
     let cards = previews
         .iter()
         .map(render_youtube_preview_card)
-        .collect::<Vec<_>>()
-        .join("");
+        .collect::<String>();
     format!(r#"<aside class="youtube-previews" aria-label="YouTube link previews">{cards}</aside>"#)
 }
 
@@ -821,7 +909,7 @@ pub(super) fn linkify_token(token: &str) -> String {
     {
         let _ = write!(
             out,
-            r##"<a href="/tags/{}">#{}</a>"##,
+            r#"<a href="/tags/{}">#{}</a>"#,
             html_escape::encode_double_quoted_attribute(tag),
             html_escape::encode_text(tag)
         );
@@ -885,7 +973,7 @@ fn render_poll(post: &PostView, user: Option<&CurrentUser>, csrf: Option<&str>) 
         };
         let _ = write!(
             choices,
-            r#"<p><label>{input}{label} — {} votes{own}</label></p>"#,
+            r"<p><label>{input}{label} — {} votes{own}</label></p>",
             choice.votes
         );
     }

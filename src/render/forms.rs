@@ -1,9 +1,11 @@
 //! Forms for the render subsystem.
 
+use std::fmt::Write as _;
+
 use super::{
     AccountView, CLIENT_BOOT_SCRIPT, CLIENT_SCRIPT, CurrentUser, EmptyState, FollowButtonState,
-    OnboardingPage, PostRenderOptions, PostView, QuotePreview, SearchRenderOptions, empty_state,
-    icon_svg, notice, posts_with_options, quote_preview_card,
+    OnboardingPage, PostControls, PostView, QuotePreview, SearchRenderOptions, empty_state,
+    icon_svg, notice, quote_preview_card,
 };
 
 pub fn login_form(username: &str, message: Option<&str>) -> String {
@@ -231,7 +233,7 @@ pub fn accounts(accounts: &[AccountView], csrf: &str) -> String {
     }
     let rows = accounts
         .iter()
-        .map(|account| {
+        .fold(String::new(), |mut html, account| {
             let avatar = account.profile_picture_path.as_ref().map_or_else(
                 || {
                     let initial = account.display_name.chars().next().unwrap_or('R');
@@ -256,7 +258,7 @@ pub fn accounts(accounts: &[AccountView], csrf: &str) -> String {
                     FollowButtonState::Follow
                 },
             );
-            format!(
+            let _ = write!(html,
                 r#"<article class="account-row">{}<div><a class="author-name" href="/users/{}">{}</a> <span class="username">@{}</span><p>{}</p></div><div>{}</div></article>"#,
                 avatar,
                 html_escape::encode_double_quoted_attribute(&account.username),
@@ -264,10 +266,9 @@ pub fn accounts(accounts: &[AccountView], csrf: &str) -> String {
                 html_escape::encode_text(&account.username),
                 html_escape::encode_text(&account.bio),
                 action
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("");
+            );
+        html
+    });
     format!(r#"<section class="account-list">{rows}</section>"#)
 }
 
@@ -295,7 +296,7 @@ pub fn onboarding_page(page: OnboardingPage<'_>) -> String {
     } else {
         page.suggestions
             .iter()
-            .map(|account| {
+            .fold(String::new(), |mut html, account| {
                 let avatar = account.profile_picture_path.as_ref().map_or_else(
                     || {
                         let initial = account.display_name.chars().next().unwrap_or('R');
@@ -324,15 +325,14 @@ pub fn onboarding_page(page: OnboardingPage<'_>) -> String {
                         html_escape::encode_text(&account.bio)
                     )
                 };
-                format!(
+                let _ = write!(html,
                     r#"<label class="onboarding-suggestion">{avatar}<input type="checkbox" name="follow_user_id" value="{}"{checked}><span><strong>{}</strong> <span class="username">@{}</span>{bio}</span></label>"#,
                     account.id,
                     html_escape::encode_text(&account.display_name),
                     html_escape::encode_text(&account.username),
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("")
+                );
+        html
+    })
     };
     format!(
         r#"<section class="panel onboarding-panel"><p class="eyebrow">First run</p><h1>Set up your account</h1><form method="post" action="/onboarding" enctype="multipart/form-data" class="onboarding-form"><input type="hidden" name="csrf" value="{}"><div class="onboarding-media-row">{picture}<div>{picture_control}</div></div><div class="settings-fields"><label for="display_name">Display name</label><input id="display_name" name="display_name" maxlength="{}" value="{}"><label for="bio">Bio</label><textarea id="bio" name="bio" maxlength="{}">{}</textarea></div><fieldset class="onboarding-suggestions"><legend>Follow accounts</legend>{suggestions}</fieldset><div class="actions"><button class="primary" type="submit" name="intent" value="save">Finish setup</button><button type="submit" name="intent" value="skip">Skip for now</button></div></form></section>"#,
@@ -354,7 +354,7 @@ pub fn account_links_with_empty_state(accounts: &[AccountView], empty: EmptyStat
     }
     let rows = accounts
         .iter()
-        .map(|account| {
+        .fold(String::new(), |mut html, account| {
             let avatar = account.profile_picture_path.as_ref().map_or_else(
                 || {
                     let initial = account.display_name.chars().next().unwrap_or('R');
@@ -370,16 +370,15 @@ pub fn account_links_with_empty_state(accounts: &[AccountView], empty: EmptyStat
                     )
                 },
             );
-            format!(
+            let _ = write!(html,
                 r#"<article class="account-row" data-testid="account-row">{}<div><a class="author-name" href="/users/{}">{}</a> <span class="username">@{}</span></div></article>"#,
                 avatar,
                 html_escape::encode_double_quoted_attribute(&account.username),
                 html_escape::encode_text(&account.display_name),
                 html_escape::encode_text(&account.username)
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("");
+            );
+        html
+    });
     format!(r#"<section class="account-list" data-testid="account-list">{rows}</section>"#)
 }
 
@@ -408,18 +407,33 @@ pub fn search_page(
     csrf: Option<&str>,
     options: SearchRenderOptions,
 ) -> String {
-    let form = search_form(site_name, query);
-    let state = if query.is_empty() {
-        empty_state(
-            "Find posts and people",
-            "Search for posts, usernames, mentions, or hashtags.",
-        )
-    } else if users.is_empty() && posts.is_empty() {
-        empty_state("No matching posts or users found.", "Try another search.")
-    } else {
-        search_results(query, users, posts, user, csrf, options)
-    };
-    format!("{form}{state}")
+    PostControls::defaults(options.blur_nsfw_media, options.post_edit_window_seconds)
+        .search_page(site_name, query, users, posts, user, csrf)
+}
+
+impl PostControls {
+    pub fn search_page(
+        self,
+        site_name: &str,
+        query: &str,
+        users: &[AccountView],
+        posts: &[PostView],
+        user: Option<&CurrentUser>,
+        csrf: Option<&str>,
+    ) -> String {
+        let form = search_form(site_name, query);
+        let state = if query.is_empty() {
+            empty_state(
+                "Find posts and people",
+                "Search for posts, usernames, mentions, or hashtags.",
+            )
+        } else if users.is_empty() && posts.is_empty() {
+            empty_state("No matching posts or users found.", "Try another search.")
+        } else {
+            search_results(query, users, posts, user, csrf, self)
+        };
+        format!("{form}{state}")
+    }
 }
 
 pub(super) fn search_form(site_name: &str, query: &str) -> String {
@@ -436,7 +450,7 @@ pub(super) fn search_results(
     posts: &[PostView],
     user: Option<&CurrentUser>,
     csrf: Option<&str>,
-    options: SearchRenderOptions,
+    controls: PostControls,
 ) -> String {
     let total = users.len() + posts.len();
     let plural = if total == 1 { "result" } else { "results" };
@@ -451,17 +465,7 @@ pub(super) fn search_results(
     } else {
         format!(
             "{posts_heading}{}",
-            posts_with_options(
-                posts,
-                user,
-                csrf,
-                PostRenderOptions {
-                    blur_nsfw_media: options.blur_nsfw_media,
-                    ..PostRenderOptions::timeline()
-                        .with_edit_window(options.post_edit_window_seconds)
-                },
-                EmptyState::default_posts(),
-            )
+            controls.timeline(posts, user, csrf, EmptyState::default_posts())
         )
     };
     format!(
@@ -480,7 +484,7 @@ pub(super) fn search_user_results(users: &[AccountView]) -> String {
     }
     let rows = users
         .iter()
-        .map(|account| {
+        .fold(String::new(), |mut html, account| {
             let avatar = account.profile_picture_path.as_ref().map_or_else(
                 || {
                     let initial = account.display_name.chars().next().unwrap_or('R');
@@ -501,17 +505,16 @@ pub(super) fn search_user_results(users: &[AccountView]) -> String {
             } else {
                 format!("<p>{}</p>", html_escape::encode_text(&account.bio))
             };
-            format!(
+            let _ = write!(html,
                 r#"<article class="account-row search-account">{}<div><a class="author-name" href="/users/{}">{}</a> <span class="username">@{}</span>{}</div></article>"#,
                 avatar,
                 html_escape::encode_double_quoted_attribute(&account.username),
                 html_escape::encode_text(&account.display_name),
                 html_escape::encode_text(&account.username),
                 bio
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("");
+            );
+        html
+    });
     format!(
         r#"<section class="panel search-users" aria-labelledby="search-users-title"><h3 class="section-title" id="search-users-title">People</h3><div class="account-list">{rows}</div></section>"#
     )

@@ -2,6 +2,21 @@
 
 use super::{post_actions::user_profile_path, *};
 
+pub(super) fn routes() -> Router<Arc<AppState>> {
+    Router::new()
+        .route("/users/{username}", get(profile))
+        .route("/users/{username}/followers", get(profile_followers))
+        .route("/users/{username}/following", get(profile_following))
+        .route("/users/{id}/follow", post(follow))
+        .route("/users/{id}/follow/approve", post(approve_follow_request))
+        .route("/users/{id}/follow/reject", post(reject_follow_request))
+        .route("/users/{id}/follow/cancel", post(cancel_follow_request))
+        .route("/users/{id}/unfollow", post(unfollow))
+        .route("/follow-requests", get(follow_requests))
+        .route("/users/{id}/block", get(block_confirm).post(block))
+        .route("/users/{id}/unblock", post(unblock))
+}
+
 /// Renders the page for a handle no account currently owns.
 ///
 /// When the handle appears in `username_history`, the page lists the accounts
@@ -41,44 +56,25 @@ pub(super) fn profile_tab_from_query(tab: Option<&str>) -> social::ProfileTimeli
     }
 }
 
-pub(super) fn profile_tab_empty_state(
-    tab: social::ProfileTimelineTab,
-) -> render::EmptyState<'static> {
-    match tab {
-        social::ProfileTimelineTab::Posts => {
-            render::EmptyState::new("No posts yet.", "This profile has not posted yet.")
-        }
-        social::ProfileTimelineTab::Replies => {
-            render::EmptyState::new("No replies yet.", "This profile has not replied yet.")
-        }
-        social::ProfileTimelineTab::Media => render::EmptyState::new(
-            "No media posts yet.",
-            "Media posts and replies will appear here.",
-        ),
-        social::ProfileTimelineTab::Likes => {
-            render::EmptyState::new("No likes yet.", "Liked posts will appear here.")
-        }
-    }
+struct ProfileLookup {
+    id: i64,
+    username: String,
+    display_name: String,
+    bio: String,
+    location: String,
+    website: String,
+    picture_path: Option<String>,
+    banner_path: Option<String>,
+    liked_posts_public: bool,
+    is_suspended: bool,
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "profile rendering combines existing viewer controls and page assembly in one route handler"
-)]
-pub(super) async fn profile(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Path(username): Path<String>,
-    Query(query): Query<ProfileQuery>,
-) -> AppResult<Html<String>> {
-    let user = current(&state, &headers).await?;
-    let active_tab = profile_tab_from_query(query.tab.as_deref());
-    let requested_username = username.clone();
-    let profile = state
-        .pool
+async fn lookup_profile(pool: &SqlitePool, username: &str) -> AppResult<Option<ProfileLookup>> {
+    let normalized = username.to_ascii_lowercase();
+    Ok(pool
         .call(move |conn| {
             conn.query_row(
-                r#"
+                r"
         SELECT u.id, u.username, u.display_name, u.bio, u.location, u.website,
           pic.public_path AS profile_picture_path,
           banner.public_path AS banner_path,
@@ -88,70 +84,129 @@ pub(super) async fn profile(
         LEFT JOIN media pic ON pic.id = u.profile_picture_media_id
         LEFT JOIN media banner ON banner.id = u.banner_media_id
         WHERE u.normalized_username = ? AND u.is_deleted = 0
-        "#,
-                [username.to_ascii_lowercase()],
+        ",
+                [normalized],
                 |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, String>(3)?,
-                        row.get::<_, String>(4)?,
-                        row.get::<_, String>(5)?,
-                        row.get::<_, Option<String>>(6)?,
-                        row.get::<_, Option<String>>(7)?,
-                        row.get::<_, i64>(8)? != 0,
-                        row.get::<_, i64>(9)? != 0,
-                    ))
+                    Ok(ProfileLookup {
+                        id: row.get(0)?,
+                        username: row.get(1)?,
+                        display_name: row.get(2)?,
+                        bio: row.get(3)?,
+                        location: row.get(4)?,
+                        website: row.get(5)?,
+                        picture_path: row.get(6)?,
+                        banner_path: row.get(7)?,
+                        liked_posts_public: row.get::<_, i64>(8)? != 0,
+                        is_suspended: row.get::<_, i64>(9)? != 0,
+                    })
                 },
             )
             .optional()
             .map_err(Into::into)
         })
-        .await?;
-    let Some((
-        profile_id,
-        profile_username,
-        display_name,
-        bio,
-        location,
-        website,
-        picture_path,
-        banner_path,
-        liked_posts_public,
-        is_suspended,
-    )) = profile
-    else {
-        return historical_username_page(&state, user.as_ref(), &headers, &requested_username)
-            .await;
+        .await?)
+}
+
+pub(super) async fn profile(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(username): Path<String>,
+    Query(query): Query<ProfileQuery>,
+) -> AppResult<Html<String>> {
+    let user = current(&state, &headers).await?;
+    let active_tab = profile_tab_from_query(query.tab.as_deref());
+    let Some(profile) = lookup_profile(&state.pool, &username).await? else {
+        return historical_username_page(&state, user.as_ref(), &headers, &username).await;
     };
+    let profile_id = profile.id;
     let csrf = form_csrf(&state, &headers).await?;
     let viewer_id = user.as_ref().map(|u| u.id);
     let owner_or_admin =
         viewer_id == Some(profile_id) || user.as_ref().is_some_and(|viewer| viewer.is_admin);
     let relationship = social::profile_relationship(&state.pool, viewer_id, profile_id).await?;
-    let activity_visible = (!is_suspended || owner_or_admin)
+    let activity_visible = (!profile.is_suspended || owner_or_admin)
         && social::profile_activity_visible(&state.pool, viewer_id, profile_id).await?;
-    let likes_visible = activity_visible && (liked_posts_public || viewer_id == Some(profile_id));
-    let pinned_post = if active_tab == social::ProfileTimelineTab::Posts && activity_visible {
+    let private_likes = active_tab == social::ProfileTimelineTab::Likes
+        && !(profile.liked_posts_public || viewer_id == Some(profile_id));
+    let pinned = if active_tab == social::ProfileTimelineTab::Posts && activity_visible {
         social::profile_pinned_post(&state.pool, viewer_id, profile_id).await?
     } else {
         None
     };
-    let history = if !activity_visible
-        || (active_tab == social::ProfileTimelineTab::Likes && !likes_visible)
-    {
-        social::history::Page {
-            posts: Vec::new(),
-            older: None,
-            newer: None,
-        }
+    let (posts, navigation) = profile_history(
+        &state.pool,
+        &profile,
+        viewer_id,
+        active_tab,
+        &query,
+        activity_visible && !private_likes,
+        pinned.as_ref(),
+    )
+    .await?;
+    let (followers, following) = social::follow_counts(&state.pool, profile_id).await?;
+    let username_history = identity::username_history(&state.pool, profile_id).await?;
+    let username_was_released =
+        instance::username_was_released(&state.pool, &profile.username.to_ascii_lowercase())
+            .await?;
+    let activity_note = if activity_visible {
+        private_likes.then_some(("This user’s likes are private", ""))
     } else {
+        profile_state_note(profile.is_suspended, owner_or_admin, relationship)
+    };
+    let body = render::profile_page(
+        &render::ProfileHeader {
+            id: profile_id,
+            username: &profile.username,
+            display_name: &profile.display_name,
+            bio: &profile.bio,
+            location: &profile.location,
+            website: &profile.website,
+            picture_path: profile.picture_path.as_deref(),
+            banner_path: profile.banner_path.as_deref(),
+            controls: profile_controls(viewer_id, csrf.as_deref(), profile_id, relationship),
+            followers,
+            following,
+            username_history: &username_history,
+            username_was_released,
+        },
+        &render::ProfileActivity {
+            active_tab,
+            posts: &posts,
+            pinned: pinned.as_ref(),
+            navigation: &navigation,
+            activity_note,
+            viewer: user.as_ref(),
+            csrf: csrf.as_deref(),
+            post_controls: post_controls(&state, user.as_ref()),
+        },
+    );
+    Ok(Html(
+        page_layout(
+            &state,
+            user.as_ref(),
+            csrf.as_deref(),
+            &profile.username,
+            &body,
+        )
+        .await?,
+    ))
+}
+
+async fn profile_history(
+    pool: &SqlitePool,
+    profile: &ProfileLookup,
+    viewer_id: Option<i64>,
+    active_tab: social::ProfileTimelineTab,
+    query: &ProfileQuery,
+    timeline_visible: bool,
+    pinned: Option<&social::PostView>,
+) -> AppResult<(Vec<social::PostView>, String)> {
+    let history = if timeline_visible {
         social::history::page(
-            &state.pool,
+            pool,
             viewer_id,
             social::history::Surface::Profile {
-                i: profile_id,
+                i: profile.id,
                 tab: active_tab,
             },
             query.older.as_deref(),
@@ -159,6 +214,12 @@ pub(super) async fn profile(
         )
         .await
         .map_err(|e| AppError::BadRequest(e.to_string()))?
+    } else {
+        social::history::Page {
+            posts: Vec::new(),
+            older: None,
+            newer: None,
+        }
     };
     let tab_name = match active_tab {
         social::ProfileTimelineTab::Posts => "posts",
@@ -167,145 +228,52 @@ pub(super) async fn profile(
         social::ProfileTimelineTab::Likes => "likes",
     };
     let navigation = timelines::history_navigation(
-        &format!("/users/{profile_username}?tab={tab_name}"),
+        &format!("/users/{}?tab={tab_name}", profile.username),
         &history,
     );
     let mut posts = history.posts;
-    if let Some(pinned) = pinned_post.as_ref() {
+    if let Some(pinned) = pinned {
         posts.retain(|post| {
             !(post.event_kind == social::TimelineEventKind::Post && post.id == pinned.id)
         });
     }
-    let (followers, following) = social::follow_counts(&state.pool, profile_id).await?;
-    let controls = profile_controls(
-        user.as_ref(),
-        csrf.as_deref(),
-        profile_id,
-        &profile_username,
-        relationship,
-    );
-    let picture = picture_path.map_or_else(
-        || r#"<div class="profile-picture" aria-hidden="true"></div>"#.to_owned(),
-        |path| {
-            format!(
-                r#"<img class="profile-picture" src="{}" alt="">"#,
-                html_escape::encode_double_quoted_attribute(&path)
-            )
-        },
-    );
-    let banner = banner_path.map_or_else(
-        || r#"<div class="profile-banner" aria-hidden="true"></div>"#.to_owned(),
-        |path| {
-            format!(
-                r#"<img class="profile-banner" src="{}" alt="">"#,
-                html_escape::encode_double_quoted_attribute(&path)
-            )
-        },
-    );
-    let website_link = render_profile_website_link(&website);
-    let location_line = if location.trim().is_empty() {
-        String::new()
-    } else {
-        format!(
-            r#"<p class="profile-meta">{}</p>"#,
-            html_escape::encode_text(location.as_str())
-        )
+    Ok((posts, navigation))
+}
+
+fn profile_controls(
+    viewer_id: Option<i64>,
+    csrf: Option<&str>,
+    profile_id: i64,
+    relationship: social::ProfileRelationship,
+) -> render::ProfileControls<'_> {
+    let (Some(viewer_id), Some(csrf)) = (viewer_id, csrf) else {
+        return render::ProfileControls::Guest;
     };
-    let bio_line = if bio.trim().is_empty() {
-        String::new()
+    if viewer_id == profile_id {
+        render::ProfileControls::Own
+    } else if relationship.blocks_viewer {
+        render::ProfileControls::BlockedByProfile
+    } else if relationship.blocked {
+        render::ProfileControls::Unblock { csrf }
     } else {
-        format!(
-            r#"<p class="profile-bio">{}</p>"#,
-            html_escape::encode_text(bio.as_str())
-        )
-    };
-    let profile_state_note =
-        profile_state_note(is_suspended, owner_or_admin, relationship, activity_visible);
-    let mut username_history =
-        render::username_history_note(&identity::username_history(&state.pool, profile_id).await?);
-    if instance::username_was_released(&state.pool, &profile_username.to_ascii_lowercase()).await? {
-        username_history.push_str(&render::released_username_profile_note());
-    }
-    let counts = format!(
-        r#"<p class="counts"><a href="/users/{}/followers" data-profile-followers="{}">{}</a><a href="/users/{}/following" data-profile-following="{}">{}</a></p>"#,
-        html_escape::encode_double_quoted_attribute(&profile_username),
-        profile_id,
-        count_label(followers, "follower", "followers"),
-        html_escape::encode_double_quoted_attribute(&profile_username),
-        profile_id,
-        count_label(following, "following", "following"),
-    );
-    let pinned = pinned_post.as_ref().map_or_else(String::new, |post| {
-        render::pinned_post_with_controls(
-            post,
-            user.as_ref(),
-            csrf.as_deref(),
-            blur_nsfw_media(&state, user.as_ref()),
-            state.settings.posts.post_edit_window_seconds,
-        )
-    });
-    let tabs = render::profile_tabs(&profile_username, active_tab);
-    let timeline = if !activity_visible {
-        match profile_state_note {
-            Some((title, message)) => render::empty_state(title, message),
-            None => render::posts_with_controls_empty_state(
-                &posts,
-                user.as_ref(),
-                csrf.as_deref(),
-                blur_nsfw_media(&state, user.as_ref()),
-                state.settings.posts.post_edit_window_seconds,
-                profile_tab_empty_state(active_tab),
+        render::ProfileControls::Social {
+            csrf,
+            follow: render::FollowButtonState::from_flags(
+                relationship.following,
+                relationship.requested,
             ),
+            muted: relationship.muted,
         }
-    } else if active_tab == social::ProfileTimelineTab::Likes && !likes_visible {
-        render::empty_state("This user’s likes are private", "")
-    } else {
-        render::posts_with_controls_empty_state(
-            &posts,
-            user.as_ref(),
-            csrf.as_deref(),
-            blur_nsfw_media(&state, user.as_ref()),
-            state.settings.posts.post_edit_window_seconds,
-            profile_tab_empty_state(active_tab),
-        )
-    };
-    let timeline = format!("{timeline}{navigation}");
-    let body = format!(
-        r#"<section class="panel profile">{}<div class="profile-heading">{}<div class="profile-main"><div class="profile-title-row"><div><h1>{}</h1><p class="muted">@{}</p></div>{}</div>{}{}{}{}{}</div></div></section>{}{}{}"#,
-        banner,
-        picture,
-        html_escape::encode_text(display_name.as_str()),
-        html_escape::encode_text(profile_username.as_str()),
-        controls,
-        counts,
-        username_history,
-        bio_line,
-        location_line,
-        website_link,
-        pinned,
-        tabs,
-        timeline
-    );
-    Ok(Html(
-        page_layout(
-            &state,
-            user.as_ref(),
-            csrf.as_deref(),
-            &profile_username,
-            &body,
-        )
-        .await?,
-    ))
+    }
 }
 
 /// A human-readable explanation for why a profile's activity is hidden.
-pub(super) fn profile_state_note(
+fn profile_state_note(
     is_suspended: bool,
     owner_or_admin: bool,
     relationship: social::ProfileRelationship,
-    activity_visible: bool,
 ) -> Option<(&'static str, &'static str)> {
-    if activity_visible || owner_or_admin {
+    if owner_or_admin {
         return None;
     }
     if relationship.blocked {
@@ -335,15 +303,6 @@ pub(super) fn profile_state_note(
     None
 }
 
-/// Renders "1 follower" / "2 followers" without a separate plural forms crate.
-pub(super) fn count_label(count: i64, singular: &str, plural: &str) -> String {
-    if count == 1 {
-        format!("{count} {singular}")
-    } else {
-        format!("{count} {plural}")
-    }
-}
-
 pub(super) async fn profile_identity(
     pool: &SqlitePool,
     username: &str,
@@ -351,11 +310,11 @@ pub(super) async fn profile_identity(
     let normalized_username = username.to_ascii_lowercase();
     pool.call(move |conn| {
         conn.query_row(
-            r#"
+            r"
             SELECT id, username, display_name
             FROM users
             WHERE normalized_username = ? AND is_deleted = 0
-            "#,
+            ",
             [normalized_username],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
@@ -484,80 +443,6 @@ pub(super) fn account_list_next_link(
     )
 }
 
-pub(super) fn profile_controls(
-    user: Option<&CurrentUser>,
-    csrf: Option<&str>,
-    profile_id: i64,
-    username: &str,
-    relationship: social::ProfileRelationship,
-) -> String {
-    let (Some(viewer), Some(csrf)) = (user, csrf) else {
-        return String::new();
-    };
-    if viewer.id == profile_id {
-        return r#"<div class="actions profile-actions"><a class="button-link" href="/settings">Settings</a></div>"#
-            .to_owned();
-    }
-    if relationship.blocks_viewer {
-        return r#"<div class="actions profile-actions"><span class="profile-state-note">This account blocked you.</span></div>"#
-            .to_owned();
-    }
-    if relationship.blocked {
-        return format!(
-            r#"<div class="actions profile-actions"><span class="profile-state-note">You blocked this account.</span><span class="actions profile-secondary">{}</span></div>"#,
-            small_form(
-                &format!("/users/{profile_id}/unblock"),
-                csrf,
-                "Unblock",
-                "Unblock this account"
-            )
-        );
-    }
-    let follow_action = render::follow_form(
-        profile_id,
-        csrf,
-        render::FollowButtonState::from_flags(relationship.following, relationship.requested),
-    );
-    let mute_action = if relationship.muted {
-        small_form(
-            &format!("/users/{profile_id}/unmute"),
-            csrf,
-            "Unmute",
-            "Unmute this account",
-        )
-    } else {
-        small_form(
-            &format!("/users/{profile_id}/mute"),
-            csrf,
-            "Mute",
-            "Mute this account",
-        )
-    };
-    let confirmation = block_confirmation_form(profile_id, username, csrf, true);
-    format!(
-        r#"<div class="actions profile-actions">{follow_action}<span class="actions profile-secondary"><a class="button-link profile-block-trigger" href="/users/{profile_id}/block" data-block-trigger>Block</a>{mute_action}</span><dialog class="panel block-dialog" aria-labelledby="block-title" aria-describedby="block-consequences" data-block-dialog>{confirmation}</dialog></div>"#,
-    )
-}
-
-fn block_confirmation_form(id: i64, username: &str, csrf: &str, dialog: bool) -> String {
-    let cancel = if dialog {
-        r#"<button type="button" data-block-cancel autofocus>Cancel</button>"#.to_owned()
-    } else {
-        format!(
-            r#"<a class="button-link" href="/users/{}" autofocus>Cancel</a>"#,
-            html_escape::encode_double_quoted_attribute(username),
-        )
-    };
-    let (heading, handle, csrf) = (
-        if dialog { "h2" } else { "h1" },
-        html_escape::encode_text(username),
-        html_escape::encode_double_quoted_attribute(csrf),
-    );
-    format!(
-        r#"<{heading} id="block-title">Block @{handle}?</{heading}><p id="block-consequences">Blocking removes existing follows in both directions. Unblocking does not restore them.</p><form class="actions" method="post" action="/users/{id}/block"><input type="hidden" name="csrf" value="{csrf}">{cancel}<button class="danger" type="submit">Block</button></form>"#,
-    )
-}
-
 pub(super) async fn block_confirm(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -571,7 +456,7 @@ pub(super) async fn block_confirm(
     let csrf = form_csrf(&state, &headers)
         .await?
         .ok_or(AppError::Unauthorized)?;
-    let form = block_confirmation_form(id, username, &csrf, false);
+    let form = render::block_confirmation_form(id, username, &csrf, false);
     let body = format!(r#"<section class="panel">{form}</section>"#);
     Ok(Html(
         page_layout(&state, Some(&user), Some(&csrf), "Block account", &body).await?,

@@ -1,5 +1,7 @@
 //! Inspect for the db subsystem.
 
+use std::fmt::Write as _;
+
 use super::*;
 
 pub async fn schema_report(pool: &Db) -> anyhow::Result<SchemaReport> {
@@ -19,10 +21,11 @@ pub fn adoptable_schema_summary_from_path(path: &Path) -> anyhow::Result<Option<
     };
 
     // The current migration creates these objects without IF NOT EXISTS.
-    if user_schema_objects(&conn)?
-        .iter()
-        .any(|object| schema::V5_ADDITIONS.contains(&object.as_str()))
-        || !inspect_migration_candidate(&conn, &state)?.is_empty()
+    if user_schema_objects(&conn)?.iter().any(|object| {
+        schema::V6_ADDITIONS.contains(&object.as_str())
+            || (!matches!(state, MigrationState::ReleaseVersion5)
+                && schema::V5_ADDITIONS.contains(&object.as_str()))
+    }) || !inspect_migration_candidate(&conn, &state)?.is_empty()
     {
         return Ok(None);
     }
@@ -78,6 +81,10 @@ pub(super) fn validate_or_normalize_restorable_schema(
     }
     match state {
         MigrationState::Baseline => validate_schema(conn),
+        MigrationState::ReleaseVersion5 => {
+            migrate_release_v5_to_current(conn)?;
+            validate_schema(conn)
+        }
         MigrationState::ReleaseVersion4 => {
             migrate_release_v4_to_current(conn)?;
             validate_schema(conn)
@@ -196,7 +203,9 @@ fn inspect_migration_candidate(
                 .strip_prefix("missing table ")
                 .or_else(|| issue.strip_prefix("missing index "))
                 .is_some_and(|name| {
-                    schema::V5_ADDITIONS.contains(&name)
+                    schema::V6_ADDITIONS.contains(&name)
+                        || (!matches!(state, MigrationState::ReleaseVersion5)
+                            && schema::V5_ADDITIONS.contains(&name))
                         || (add_embeds && schema::V2_ADDITIONS.contains(&name))
                         || (add_release_indexes && schema::V3_ADDITIONS.contains(&name))
                         || (add_account_lifecycle && schema::V4_ADDITIONS.contains(&name))
@@ -341,12 +350,12 @@ pub(super) fn migration_versions(conn: &Connection) -> anyhow::Result<Vec<i64>> 
 
 pub(super) fn user_schema_objects(conn: &Connection) -> anyhow::Result<Vec<String>> {
     let mut stmt = conn.prepare(
-        r#"
+        r"
         SELECT name
         FROM sqlite_master
         WHERE name NOT LIKE 'sqlite_%'
         ORDER BY name
-        "#,
+        ",
     )?;
     let objects = stmt
         .query_map([], |row| row.get(0))?
@@ -409,7 +418,7 @@ pub(super) fn summarize_issues(issues: &[String]) -> String {
         .join("; ");
     let remaining = issues.len().saturating_sub(MAX_ISSUES);
     if remaining > 0 {
-        summary.push_str(&format!("; and {remaining} more issue(s)"));
+        let _ = write!(summary, "; and {remaining} more issue(s)");
     }
     summary
 }

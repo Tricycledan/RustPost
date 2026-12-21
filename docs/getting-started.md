@@ -61,7 +61,7 @@ Version 1.2.0 has a [live console](terminal-console.md): press **1–6** to swit
 
 ## Optional media conversion
 
-You can post allowed images and videos without installing extra tools. Installing `ffmpeg` enables image/video conversion and video thumbnails. If conversion is unavailable or fails, RustPost can retain an allowed upload in its original format; browser playback then depends on that format.
+You can post allowed images and videos without installing extra tools. A compatible `ffmpeg` build can convert images and videos and generate compact avatar thumbnails when WebP image conversion is enabled. RustPost does not generate video poster images. If conversion is unavailable or fails, RustPost can retain an allowed upload in its original format; browser playback then depends on that format.
 
 **Admin → Health** reports media-tool availability. The [Docker image](docker.md) includes `ffmpeg`; other installations can provide it on the app's executable search path or set `media.ffmpeg_path` in `settings.toml`. See [Media](operator-guide.md#media-and-ffmpeg) for formats and limits.
 

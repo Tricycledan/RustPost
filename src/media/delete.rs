@@ -7,71 +7,71 @@ pub async fn delete_media(
     paths: &RuntimePaths,
     media_id: i64,
 ) -> anyhow::Result<()> {
-    validate_media_deletion_paths(pool, paths, media_id).await?;
-    let paths_to_remove = pool
-        .call(move |conn| {
-            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            let referenced: bool = tx.query_row(
-                r#"
-                SELECT EXISTS(
-                    SELECT 1 FROM post_media WHERE media_id = ?
-                    UNION ALL SELECT 1 FROM draft_media WHERE media_id = ?
-                    UNION ALL
-                    SELECT 1 FROM users
-                    WHERE profile_picture_media_id = ? OR banner_media_id = ?
-                )
-                "#,
-                params![media_id, media_id, media_id, media_id],
-                |row| row.get(0),
-            )?;
-            if referenced {
-                anyhow::bail!("media is still referenced by a post or profile");
-            }
-            let media_paths: Option<(Option<String>, String, Option<String>)> = tx
-                .query_row(
-                    "SELECT original_path, stored_path, thumbnail_path FROM media WHERE id = ?",
-                    [media_id],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                )
-                .optional()?;
-            let Some((original_path, stored_path, thumbnail_path)) = media_paths else {
-                return Ok(Vec::new());
-            };
-            promote_canonical_references(&tx, media_id)?;
-            tx.execute("DELETE FROM media_jobs WHERE media_id = ?", [media_id])?;
-            tx.execute("DELETE FROM media WHERE id = ?", [media_id])?;
-            let mut paths = BTreeSet::new();
-            for path in [original_path, Some(stored_path), thumbnail_path]
+    let paths = paths.clone();
+    pool.call(move |conn| {
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        anyhow::ensure!(
+            !referenced(&tx, media_id)?,
+            "media is still referenced by a post or profile"
+        );
+        let batch = remove_unreferenced(&tx, &paths, [media_id])?;
+        tx.commit()?;
+        batch.finish(conn, &paths);
+        Ok(())
+    })
+    .await
+}
+
+fn referenced(tx: &rusqlite::Transaction<'_>, media_id: i64) -> rusqlite::Result<bool> {
+    tx.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM post_media WHERE media_id = ?1
+            UNION ALL SELECT 1 FROM draft_media WHERE media_id = ?1
+            UNION ALL SELECT 1 FROM users WHERE profile_picture_media_id = ?1 OR banner_media_id = ?1
+        )",
+        [media_id], |row| row.get(0),
+    )
+}
+
+/// Call after detaching the subject's references, in the same transaction.
+/// Promote surviving aliases before evaluating the final set of paths.
+pub fn remove_unreferenced(
+    tx: &rusqlite::Transaction<'_>,
+    paths: &RuntimePaths,
+    media_ids: impl IntoIterator<Item = i64>,
+) -> anyhow::Result<cleanup::Batch> {
+    let mut candidates = BTreeSet::new();
+    for media_id in media_ids {
+        if referenced(tx, media_id)? {
+            continue;
+        }
+        let Some(variants) = tx
+            .query_row(
+                "SELECT original_path, stored_path, thumbnail_path FROM media WHERE id = ?",
+                [media_id],
+                |row| {
+                    Ok([
+                        row.get::<_, Option<String>>(0)?,
+                        Some(row.get::<_, String>(1)?),
+                        row.get(2)?,
+                    ])
+                },
+            )
+            .optional()?
+        else {
+            continue;
+        };
+        candidates.extend(
+            variants
                 .into_iter()
                 .flatten()
-                .filter(|path| !path.is_empty())
-            {
-                let remaining: i64 = tx.query_row(
-                    "SELECT COUNT(*) FROM media WHERE original_path = ? OR stored_path = ? OR thumbnail_path = ?",
-                    params![path, path, path],
-                    |row| row.get(0),
-                )?;
-                if remaining == 0 {
-                    paths.insert(PathBuf::from(path));
-                }
-            }
-            tx.commit()?;
-            Ok(paths.into_iter().collect::<Vec<_>>())
-        })
-        .await?;
-    for path in paths_to_remove {
-        if let Err(error) = tokio::fs::remove_file(&path).await
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            tracing::warn!(
-                media_id,
-                path = %path.display(),
-                error = %error,
-                "failed to remove unreferenced media file after media deletion"
-            );
-        }
+                .filter(|path| !path.is_empty()),
+        );
+        promote_canonical_references(tx, media_id)?;
+        tx.execute("DELETE FROM media_jobs WHERE media_id = ?", [media_id])?;
+        tx.execute("DELETE FROM media WHERE id = ?", [media_id])?;
     }
-    Ok(())
+    cleanup::enqueue(tx, paths, candidates)
 }
 
 pub(super) async fn validate_media_deletion_paths(
@@ -149,66 +149,39 @@ pub async fn delete_post_media(
     paths: &RuntimePaths,
     post_id: i64,
 ) -> anyhow::Result<()> {
-    let media_ids = post_media_ids(pool, post_id).await?;
-    for media_id in &media_ids {
-        validate_media_deletion_paths(pool, paths, *media_id).await?;
-    }
-    let paths_to_remove = pool
-        .call(move |conn| {
-            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            tx.execute("DELETE FROM post_media WHERE post_id = ?", [post_id])?;
-            let mut paths = BTreeSet::new();
-            for media_id in media_ids {
-                let referenced: bool = tx.query_row(
-                    r#"
-                    SELECT EXISTS(
-                        SELECT 1 FROM post_media WHERE media_id = ?
-                    UNION ALL SELECT 1 FROM draft_media WHERE media_id = ?
-                        UNION ALL
-                        SELECT 1 FROM users
-                        WHERE profile_picture_media_id = ? OR banner_media_id = ?
-                    )
-                    "#,
-                    params![media_id, media_id, media_id, media_id],
-                    |row| row.get(0),
-                )?;
-                if referenced {
-                    continue;
-                }
-                let media_paths: Option<(Option<String>, String, Option<String>)> = tx
-                    .query_row(
-                        "SELECT original_path, stored_path, thumbnail_path FROM media WHERE id = ?",
-                        [media_id],
-                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                    )
-                    .optional()?;
-                let Some((original_path, stored_path, thumbnail_path)) = media_paths else {
-                    continue;
-                };
-                promote_canonical_references(&tx, media_id)?;
-                tx.execute("DELETE FROM media_jobs WHERE media_id = ?", [media_id])?;
-                tx.execute("DELETE FROM media WHERE id = ?", [media_id])?;
-                for path in [original_path, Some(stored_path), thumbnail_path]
-                    .into_iter()
-                    .flatten()
-                    .filter(|path| !path.is_empty())
-                {
-                    let remaining: i64 = tx.query_row(
-                        "SELECT COUNT(*) FROM media WHERE original_path = ? OR stored_path = ? OR thumbnail_path = ?",
-                        params![path, path, path],
-                        |row| row.get(0),
-                    )?;
-                    if remaining == 0 {
-                        paths.insert(PathBuf::from(path));
-                    }
-                }
-            }
-            tx.commit()?;
-            Ok(paths.into_iter().collect::<Vec<_>>())
-        })
-        .await?;
-    remove_media_files(paths_to_remove, post_id, "post media cleanup").await;
-    Ok(())
+    let paths = paths.clone();
+    pool.call(move |conn| {
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let batch = detach_final_post(&tx, &paths, post_id)?;
+        tx.commit()?;
+        batch.finish(conn, &paths);
+        Ok(())
+    })
+    .await
+}
+
+/// Transfer responsibility from the undo marker to committed file records.
+/// A stale purge must never consume a renewed deadline or a restored post.
+pub fn detach_final_post(
+    tx: &rusqlite::Transaction<'_>,
+    paths: &RuntimePaths,
+    post_id: i64,
+) -> anyhow::Result<cleanup::Batch> {
+    tx.execute(
+        "DELETE FROM recoverable_deletions WHERE post_id=?1 AND expires_at<=unixepoch()
+         AND EXISTS (SELECT 1 FROM posts WHERE id=?1 AND is_deleted=1)",
+        [post_id],
+    )?;
+    let mut stmt = tx.prepare(
+        "DELETE FROM post_media WHERE post_id=?1
+         AND EXISTS (SELECT 1 FROM posts WHERE id=?1 AND is_deleted=1)
+         AND NOT EXISTS (SELECT 1 FROM recoverable_deletions WHERE post_id=?1)
+         RETURNING media_id",
+    )?;
+    let ids = stmt
+        .query_map([post_id], |row| row.get(0))?
+        .collect::<rusqlite::Result<Vec<i64>>>()?;
+    remove_unreferenced(tx, paths, ids)
 }
 
 pub async fn validate_post_media_deletion(
@@ -234,27 +207,7 @@ pub(super) async fn post_media_ids(pool: &SqlitePool, post_id: i64) -> anyhow::R
     .await
 }
 
-pub(super) async fn remove_media_files(
-    paths: Vec<PathBuf>,
-    subject_id: i64,
-    operation: &'static str,
-) {
-    for path in paths {
-        if let Err(error) = tokio::fs::remove_file(&path).await
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            tracing::warn!(
-                subject_id,
-                path = %path.display(),
-                error = %error,
-                operation,
-                "failed to remove unreferenced media file"
-            );
-        }
-    }
-}
-
-pub(super) fn promote_canonical_references(
+fn promote_canonical_references(
     tx: &rusqlite::Transaction<'_>,
     media_id: i64,
 ) -> anyhow::Result<()> {

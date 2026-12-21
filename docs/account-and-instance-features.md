@@ -6,7 +6,7 @@ RustPost is a community website for posts, media, and conversations. Log in to w
 
 ## Write and read posts
 
-Write in the Home Feed's post box. The default limit is 280 characters, and the site owner can change it. Attach images or videos if you want, then publish. Open a post to read the conversation and reply.
+Write in the Home Feed's post box. The default limit is 280 characters, and the site owner can change it. You can attach images, videos, or Markdown files before publishing. Open a post to read the conversation and reply.
 
 Use **Following** to read people you follow. Profiles have tabs for posts, replies, media, and liked posts. You can like, repost, quote, or bookmark a post; bookmarks are private. Your profile settings control whether your liked posts are public.
 
@@ -15,6 +15,14 @@ You can edit your own post text for 15 seconds after publishing by default. The 
 Search finds posts and accounts; notifications collect activity involving you. Core forms work without JavaScript, though enhancements such as mention suggestions require it.
 
 See [community tools](community-tools.md) for drafts, UTC scheduling, per-image descriptions, polls, search filters, history navigation, media processing, and short deletion undo.
+
+### Read a Markdown attachment
+
+Choose **Attach media** and select a `.md` file. If your file picker filters for images and videos, switch to **All files** where available. Markdown formatting applies only to the uploaded file. The text you type in the post keeps its usual formatting.
+
+Choose **Read** to open the document or **Download original** to save its exact bytes. The reader displays headings, lists, tables, quotes and code. On a narrow screen, scroll wide tables and code blocks sideways. The reader shows raw HTML as text, omits images and allows only HTTP and HTTPS links.
+
+The reader accepts up to 128 KiB of UTF-8 text. If the document is larger, empty, invalid or too complex, the reader offers the original download. The same access rules apply to both actions, including for private drafts and recoverable deletions.
 
 ## Set up your profile
 

@@ -88,3 +88,9 @@ button[aria-disabled=true]{cursor:wait}
 .browser-theme label{margin:0;color:var(--muted-strong);font-size:.82rem}
 .browser-theme select{width:auto;min-height:2rem;padding:.2rem .4rem;background:var(--surface-subtle);font-size:.84rem}
 .browser-theme select:hover{background:var(--hover)}
+.markdown-attachment{display:flex;align-items:center;gap:.55rem .9rem;flex-wrap:wrap;margin:.6rem 0;padding:.75rem;border:1px solid var(--border);border-radius:8px;background:var(--surface-subtle);font-size:.94rem}
+.markdown-attachment strong{margin-right:auto;color:var(--text-strong)}
+.markdown-attachment .markdown-read{padding:.4rem .8rem;border-radius:6px;background:var(--brand);color:var(--brand-text);font-weight:750}
+.markdown-attachment .markdown-read:hover{background:var(--brand-hover)}
+.nsfw-toggle:not(:checked)+.nsfw-media-frame .markdown-attachment{visibility:hidden}
+@media(max-width:36rem){.markdown-attachment strong{flex-basis:100%}}

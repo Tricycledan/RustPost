@@ -1,6 +1,7 @@
 //! Backups for the server subsystem.
 
 use super::*;
+use crate::render::format_bytes;
 
 pub(super) async fn admin_backups(
     State(state): State<Arc<AppState>>,
@@ -23,7 +24,7 @@ pub(super) async fn admin_create_backup(
     let csrf = form_csrf(&state, &headers)
         .await?
         .ok_or(AppError::Unauthorized)?;
-    let settings = load_deep_settings(&state)?;
+    let settings = load_deep_settings(&state).await?.settings;
     if !settings.backup.enabled {
         return backups_page(
             &state,
@@ -72,20 +73,17 @@ pub(super) async fn admin_download_backup(
     Path(filename): Path<String>,
 ) -> AppResult<Response> {
     require_admin(&state, &headers).await?;
-    let path = backup::backup_path_for_download(&state.paths, &filename)
-        .map_err(|_err| AppError::NotFound)?;
-    let metadata = tokio::fs::metadata(&path).await?;
+    let path = backup_archive_path(&state, filename.clone()).await?;
     let file = tokio::fs::File::open(&path).await?;
-    let stream = futures_util::stream::unfold(file, |mut file| async move {
+    let metadata = file.metadata().await?;
+    let stream = futures_util::stream::try_unfold(file, |mut file| async move {
         let mut buffer = vec![0u8; 64 * 1024];
-        match file.read(&mut buffer).await {
-            Ok(0) => None,
-            Ok(read) => {
-                buffer.truncate(read);
-                Some((Ok::<Bytes, io::Error>(Bytes::from(buffer)), file))
-            }
-            Err(error) => Some((Err(error), file)),
+        let read = file.read(&mut buffer).await?;
+        if read == 0 {
+            return Ok::<_, io::Error>(None);
         }
+        buffer.truncate(read);
+        Ok(Some((Bytes::from(buffer), file)))
     });
     let disposition = format!("attachment; filename=\"{}\"", filename.replace('"', ""));
     let mut response = Body::from_stream(stream).into_response();
@@ -115,24 +113,35 @@ pub(super) async fn admin_backup_settings_update(
     let csrf = form_csrf(&state, &headers)
         .await?
         .ok_or(AppError::Unauthorized)?;
-    let _configuration_guard = state.configuration_write_lock.lock().await;
-    let current = load_deep_settings(&state)?;
-    let values = match admin::parse_backup_settings_form(&form, &current) {
-        Ok(values) => values,
-        Err(err) => {
-            let message = err.to_string();
-            return backups_page_submission(
-                &state,
-                &user,
-                &csrf,
-                Some(("error", &message)),
-                Some(&form),
-            )
-            .await;
-        }
+    let result = {
+        let guard = state.configuration_write_lock.clone().lock_owned().await;
+        let current = load_deep_settings(&state).await?.settings;
+        let values = match admin::parse_backup_settings_form(&form, &current) {
+            Ok(values) => values,
+            Err(err) => {
+                drop(guard);
+                let message = err.to_string();
+                return backups_page_submission(
+                    &state,
+                    &user,
+                    &csrf,
+                    Some(("error", &message)),
+                    Some(&form),
+                )
+                .await;
+            }
+        };
+        let updated = values.apply_to(&current);
+        configuration::write_settings(
+            &state,
+            guard,
+            user.id,
+            "update_backup_settings",
+            move |path| admin::write_backup_settings(path, &updated),
+        )
+        .await?
     };
-    let updated = values.apply_to(&current);
-    if let Err(err) = admin::write_backup_settings(&state.paths.settings_path, &updated) {
+    if let configuration::SaveOutcome::WriteFailed(err) = result {
         tracing::error!(error = %err, "failed to save backup settings");
         return backups_page(
             &state,
@@ -145,13 +154,6 @@ pub(super) async fn admin_backup_settings_update(
         )
         .await;
     }
-    admin::audit(
-        &state.pool,
-        user.id,
-        "update_backup_settings",
-        "settings.toml",
-    )
-    .await?;
     backups_page(
         &state,
         &user,
@@ -174,40 +176,25 @@ pub(super) async fn admin_restore_backup(
     Err(AppError::BadRequest("Stop RustPost and restore with rustpost-cli --data-dir <directory> restore <archive.tar>, then restart. Live restore is disabled to protect active SQLite connections.".to_owned()))
 }
 
-/// Streams one multipart field to `path` and returns the bytes written.
-///
-/// When `max_bytes` is set the limit is enforced for every chunk as it
-/// arrives, so an oversized upload is rejected before the whole body is
-/// buffered or stored. Uploads must never be buffered in memory.
+/// Stream into the already reserved archive file, checking each chunk before writing.
 pub(super) async fn write_multipart_field_to_file(
     mut field: axum::extract::multipart::Field<'_>,
-    path: &std::path::Path,
-    max_bytes: Option<u64>,
-) -> AppResult<u64> {
-    if let Some(parent) = path.parent() {
-        tokio::fs::create_dir_all(parent).await?;
-    }
-    let mut output = tokio::fs::OpenOptions::new()
-        .write(true)
-        .truncate(true)
-        .open(path)
-        .await?;
+    file: std::fs::File,
+    max_bytes: u64,
+) -> AppResult<()> {
+    let mut output = tokio::fs::File::from_std(file);
     let mut written = 0u64;
     while let Some(chunk) = field
         .chunk()
         .await
         .map_err(|err| AppError::BadRequest(err.to_string()))?
     {
-        written = written.saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
-        if let Some(limit) = max_bytes
-            && written > limit
-        {
-            return Err(upload_limit_error(limit));
-        }
+        written = multipart::field_size_after_chunk(written, chunk.len(), max_bytes)
+            .ok_or_else(|| upload_limit_error(max_bytes))?;
         output.write_all(&chunk).await?;
     }
     output.flush().await?;
-    Ok(written)
+    Ok(())
 }
 
 pub(super) fn upload_limit_error(limit: u64) -> AppError {
@@ -233,13 +220,14 @@ pub(super) async fn backups_page_submission(
     notice: Option<(&str, &str)>,
     submitted: Option<&admin::BackupSettingsForm>,
 ) -> AppResult<Html<String>> {
-    let settings = load_deep_settings(state)?;
+    let settings = load_deep_settings(state).await?.settings;
     let paths = state.paths.clone();
-    let archives = tokio::task::spawn_blocking(move || backup::list_backups(&paths))
-        .await
-        .map_err(|error| {
-            AppError::BadRequest(format!("backup listing worker failed: {error}"))
-        })??;
+    let (archives, running) = tokio::task::spawn_blocking(move || {
+        let archives = backup::list_backups(&paths)?;
+        Ok::<_, anyhow::Error>((archives, backup::operation_in_progress(&paths)))
+    })
+    .await
+    .map_err(|error| AppError::BadRequest(format!("backup listing worker failed: {error}")))??;
     let notice_html =
         notice.map_or_else(String::new, |(kind, message)| render::notice(kind, message));
     let body = format!(
@@ -251,7 +239,7 @@ pub(super) async fn backups_page_submission(
         ),
         render_manual_backup_panel(csrf, &settings),
         render_automatic_backup_panel(csrf, &settings, submitted),
-        render_backup_history(&archives, backup::operation_in_progress(&state.paths), csrf),
+        render_backup_history(&archives, running, csrf),
         render_restore_panel(csrf),
     );
     Ok(Html(
@@ -288,7 +276,7 @@ pub(super) fn render_automatic_backup_panel(
     };
     let values = submitted.unwrap_or(&fallback);
     format!(
-        r#"<section class="panel admin-card" data-testid="admin-card"><h2>Automatic backups</h2><form method="post" action="/admin/backups/settings" class="deep-settings-form"><input type="hidden" name="csrf" value="{}"><div class="deep-settings-field"><label for="backup-enabled">Backups enabled</label>{}</div><div class="deep-settings-field"><label for="backup-auto-enabled">Scheduled backups</label>{}</div><div class="deep-settings-field"><label for="backup-interval">Interval minutes</label><input id="backup-interval" name="automatic_interval_minutes" type="number" inputmode="numeric" min="0" step="1" value="{}"></div><div class="deep-settings-field"><label for="backup-keep">Keep newest automatic backups</label><input id="backup-keep" name="retention_keep_last" type="number" inputmode="numeric" min="0" step="1" value="{}"></div><div class="deep-settings-field"><label for="backup-age">Delete automatic backups older than days</label><input id="backup-age" name="retention_max_age_days" type="number" inputmode="numeric" min="0" step="1" value="{}"><p class="muted field-help">Set 0 to disable age cleanup. Manual and pre-restore backups are not pruned.</p></div><div class="deep-settings-field"><label for="backup-auto-tor">Automatic backups include Tor keys</label>{}</div><button class="primary" type="submit">Save backup settings</button></form></section>"#,
+        r#"<section class="panel admin-card" data-testid="admin-card"><h2>Automatic backups</h2><form method="post" action="/admin/backups/settings" class="deep-settings-form"><input type="hidden" name="csrf" value="{}"><div class="deep-settings-field"><label for="backup-enabled">Backups enabled</label>{}</div><div class="deep-settings-field"><label for="backup-auto-enabled">Scheduled backups</label>{}</div><div class="deep-settings-field"><label for="backup-interval">Interval minutes</label><input id="backup-interval" name="automatic_interval_minutes" type="number" inputmode="numeric" min="0" step="1" value="{}"></div><div class="deep-settings-field"><label for="backup-keep">Minimum automatic backups to keep</label><input id="backup-keep" name="retention_keep_last" type="number" inputmode="numeric" min="1" max="10000" step="1" value="{}"></div><div class="deep-settings-field"><label for="backup-age">Prune older automatic backups after (days)</label><input id="backup-age" name="retention_max_age_days" type="number" inputmode="numeric" min="0" max="3650" step="1" value="{}"><p class="muted field-help">{} Manual and pre-restore backups are never pruned.</p></div><div class="deep-settings-field"><label for="backup-auto-tor">Automatic backups include Tor keys</label>{}</div><button class="primary" type="submit">Save backup settings</button></form></section>"#,
         html_escape::encode_double_quoted_attribute(csrf),
         bool_checkbox("backup-enabled", "enabled", values.enabled == "true"),
         bool_checkbox(
@@ -299,12 +287,45 @@ pub(super) fn render_automatic_backup_panel(
         html_escape::encode_double_quoted_attribute(&values.automatic_interval_minutes),
         html_escape::encode_double_quoted_attribute(&values.retention_keep_last),
         html_escape::encode_double_quoted_attribute(&values.retention_max_age_days),
+        html_escape::encode_text(
+            admin::DeepSettingsField::RetentionMaxAgeDays
+                .helper()
+                .unwrap_or_default()
+        ),
         bool_checkbox(
             "backup-auto-tor",
             "automatic_include_tor_keys",
             values.automatic_include_tor_keys == "true"
         ),
     )
+}
+
+#[test]
+fn backup_retention_settings_round_trip_between_editors() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("settings.toml");
+    crate::config::write_default_if_missing(&path)?;
+    let mut settings = Settings::load(&path)?;
+    for days in ["0", "7"] {
+        let form = admin::BackupSettingsForm {
+            csrf: String::new(),
+            enabled: "true".into(),
+            automatic_enabled: "true".into(),
+            automatic_interval_minutes: "1440".into(),
+            retention_keep_last: "3".into(),
+            retention_max_age_days: days.into(),
+            automatic_include_tor_keys: "false".into(),
+        };
+        let values = admin::parse_backup_settings_form(&form, &settings)?;
+        admin::write_backup_settings(&path, &values.apply_to(&settings))?;
+        settings = Settings::load(&path)?;
+        let deep = admin::DeepSettingsForm::from_settings(&settings);
+        assert_eq!(deep.retention_keep_last, "3");
+        assert_eq!(deep.retention_max_age_days, days);
+        let panel = render_automatic_backup_panel("", &settings, None);
+        assert!(panel.contains("Set 0 days to keep all automatic backups"));
+    }
+    Ok(())
 }
 
 pub(super) fn bool_checkbox(id: &str, name: &str, value: bool) -> String {
@@ -324,33 +345,36 @@ pub(super) fn render_backup_history(
     let status = if archives.is_empty() {
         r#"<p class="muted">No backups have been created yet.</p>"#.to_owned()
     } else {
-        let rows = archives
-            .iter()
-            .take(20)
-            .map(|archive| {
+        let csrf = html_escape::encode_double_quoted_attribute(csrf);
+        let rows = std::fmt::from_fn(|out| {
+            for archive in archives.iter().take(20) {
                 let created = archive.created_at.as_deref().unwrap_or("unknown");
-                let tor_keys = archive
-                    .tor_keys_included
-                    .map_or("unknown", |included| if included { "included" } else { "excluded" });
-                let kind = if archive.automatic { "automatic" } else { "manual" };
-                let manifest = if archive.manifest_valid { "readable" } else { "unreadable" };
-                format!(
-                    r#"<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td><a class="button-link" href="/admin/backups/download/{}">Download</a><form method="post" action="/admin/backups/verify"><input type="hidden" name="csrf" value="{csrf}"><input type="hidden" name="filename" value="{filename}"><label><input type="checkbox" name="include_tor_keys" value="true"> Allow verification of included Tor keys</label><button>Verify backup</button></form></td></tr>"#,
+                let tor_keys = archive.tor_keys_included.map_or("unknown", |included| {
+                    if included { "included" } else { "excluded" }
+                });
+                let kind = if archive.automatic {
+                    "automatic"
+                } else {
+                    "manual"
+                };
+                let manifest = if archive.manifest_valid {
+                    "readable"
+                } else {
+                    "unreadable"
+                };
+                let filename = html_escape::encode_double_quoted_attribute(&archive.filename);
+                write!(
+                    out,
+                    r#"<tr><td>{}</td><td>{kind}</td><td>{}</td><td>{}</td><td>{tor_keys}</td><td>{manifest}</td><td><a class="button-link" href="/admin/backups/download/{filename}">Download</a><form method="post" action="/admin/backups/verify"><input type="hidden" name="csrf" value="{csrf}"><input type="hidden" name="filename" value="{filename}"><label><input type="checkbox" name="include_tor_keys" value="true"> Allow verification of included Tor keys</label><button>Verify backup</button></form></td></tr>"#,
                     html_escape::encode_text(&archive.filename),
-                    html_escape::encode_text(kind),
                     html_escape::encode_text(created),
                     format_bytes(archive.size),
-                    html_escape::encode_text(tor_keys),
-                    html_escape::encode_text(manifest),
-                    html_escape::encode_double_quoted_attribute(&archive.filename),
-                    csrf=html_escape::encode_double_quoted_attribute(csrf),
-                    filename=html_escape::encode_double_quoted_attribute(&archive.filename),
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("");
+                )?;
+            }
+            Ok(())
+        });
         format!(
-            r#"<table><thead><tr><th>Archive</th><th>Kind</th><th>Created</th><th>Size</th><th>Tor keys</th><th>Manifest metadata</th><th>Action</th></tr></thead><tbody>{rows}</tbody></table>"#
+            r"<table><thead><tr><th>Archive</th><th>Kind</th><th>Created</th><th>Size</th><th>Tor keys</th><th>Manifest metadata</th><th>Action</th></tr></thead><tbody>{rows}</tbody></table>"
         )
     };
     let running = if operation_running {
@@ -366,6 +390,32 @@ pub(super) fn render_backup_history(
     )
 }
 
+#[test]
+fn backup_history_limits_rows_and_escapes_metadata_and_form_fields() {
+    let archives = (0..21)
+        .map(|index| backup::BackupArchiveInfo {
+            filename: format!("backup-\"{index}.tar"),
+            path: std::path::PathBuf::new(),
+            size: 512,
+            automatic: index == 0,
+            created_at: Some("<time>".into()),
+            tor_keys_included: Some(false),
+            manifest_valid: true,
+        })
+        .collect::<Vec<_>>();
+    let html = render_backup_history(&archives, true, "a\"b");
+    assert_eq!(
+        html.matches(r#"action="/admin/backups/verify""#).count(),
+        20
+    );
+    assert!(html.contains(r#"href="/admin/backups/download/backup-&quot;0.tar""#));
+    assert!(html.contains(r#"name="csrf" value="a&quot;b""#));
+    assert!(html.contains(r#"name="filename" value="backup-&quot;19.tar""#));
+    assert!(!html.contains("backup-&quot;20.tar"));
+    assert!(html.contains("<td>automatic</td><td>&lt;time&gt;</td><td>512 B</td>"));
+    assert!(html.contains("<td>excluded</td><td>readable</td>"));
+}
+
 pub(super) fn render_restore_panel(_csrf: &str) -> String {
     r#"<section class="panel admin-card danger-zone" data-testid="admin-card"><h2>Restore a backup</h2><p>Stop RustPost before restoring so active connections cannot write to a replaced database. On the server, run <code>rustpost-cli --data-dir &lt;directory&gt; restore &lt;archive.tar&gt;</code>, then restart RustPost.</p><p class="muted">Restore validates paths, hashes, settings and SQLite integrity before changing runtime files, and creates a safety backup first. Add <code>--include-tor-keys</code> only when restoring an archive containing Tor private keys.</p></section>"#.to_owned()
 }
@@ -379,32 +429,19 @@ pub(super) fn public_backup_error(prefix: &str, error: &anyhow::Error) -> String
     }
 }
 
-pub(super) fn format_bytes(bytes: u64) -> String {
-    const KIB: u64 = 1024;
-    const MIB: u64 = KIB * 1024;
-    const GIB: u64 = MIB * 1024;
-    if bytes >= GIB {
-        return format_scaled_bytes(bytes, GIB, "GiB");
-    }
-    if bytes >= MIB {
-        return format_scaled_bytes(bytes, MIB, "MiB");
-    }
-    if bytes >= KIB {
-        return format_scaled_bytes(bytes, KIB, "KiB");
-    }
-    format!("{bytes} B")
-}
-
-pub(super) fn format_scaled_bytes(bytes: u64, unit: u64, suffix: &str) -> String {
-    let tenths = u128::from(bytes) * 10 / u128::from(unit);
-    format!("{}.{:01} {suffix}", tenths / 10, tenths % 10)
-}
-
 #[derive(Deserialize)]
 pub(super) struct VerifyBackupForm {
     csrf: String,
     filename: String,
     include_tor_keys: Option<String>,
+}
+
+async fn backup_archive_path(state: &AppState, filename: String) -> AppResult<std::path::PathBuf> {
+    let paths = state.paths.clone();
+    tokio::task::spawn_blocking(move || backup::backup_path_for_download(&paths, &filename))
+        .await
+        .map_err(anyhow::Error::from)?
+        .map_err(|_| AppError::NotFound)
 }
 
 pub(super) async fn admin_verify_backup(
@@ -417,8 +454,7 @@ pub(super) async fn admin_verify_backup(
     let csrf = form_csrf(&state, &headers)
         .await?
         .ok_or(AppError::Unauthorized)?;
-    let archive = backup::backup_path_for_download(&state.paths, &form.filename)
-        .map_err(|_| AppError::NotFound)?;
+    let archive = backup_archive_path(&state, form.filename.clone()).await?;
     let paths = state.paths.clone();
     let include = form.include_tor_keys.is_some();
     let result =

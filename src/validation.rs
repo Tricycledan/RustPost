@@ -15,6 +15,8 @@ const RESERVED_USERNAMES: &[&str] = &[
     "uploads",
 ];
 
+/// # Errors
+/// Returns an error for an empty, oversized, reserved, or malformed username.
 pub fn normalize_username(username: &str, max_len: usize) -> anyhow::Result<String> {
     let trimmed = username.trim();
     if trimmed.is_empty() {
@@ -36,6 +38,8 @@ pub fn normalize_username(username: &str, max_len: usize) -> anyhow::Result<Stri
     Ok(normalized)
 }
 
+/// # Errors
+/// Returns an error if the password is too short or contains control characters.
 pub fn validate_password(password: &str, settings: &Settings) -> anyhow::Result<()> {
     if password.chars().count() < settings.accounts.min_password_length {
         anyhow::bail!("password is too short");
@@ -46,6 +50,8 @@ pub fn validate_password(password: &str, settings: &Settings) -> anyhow::Result<
     Ok(())
 }
 
+/// # Errors
+/// Returns an error if the text is too long, contains unsupported control characters, or is empty without media.
 pub fn clean_post_text(text: &str, max_chars: usize, media_count: usize) -> anyhow::Result<String> {
     let trimmed = text.trim();
     if trimmed.chars().count() > max_chars {
@@ -63,6 +69,8 @@ pub fn clean_post_text(text: &str, max_chars: usize, media_count: usize) -> anyh
     Ok(trimmed.to_owned())
 }
 
+/// # Errors
+/// Returns an error if the display name or bio exceeds the configured limit or contains unsupported control characters.
 pub fn validate_profile_text(
     display_name: &str,
     bio: &str,
@@ -80,4 +88,10 @@ pub fn validate_profile_text(
         anyhow::bail!("profile contains unsupported control characters");
     }
     Ok(())
+}
+
+pub(crate) fn is_safe_profile_website_url(website: &str) -> bool {
+    website.parse::<axum::http::Uri>().is_ok_and(|uri| {
+        matches!(uri.scheme_str(), Some("http" | "https")) && uri.authority().is_some()
+    })
 }

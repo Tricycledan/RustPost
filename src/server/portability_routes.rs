@@ -1,15 +1,27 @@
 //! Portability for the server subsystem.
 
+use super::multipart::{field_size_after_chunk, read_limited_text_field};
 use super::*;
+use crate::render::format_bytes;
+use crate::runtime::ExportGuard;
+use tempfile::TempPath;
+
+pub(super) fn routes(import_body_limit: usize) -> Router<Arc<AppState>> {
+    Router::new()
+        .route("/settings/export", get(export_account))
+        .route(
+            "/settings/import",
+            get(import_account_form)
+                .post(import_account)
+                .layer(DefaultBodyLimit::max(import_body_limit)),
+        )
+}
 
 pub(super) async fn export_account(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> AppResult<Response> {
     let user = require_active_user(&state, &headers).await?;
-    // The guard keeps runtime temp cleanup from removing the staged export
-    // archive while it is being written.
-    let _operation = crate::runtime::begin_temp_operation();
     let filename = format!(
         "rustpost-account-{}-{}.tar.gz",
         safe_filename_component(&user.username),
@@ -20,23 +32,28 @@ pub(super) async fn export_account(
             .paths
             .tmp_dir
             .join(format!("{}{}", portability::EXPORT_TMP_PREFIX, filename));
-    let export = match portability::export_account(
+    // The export worker already guards its temporary sibling while writing.
+    // Reserve the final name before publication and hand it to the response.
+    let protection = ExportGuard::reserve(&destination)?;
+    match portability::export_account_with(
         &state.pool,
         &state.paths,
         user.id,
-        &destination,
+        destination,
         portability::ArchiveLimits::from_settings(&state.settings),
+        move |report| {
+            let path = TempPath::try_from_path(report.archive_path)?;
+            Ok(stream_staged_file(protection, path, &filename))
+        },
     )
     .await
     {
-        Ok(export) => export,
+        Ok(response) => response,
         Err(err) => {
             tracing::warn!(user_id = user.id, error = %err, "account export failed");
-            let _ = tokio::fs::remove_file(&destination).await;
-            return Err(AppError::BadRequest(err.to_string()));
+            Err(AppError::BadRequest(err.to_string()))
         }
-    };
-    stream_staged_file(&export.archive_path, &filename, "application/gzip").await
+    }
 }
 
 /// Validates a value for use inside an attachment filename.
@@ -48,45 +65,82 @@ pub(super) fn safe_filename_component(value: &str) -> String {
         .collect()
 }
 
-pub(super) async fn stream_staged_file(
-    path: &std::path::Path,
-    download_name: &str,
-    content_type: &'static str,
-) -> AppResult<Response> {
-    let metadata = tokio::fs::metadata(path).await?;
-    let file = tokio::fs::File::open(path).await?;
-    let cleanup_path = path.to_owned();
-    let stream = futures_util::stream::unfold(
-        (file, cleanup_path),
-        |(mut file, cleanup_path)| async move {
-            let mut buffer = vec![0u8; 64 * 1024];
-            match file.read(&mut buffer).await {
-                Ok(0) => {
-                    let _ = tokio::fs::remove_file(&cleanup_path).await;
-                    None
-                }
-                Ok(read) => {
-                    buffer.truncate(read);
-                    Some((
-                        Ok::<Bytes, io::Error>(Bytes::from(buffer)),
-                        (file, cleanup_path),
-                    ))
-                }
-                Err(error) => {
-                    let _ = tokio::fs::remove_file(&cleanup_path).await;
-                    Some((Err(error), (file, cleanup_path)))
-                }
+fn remove_staged_archive(path: TempPath) {
+    // Never replace an import result or a stream error with a cleanup error.
+    match path.close() {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => tracing::warn!(
+            diagnostic = crate::console::operations::failure_reason(&error.into()),
+            "temp file cleanup failed"
+        ),
+    }
+}
+
+async fn close_staged_archive(path: TempPath) {
+    if let Err(error) = tokio::task::spawn_blocking(move || remove_staged_archive(path)).await {
+        tracing::warn!(%error, "temp cleanup worker failed");
+    }
+}
+
+// Fields drop in declaration order on cancellation, including before the
+// first poll and after the last data frame without a separate EOF poll.
+struct Download<R> {
+    reader: R,
+    path: TempPath,
+    _protection: ExportGuard,
+}
+
+impl<R: io::Read + Send + 'static> Download<R> {
+    fn read_chunk(mut self) -> io::Result<Option<(Bytes, Self)>> {
+        let mut buffer = vec![0u8; 64 * 1024];
+        match self.reader.read(&mut buffer) {
+            Ok(read) if read > 0 => {
+                buffer.truncate(read);
+                Ok(Some((Bytes::from(buffer), self)))
             }
-        },
-    );
+            end => {
+                drop(self.reader);
+                remove_staged_archive(self.path);
+                end.map(|_| None)
+            }
+        }
+    }
+
+    fn into_body(self) -> Body {
+        // Keep the file and its cleanup together in the blocking task. A
+        // cancelled async read can otherwise outlive the owning body.
+        Body::from_stream(futures_util::stream::try_unfold(
+            self,
+            |download| async move {
+                tokio::task::spawn_blocking(move || download.read_chunk())
+                    .await
+                    .map_err(io::Error::other)?
+            },
+        ))
+    }
+}
+
+fn stream_staged_file(
+    protection: ExportGuard,
+    path: TempPath,
+    download_name: &str,
+) -> AppResult<Response> {
+    let download = Download {
+        reader: std::fs::File::open(&path)?,
+        path,
+        _protection: protection,
+    };
+    let metadata = download.reader.metadata()?;
     let disposition = format!(
         "attachment; filename=\"{}\"",
         download_name.replace('"', "")
     );
-    let mut response = Body::from_stream(stream).into_response();
-    response
-        .headers_mut()
-        .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    let mut response = download.into_body().into_response();
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/gzip"),
+    );
     response.headers_mut().insert(
         header::CONTENT_LENGTH,
         HeaderValue::from_str(&metadata.len().to_string())
@@ -98,6 +152,9 @@ pub(super) async fn stream_staged_file(
     );
     Ok(response)
 }
+
+#[cfg(test)]
+mod download_tests;
 
 pub(super) async fn import_account_form(
     State(state): State<Arc<AppState>>,
@@ -164,32 +221,22 @@ pub(super) async fn import_account(
     // staged upload or export archive while it is in flight.
     let _operation = crate::runtime::begin_temp_operation();
     // Reject over-budget uploads early without charging unverified forms.
-    rate_limit::ensure_under_limit(
-        &state.pool,
+    let limit = rate_limit::Limit::new(
         rate_limit::Scope::Post,
-        &user_actor(user.id),
+        user_actor(user.id),
         state.settings.moderation.posts_per_minute,
-        60,
     )
-    .await
-    .map_err(|err| AppError::RateLimited(err.to_string()))?;
+    .preflight(&state.pool)
+    .await?;
     let staged = stage_account_import(&state, &headers, multipart).await?;
     // Charge the shared posting budget only after the complete multipart form
     // passes CSRF validation (including duplicate fields). The atomic check
     // still arbitrates concurrent imports/posts; TempPath cleans up a loser.
-    rate_limit::check_and_record(
-        &state.pool,
-        rate_limit::Scope::Post,
-        &user_actor(user.id),
-        state.settings.moderation.posts_per_minute,
-        60,
-    )
-    .await
-    .map_err(|err| AppError::RateLimited(err.to_string()))?;
+    limit.check_and_record(&state.pool).await?;
     let report =
         portability::import_account(&state.pool, &state.paths, &state.settings, user.id, &staged)
             .await;
-    let _ = tokio::fs::remove_file(&staged).await;
+    close_staged_archive(staged).await;
     match report {
         Ok(report) => {
             let csrf = form_csrf(&state, &headers)
@@ -209,7 +256,7 @@ pub(super) async fn import_account(
                 .await?
                 .ok_or(AppError::Unauthorized)?;
             let body = format!(
-                r#"{}{}"#,
+                r"{}{}",
                 render::notice("error", &err.to_string()),
                 render_import_account_form(
                     &csrf,
@@ -231,7 +278,7 @@ pub(super) async fn stage_account_import(
     state: &AppState,
     headers: &HeaderMap,
     mut multipart: Multipart,
-) -> AppResult<tempfile::TempPath> {
+) -> AppResult<TempPath> {
     /// Smallest accepted `csrf` field; larger values are rejected so a
     /// malicious request cannot make the server buffer an arbitrary string.
     const MAX_CSRF_FIELD_BYTES: u64 = 4 * 1024;
@@ -239,13 +286,13 @@ pub(super) async fn stage_account_import(
     const MAX_IGNORED_FIELD_BYTES: u64 = 64 * 1024;
 
     let mut csrf: Option<String> = None;
-    let mut staged: Option<tempfile::TempPath> = None;
+    let mut staged = None;
     while let Some(mut field) = multipart
         .next_field()
         .await
         .map_err(|err| AppError::BadRequest(err.to_string()))?
     {
-        let name = field.name().map_or_default(ToOwned::to_owned);
+        let name = field.name().unwrap_or_default();
         if name == "csrf" {
             if csrf.is_some() {
                 return Err(AppError::Csrf);
@@ -257,28 +304,33 @@ pub(super) async fn stage_account_import(
             drain_limited_field(&mut field, MAX_IGNORED_FIELD_BYTES).await?;
             continue;
         }
-        let csrf_token = csrf.clone().ok_or(AppError::Forbidden)?;
-        validate_csrf(&state.pool, headers, &csrf_token).await?;
+        let csrf_token = csrf.as_deref().ok_or(AppError::Forbidden)?;
+        validate_csrf(&state.pool, headers, csrf_token).await?;
         if staged.is_some() {
             return Err(AppError::BadRequest(
                 "only one archive can be imported at a time".to_owned(),
             ));
         }
-        let path = tempfile::Builder::new()
-            .prefix(portability::IMPORT_TMP_PREFIX)
-            .suffix(".tar.gz")
-            .tempfile_in(&state.paths.tmp_dir)?
-            .into_temp_path();
+        let directory = state.paths.tmp_dir.clone();
+        let (file, path) = tokio::task::spawn_blocking(move || {
+            tempfile::Builder::new()
+                .prefix(portability::IMPORT_TMP_PREFIX)
+                .suffix(".tar.gz")
+                .tempfile_in(directory)
+        })
+        .await
+        .map_err(anyhow::Error::from)??
+        .into_parts();
         let written = write_multipart_field_to_file(
             field,
-            &path,
-            Some(state.settings.accounts.max_archive_upload_bytes),
+            file,
+            state.settings.accounts.max_archive_upload_bytes,
         )
         .await;
         match written {
-            Ok(_bytes) => staged = Some(path),
+            Ok(()) => staged = Some(path),
             Err(err) => {
-                let _ = tokio::fs::remove_file(&path).await;
+                close_staged_archive(path).await;
                 return Err(err);
             }
         }
@@ -286,28 +338,6 @@ pub(super) async fn stage_account_import(
     let token = csrf.as_deref().ok_or(AppError::Csrf)?;
     validate_csrf(&state.pool, headers, token).await?;
     staged.ok_or_else(|| AppError::BadRequest("choose a RustPost account archive".to_owned()))
-}
-
-/// Reads a text multipart field with a byte cap so an oversized field cannot
-/// force unbounded buffering.
-pub(super) async fn read_limited_text_field(
-    field: &mut axum::extract::multipart::Field<'_>,
-    max_bytes: u64,
-) -> AppResult<String> {
-    let mut bytes = Vec::new();
-    while let Some(chunk) = field
-        .chunk()
-        .await
-        .map_err(|err| AppError::BadRequest(err.to_string()))?
-    {
-        if u64::try_from(bytes.len() + chunk.len()).unwrap_or(u64::MAX) > max_bytes {
-            return Err(AppError::BadRequest(
-                "a multipart form field is too large".to_owned(),
-            ));
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    String::from_utf8(bytes).map_err(|_utf8| AppError::BadRequest("invalid form value".to_owned()))
 }
 
 /// Drains an ignored multipart field while enforcing a small cap.
@@ -321,12 +351,9 @@ pub(super) async fn drain_limited_field(
         .await
         .map_err(|err| AppError::BadRequest(err.to_string()))?
     {
-        read = read.saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
-        if read > max_bytes {
-            return Err(AppError::BadRequest(
-                "a multipart form field is too large".to_owned(),
-            ));
-        }
+        read = field_size_after_chunk(read, chunk.len(), max_bytes).ok_or_else(|| {
+            AppError::BadRequest("a multipart form field is too large".to_owned())
+        })?;
     }
     Ok(())
 }
@@ -351,189 +378,4 @@ pub(super) fn render_import_report(report: &portability::ImportReport, csrf: &st
             "Import another account archive"
         ),
     )
-}
-
-pub(super) async fn parse_profile_update(
-    state: &AppState,
-    headers: &HeaderMap,
-    user_id: i64,
-    multipart: Multipart,
-) -> AppResult<ParsedProfileUpdate> {
-    let mut form = ParsedProfileUpdate {
-        pending_uploads: media::PendingUploads::new(&state.pool, &state.paths),
-        csrf_token: String::new(),
-        display_name: String::new(),
-        bio: String::new(),
-        location: String::new(),
-        website: String::new(),
-        delete_profile_picture: false,
-        delete_banner: false,
-        nsfw_blur_enabled: false,
-        liked_posts_public: false,
-        follow_approval_required: false,
-        profile_picture_media_id: None,
-        banner_media_id: None,
-    };
-    let outcome = fill_profile_update_form(state, headers, user_id, multipart, &mut form).await;
-    if outcome.is_err() {
-        cleanup_profile_uploads(state, &form).await;
-    }
-    outcome.map(|()| form)
-}
-
-pub(super) async fn fill_profile_update_form(
-    state: &AppState,
-    headers: &HeaderMap,
-    user_id: i64,
-    mut multipart: Multipart,
-    form: &mut ParsedProfileUpdate,
-) -> AppResult<()> {
-    let mut csrf_seen = false;
-    while let Some(field) = multipart
-        .next_field()
-        .await
-        .map_err(|err| AppError::BadRequest(err.to_string()))?
-    {
-        let Some(name) = field.name().map(ToOwned::to_owned) else {
-            continue;
-        };
-        if name == "csrf" {
-            if csrf_seen {
-                return Err(AppError::Csrf);
-            }
-            csrf_seen = true;
-        }
-        match name.as_str() {
-            "csrf" | "display_name" | "bio" | "location" | "website" => {
-                fill_profile_text_field(form, &name, field).await?;
-                if name == "csrf" {
-                    validate_csrf(&state.pool, headers, &form.csrf_token).await?;
-                }
-            }
-            "nsfw_blur_enabled" => form.nsfw_blur_enabled = true,
-            "liked_posts_public" => form.liked_posts_public = true,
-            "follow_approval_required" => form.follow_approval_required = true,
-            "delete_profile_picture" => form.delete_profile_picture = true,
-            "delete_banner" => form.delete_banner = true,
-            "profile_picture" if field.file_name().is_some() => {
-                validate_csrf(&state.pool, headers, &form.csrf_token).await?;
-                fill_profile_picture_upload(state, user_id, form, field).await?;
-            }
-            "banner" if field.file_name().is_some() => {
-                validate_csrf(&state.pool, headers, &form.csrf_token).await?;
-                fill_banner_upload(state, user_id, form, field).await?;
-            }
-            _ => {}
-        }
-    }
-    Ok(())
-}
-
-/// Reads one of the plain text profile fields into the parsed form.
-pub(super) async fn fill_profile_text_field(
-    form: &mut ParsedProfileUpdate,
-    name: &str,
-    field: axum::extract::multipart::Field<'_>,
-) -> AppResult<()> {
-    let text = read_form_text(field).await?;
-    match name {
-        "csrf" => form.csrf_token = text,
-        "display_name" => form.display_name = text,
-        "bio" => form.bio = text,
-        "location" => form.location = text,
-        "website" => form.website = text,
-        _ => {}
-    }
-    Ok(())
-}
-
-pub(super) async fn fill_profile_picture_upload(
-    state: &AppState,
-    user_id: i64,
-    form: &mut ParsedProfileUpdate,
-    field: axum::extract::multipart::Field<'_>,
-) -> AppResult<()> {
-    if form.profile_picture_media_id.is_some() {
-        return Err(AppError::BadRequest(
-            "choose only one profile picture".to_owned(),
-        ));
-    }
-    if !state.settings.accounts.allow_profile_pictures {
-        return Err(AppError::Forbidden);
-    }
-    if field.file_name().is_none_or(|name| name.trim().is_empty()) {
-        return Ok(());
-    }
-    form.profile_picture_media_id = Some(
-        media::save_profile_picture_upload(
-            &state.pool,
-            &state.settings,
-            &state.paths,
-            &state.ffmpeg,
-            user_id,
-            field,
-        )
-        .await
-        .map_err(|err| {
-            tracing::warn!(error = %err, "profile picture upload rejected");
-            AppError::BadRequest(err.to_string())
-        })?,
-    );
-    if let Some(id) = form.profile_picture_media_id {
-        form.pending_uploads.track(id);
-    }
-    Ok(())
-}
-
-pub(super) async fn fill_banner_upload(
-    state: &AppState,
-    user_id: i64,
-    form: &mut ParsedProfileUpdate,
-    field: axum::extract::multipart::Field<'_>,
-) -> AppResult<()> {
-    if form.banner_media_id.is_some() {
-        return Err(AppError::BadRequest("choose only one banner".to_owned()));
-    }
-    if !state.settings.accounts.allow_profile_banners {
-        return Err(AppError::Forbidden);
-    }
-    if field.file_name().is_none_or(|name| name.trim().is_empty()) {
-        return Ok(());
-    }
-    form.banner_media_id = Some(
-        media::save_banner_upload(
-            &state.pool,
-            &state.settings,
-            &state.paths,
-            &state.ffmpeg,
-            user_id,
-            field,
-        )
-        .await
-        .map_err(|err| {
-            tracing::warn!(error = %err, "profile banner upload rejected");
-            AppError::BadRequest(err.to_string())
-        })?,
-    );
-    if let Some(id) = form.banner_media_id {
-        form.pending_uploads.track(id);
-    }
-    Ok(())
-}
-
-/// Deletes profile media that was uploaded for a settings save that did not
-/// complete, so rejected saves do not leave orphaned uploads behind.
-pub(super) async fn cleanup_profile_uploads(state: &AppState, form: &ParsedProfileUpdate) {
-    for media_id in [form.profile_picture_media_id, form.banner_media_id]
-        .into_iter()
-        .flatten()
-    {
-        if let Err(error) = media::delete_media(&state.pool, &state.paths, media_id).await {
-            tracing::warn!(
-                media_id,
-                error = %error,
-                "failed to clean up media uploaded for a rejected settings save"
-            );
-        }
-    }
 }

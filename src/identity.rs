@@ -274,13 +274,13 @@ pub async fn historical_username_holders(
     let normalized_username = normalized_username.to_owned();
     pool.call(move |conn| {
         let mut stmt = conn.prepare(
-            r#"
+            r"
             SELECT u.id, u.username, u.display_name, h.changed_at
             FROM username_history h
             JOIN users u ON u.id = h.user_id
             WHERE h.normalized_username = ? AND u.is_deleted = 0
             ORDER BY h.changed_at DESC
-            "#,
+            ",
         )?;
         let rows = stmt
             .query_map([normalized_username], |row| {

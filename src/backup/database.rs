@@ -129,6 +129,14 @@ pub(super) fn rewrite_restored_media_paths(
         )?;
         rewritten += 1;
     }
+    // Cleanup authority belongs to the runtime that recorded it. Discard
+    // archived intents and fence off unbound journals left at the destination.
+    // This is the staged database, including during a verification rehearsal.
+    tx.execute("DELETE FROM pending_media_cleanup", [])?;
+    tx.execute(
+        "INSERT OR REPLACE INTO instance_settings(key,value) VALUES('media_cleanup_restored','1')",
+        [],
+    )?;
     tx.commit()?;
     if rewritten > 0 {
         tracing::info!(
@@ -225,4 +233,130 @@ pub(super) fn validate_snapshot_media_entries(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Build a format-1 package directly: create_backup normalizes older
+    // schemas in its snapshot, which would skip the v5 restore path.
+    fn cleanup_archive(paths: &RuntimePaths, version: i64) -> anyhow::Result<PathBuf> {
+        let database = paths.tmp_dir.join("snapshot.sqlite3");
+        let conn = Connection::open(&database)?;
+        if version == 5 {
+            conn.execute_batch(include_str!("../../tests/fixtures/schema-v4.sql"))?;
+            conn.execute_batch(include_str!("../db/schema/release-v5.sql"))?;
+            conn.execute("UPDATE schema_migrations SET version=5", [])?;
+        } else {
+            conn.execute_batch(include_str!("../db/schema/baseline.sql"))?;
+            conn.execute(
+                "INSERT INTO pending_media_cleanup(path,fingerprint) VALUES(?1,'foreign')",
+                [paths.uploads_images.join("extra.webp").to_str()],
+            )?;
+        }
+        conn.execute(
+            "INSERT INTO media(original_filename,stored_path,public_path,mime_type,media_kind,byte_len)
+             VALUES('keep.webp','/old/uploads/images/keep.webp','/uploads/images/keep.webp','image/webp','image',5)",
+            [],
+        )?;
+        drop(conn);
+        let archive = paths.tmp_dir.join("disposable.tar");
+        let mut tar = Builder::new(File::create(&archive)?);
+        let dirs = required_archive_dirs(false)
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<BTreeSet<_>>();
+        for dir in &dirs {
+            create::append_bytes(&mut tar, dir, &[], 0o700, EntryType::Directory)?;
+        }
+        let mut files = vec![
+            create::archive_file(database, "db/rustpost.sqlite3", "database", 0o600)?,
+            create::archive_file(
+                paths.settings_path.clone(),
+                "settings.toml",
+                "settings",
+                0o600,
+            )?,
+        ];
+        for name in ["keep.webp", "extra.webp"] {
+            let path = paths.tmp_dir.join(name);
+            fs::write(&path, b"bytes")?;
+            files.push(create::archive_file(
+                path,
+                &format!("uploads/images/{name}"),
+                "media",
+                0o600,
+            )?);
+        }
+        for file in &mut files {
+            create::append_file(&mut tar, file)?;
+        }
+        let manifest = create::build_manifest(Some(version), false, &dirs, &files);
+        create::append_bytes(
+            &mut tar,
+            MANIFEST_PATH,
+            toml::to_string(&manifest)?.as_bytes(),
+            0o600,
+            EntryType::Regular,
+        )?;
+        tar.finish()?;
+        Ok(archive)
+    }
+
+    #[tokio::test]
+    async fn restore_revokes_archived_cleanup_and_pre_restore_journals() -> anyhow::Result<()> {
+        for version in [5, db::CURRENT_SCHEMA_VERSION] {
+            let dir = tempfile::tempdir()?;
+            let paths = RuntimePaths::from_data_dir(dir.path().join("data"));
+            paths.ensure()?;
+            let mut settings = Settings::default();
+            settings.storage.min_free_bytes = 0;
+            fs::write(&paths.settings_path, toml::to_string(&settings)?)?;
+            let archive = cleanup_archive(&paths, version)?;
+            let live = paths.uploads_images.join("keep.webp");
+            let extra = paths.uploads_images.join("extra.webp");
+            fs::create_dir_all(paths.media_deletion_state_dir())?;
+            let journals = [
+                paths
+                    .media_deletion_state_dir()
+                    .join("pending-media-deletion-42-durable.journal"),
+                paths
+                    .tmp_dir
+                    .join("pending-media-deletion-42-legacy.journal"),
+            ];
+            for journal in &journals {
+                fs::write(
+                    journal,
+                    format!("42\n{}\n{}\n", live.display(), extra.display()),
+                )?;
+            }
+            let report = verify_backup(&paths, &archive, false)?;
+            assert_eq!(report.schema_version, db::CURRENT_SCHEMA_VERSION);
+            assert!(!paths.database_path.exists());
+            restore_backup(&paths, &archive, false)?;
+            let pool = db::connect(&paths.database_path).await?;
+            pool.call(|conn| {
+                db::validate_schema(conn)?;
+                assert_eq!(
+                    conn.query_row("SELECT COUNT(*) FROM pending_media_cleanup", [], |r| r
+                        .get::<_, i64>(0))?,
+                    0
+                );
+                Ok(())
+            })
+            .await?;
+            assert_eq!(
+                crate::account::recover_pending_media_deletions(&pool, &paths).await?,
+                0
+            );
+            // Even an unreferenced archive member is outside the old
+            // runtime's authority, irrespective of its name or owner id.
+            for file in [live, extra] {
+                assert_eq!(fs::read(file)?, b"bytes");
+            }
+            assert!(journals.iter().all(|path| path.is_file()));
+        }
+        Ok(())
+    }
 }

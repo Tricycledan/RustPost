@@ -25,7 +25,11 @@ RustPost uses SQLite and server-rendered HTML, CSS, and JavaScript. There is no 
 
 | Area | Main files |
 | --- | --- |
-| CLI and runtime paths | `src/cli.rs`, `src/runtime.rs` |
+| CLI and administrator prompts | `src/cli.rs`, `src/terminal/prompts.rs` |
+| Storage paths and runtime coordination | `src/config/paths.rs`, `src/runtime.rs` |
+| Startup, listeners, workers and shutdown | `src/server/runtime.rs`, `src/server/runtime/` |
+| Service status and HTTP readiness | `src/server/status.rs`, `src/server/health.rs` |
+| Application errors and HTTP responses | `src/error.rs`, `src/error/http.rs` |
 | HTTP routes | `src/server.rs`, `src/server/` |
 | Settings and editor fields | `src/config.rs`, `src/config/admin_fields.rs` |
 | Database and migrations | `src/db/` |
@@ -41,11 +45,11 @@ Use a disposable data directory for development. Never point a demo or smoke tes
 
 ## Checks
 
-Run these from the repository root using the pinned toolchain:
+Run these from the repository root using the pinned toolchain.
 
 ```sh
 cargo fmt --all --check
-cargo clippy --locked --workspace --all-targets --all-features -- -D warnings -D clippy::all -D clippy::pedantic -D clippy::nursery -D clippy::cargo
+cargo clippy --locked --workspace --all-targets --all-features
 cargo test --locked --workspace --all-features
 cargo build --locked --release --bin rustpost-cli
 ```
@@ -64,9 +68,11 @@ cargo doc --locked --workspace --all-features --no-deps
 Remove-Item Env:RUSTDOCFLAGS
 ```
 
+[Cargo.toml](../Cargo.toml) sets the same rustc and Clippy errors for local and CI builds. [rustfmt.toml](../rustfmt.toml) pins the 2024 style. The [lint inventory](clippy-inventory.md) explains the rule selection, remaining test exception and formatting coverage.
+
 Review `cargo audit --file Cargo.lock` separately (requires `cargo-audit`). Advisory review is not evidence of functional correctness, and passing CI is not a clean dependency-audit claim. See [dependency notes](deployment.md#security-and-dependency-review).
 
-Current CI runs formatting, strict Clippy, and rustdoc, then native CLI builds/tests on Linux x86_64, Linux ARM64, Intel Mac, Apple silicon Mac, and Windows x86_64. Current tests include terminal/CLI and CSRF route regressions; older compiler-upgrade records refer to application and Playwright suites that are no longer present. Use the current workflow and `Cargo.toml`, not historical test counts, to identify the active checks.
+[CI](../.github/workflows/ci.yml) runs formatting, strict Clippy and rustdoc on Linux x86_64. The native Windows job also runs Clippy for Windows-specific code. Native CLI builds and tests cover Linux x86_64, Linux ARM64, Intel Mac, Apple silicon Mac and Windows x86_64. The current suites include terminal, CLI and CSRF route regressions.
 
 ### Documentation checks
 
@@ -98,6 +104,6 @@ The container workflow builds Linux amd64/arm64 images from a source tag and pub
 
 Update `rust-toolchain.toml`, `Cargo.toml`'s supported-version requirement when appropriate, workflow pins, and Dockerfile compiler selection together. Resolve dependencies deliberately, retain `Cargo.lock`, and pass the checks on the intended platforms before using a new build for release. Do not rewrite published migration history.
 
-Arti/Tor dependencies are pinned to 0.48.0. A [small upstream compatibility backport](../vendor/tor-dirmgr/RUSTPOST-PATCH.md) lets RustPost and Arti share the patched SQLite bundled by `rusqlite` 0.41.1. `cargo tree --locked -i libsqlite3-sys` should show one resolved SQLite sys crate. Re-evaluate upstream advisories when updating the Tor stack.
+Arti 0.49 supports the same bundled SQLite as RustPost, so no directory-manager override is needed. `cargo tree --locked -i libsqlite3-sys` should show one resolved SQLite sys crate. Re-evaluate upstream advisories when updating the Tor stack.
 
 For provenance of the earlier compiler migration, read [Compiler upgrade history](rust-1.99-upgrade.md). That historical report is not the current build checklist.

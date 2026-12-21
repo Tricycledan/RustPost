@@ -1,4 +1,5 @@
 use std::fmt::Write as _;
+use std::io::Write as _;
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 
@@ -7,6 +8,7 @@ use anyhow::Error;
 use crate::{config, ffmpeg, runtime, tor};
 
 pub(crate) mod input;
+pub(crate) mod prompts;
 pub(crate) mod session;
 
 const RULE: &str = "------------------------------------------------------------";
@@ -410,7 +412,7 @@ fn tor_status_value(settings: &config::Settings, tor_status: &tor::TorStatus) ->
 }
 
 fn ffmpeg_status_value(ffmpeg: &ffmpeg::FfmpegStatus) -> String {
-    if ffmpeg.available {
+    if ffmpeg.available && ffmpeg.error.is_none() {
         status_value(Status::Ok, &ffmpeg.summary())
     } else {
         status_value(Status::Warn, &ffmpeg.summary())
@@ -568,4 +570,23 @@ pub fn ascii_text(value: &str) -> String {
         }
     }
     out
+}
+
+pub(crate) fn stdout_line(args: std::fmt::Arguments<'_>) -> anyhow::Result<()> {
+    let mut stdout = std::io::stdout().lock();
+    stdout.write_fmt(args)?;
+    stdout.write_all(b"\n")?;
+    Ok(())
+}
+
+pub(crate) fn stdout_raw(args: std::fmt::Arguments<'_>) -> anyhow::Result<()> {
+    let mut stdout = std::io::stdout().lock();
+    stdout.write_fmt(args)?;
+    stdout.flush()?;
+    Ok(())
+}
+
+pub(crate) fn stderr_raw(args: std::fmt::Arguments<'_>) {
+    let mut stderr = std::io::stderr().lock();
+    let _write_result = stderr.write_fmt(args);
 }

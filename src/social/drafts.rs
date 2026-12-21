@@ -1,6 +1,7 @@
 //! Private, revision-checked drafts and atomic scheduled publication.
 
 use super::*;
+use crate::rate_limit::{CheckFailure, Limit, LimitExceeded, Scope};
 
 #[derive(Debug, Clone, Default)]
 pub struct DraftInput {
@@ -65,6 +66,8 @@ pub async fn save(
     {
         return Ok(id);
     }
+    let actions = settings.posts.actions();
+    actions.check_reply(input.parent_post_id)?;
     anyhow::ensure!(
         input.text.chars().count() <= settings.posts.max_text_chars,
         "post text is too long"
@@ -78,7 +81,7 @@ pub async fn save(
         "poll choices are too long"
     );
     if let Some(at) = input.scheduled_at {
-        let poll = polls::PollSpec::parse(
+        let poll_spec = polls::PollSpec::parse(
             &input.poll_options,
             input.poll_multiple,
             input.poll_closes_at,
@@ -93,7 +96,7 @@ pub async fn save(
             settings.posts.max_text_chars,
             input.media_ids.len(),
         )?;
-        if let Some(close) = poll.and_then(|p| p.closes_at) {
+        if let Some(close) = poll_spec.and_then(|p| p.closes_at) {
             anyhow::ensure!(close > at, "poll must close after publication");
         }
     }
@@ -102,6 +105,14 @@ pub async fn save(
         let tx=conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let active:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND is_deleted=0 AND is_suspended=0 AND deletion_requested_at IS NULL AND must_change_password=0)",[user_id],|r|r.get(0))?;
         anyhow::ensure!(active,"account cannot save posts");
+        // Omitting the hidden parent must not turn a disabled reply into a root post.
+        if let Some(id) = input.id && !actions.allows(PostAction::Reply) {
+            let parent = tx.query_row(
+                "SELECT parent_post_id FROM drafts WHERE id=? AND user_id=?",
+                params![id,user_id], |row| row.get::<_,Option<i64>>(0)
+            ).optional()?.flatten();
+            actions.check_reply(parent)?;
+        }
         if let Some(parent)=input.parent_post_id {ensure_post_interaction_accessible_tx(&tx,user_id,parent)?;}
         let (images,videos)=posting::media_kind_counts_tx(&tx,Some(user_id),&input.media_ids)?;
         anyhow::ensure!(images<=settings.posts.max_images_per_post && videos<=settings.posts.max_videos_per_post,"too many attachments of this type");
@@ -206,10 +217,25 @@ pub async fn publish(
         let mut statement=tx.prepare("SELECT media_id FROM draft_media WHERE draft_id=? ORDER BY position")?;
         let media_ids=statement.query_map([id],|r|r.get(0))?.collect::<Result<Vec<_>,_>>()?;
         drop(statement);
+        let (scope, budget) = if parent_post_id.is_some() {
+            (Scope::Reply, settings.moderation.replies_per_minute)
+        } else {
+            (Scope::Post, settings.moderation.posts_per_minute)
+        };
         tx.execute_batch("SAVEPOINT scheduled_publication")?;
         let result=(|| {
-            let poll=polls::PollSpec::parse(&options,multiple,closes)?;
-            let input=posting::PostInput {user_id:Some(user_id),youtube_embeds:crate::youtube::embeds_for_text(&text),text,parent_post_id,media_ids,poll,request:None,rate:Some(crate::rate_limit::Limit{scope:if parent_post_id.is_some(){crate::rate_limit::Scope::Reply}else{crate::rate_limit::Scope::Post},actor:format!("user:{user_id}"),max_events:if parent_post_id.is_some(){settings.moderation.replies_per_minute}else{settings.moderation.posts_per_minute},window_secs:60})};
+            settings.posts.actions().check_reply(parent_post_id)?;
+            let poll_spec=polls::PollSpec::parse(&options,multiple,closes)?;
+            let input = posting::PostInput {
+                user_id: Some(user_id),
+                youtube_embeds: crate::youtube::embeds_for_text(&text),
+                text,
+                parent_post_id,
+                media_ids,
+                poll: poll_spec,
+                request: None,
+                rate: Some(Limit::new(scope, format!("user:{user_id}"), budget)),
+            };
             posting::insert_post_tx(&tx,&settings,&input)
         })();
         match result {
@@ -220,12 +246,20 @@ pub async fn publish(
                 tx.commit()?; Ok(Some(post_id))
             }
             Err(error)=>{
+                // A failed store check leaves the schedule intact for a later pass.
+                if error.is::<CheckFailure>() {
+                    return Err(error);
+                }
                 tx.execute_batch("ROLLBACK TO scheduled_publication; RELEASE scheduled_publication")?;
-                if error.is::<crate::rate_limit::LimitExceeded>() {
-                    tx.execute("UPDATE drafts SET scheduled_at=unixepoch()+60,revision=revision+1,error='Waiting for the posting rate limit.' WHERE id=?",[id])?;
+                if error.is::<LimitExceeded>() {
+                    tx.execute("UPDATE drafts SET scheduled_at=unixepoch()+?,revision=revision+1,error='Waiting for the posting rate limit.' WHERE id=?",params![scope.window_secs(),id])?;
                     tx.commit()?;return Err(error)
                 }
-                tx.execute("UPDATE drafts SET status='failed',revision=revision+1,error='Publication failed. Check account status, attachment limits, reply target and poll close time.',updated_at=CURRENT_TIMESTAMP WHERE id=?",[id])?;
+                let message = error.downcast_ref::<DisabledAction>().map_or(
+                    "Publication failed. Check account status, attachment limits, reply target and poll close time.",
+                    |disabled| disabled.0
+                );
+                tx.execute("UPDATE drafts SET status='failed',revision=revision+1,error=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",params![message,id])?;
                 tx.commit()?; Err(error)
             }
         }

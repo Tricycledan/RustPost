@@ -12,7 +12,7 @@ The four file-only fields are `media.ffmpeg_path`, `tor.data_dir`, `backup.backu
 
 ## Sources and timing
 
-`src/config.rs` defines the model, defaults, validation, and generated commented TOML. `src/config/admin_fields.rs` defines editor fields. Actual runtime consumers determine behavior: some older generated/editor help text still describes proxy trust as unused or a manually supplied onion display address as accepted. **Current code uses trusted proxies and rejects a non-empty onion display address**; the corrected behavior is documented here and in [Deployment](deployment.md#https-and-proxy-settings).
+`src/config.rs` defines the model, defaults, validation, and generated commented TOML. `src/config/admin_fields.rs` defines editor fields. See [Deployment](deployment.md#https-and-proxy-settings) for proxy and onion request handling. Existing settings files keep their original comments when you update values.
 
 The CLI's `--config` selects a settings file; `--data-dir` selects storage. Neither overrides individual settings. There are no per-setting environment overrides. `RUST_LOG` selects tracing filters at startup. Debug builds also recognize `RUSTPOST_E2E_CAPTCHA_ANSWER` for controlled test fixtures; it is not an operator setting or release-mode CAPTCHA bypass.
 
@@ -39,9 +39,9 @@ All entries below live in `settings.toml` under their canonical section/key. Non
 | `site.name` | `String` | `"RustPost"` | Yes | compression, server, db | Restart required; Shown in page titles, the header, and the footer. Empty hides the display name. |
 | `server.host` | `String` | `"127.0.0.1"` | No | cli | Restart required; IP address to listen on. A restart can disconnect this console. |
 | `server.port` | `u16` | `8080` | No | tor, cli | Restart required; TCP port, 0–65535. Port 0 asks the OS to choose a port. Restart required. |
-| `server.public_url` | `String` | `""` | No | terminal startup/status dashboard only; generated links remain relative | Restart required; Optional HTTP(S) URL shown in the startup dashboard. RustPost currently generates relative links regardless of this value. |
-| `server.cookie_secure` | `bool` | `false` | No | server | Restart required; Enable only when visitors always use HTTPS. |
-| `server.trusted_proxy_cidrs` | `Vec<String>` | `["127.0.0.1/32", "::1/128"]` | No | request provenance and client-IP resolution | Restart required; One IP/CIDR per line. Only listed direct peers can supply forwarded scheme and client-IP metadata; see the deployment guide. |
+| `server.public_url` | `String` | `""` | No | terminal display only | Restart required. Leave blank or enter an HTTP(S) URL without credentials. Site links remain relative. |
+| `server.cookie_secure` | `bool` | `false` | No | origin and session cookie checks | Restart required. Selects HTTPS and Secure cookies when a trusted scheme is absent. Onion requests use HTTP. |
+| `server.trusted_proxy_cidrs` | `Vec<String>` | `["127.0.0.1/32", "::1/128"]` | No | request provenance and client IP | Restart required. One proxy IP or CIDR per line. Only a listed direct peer can supply `X-Forwarded-Proto` and `X-Forwarded-For`. Onion requests ignore both headers. |
 | `accounts.registration_enabled` | `bool` | `true` | No | server | Restart required; Allow this feature. |
 | `accounts.registration_captcha_enabled` | `bool` | `false` | Yes | server | Restart required; Allow this feature. |
 | `accounts.anonymous_mode_enabled` | `bool` | `false` | No | social, server | Restart required; Allow this feature. |
@@ -61,10 +61,10 @@ All entries below live in `settings.toml` under their canonical section/key. Non
 | `posts.max_images_per_post` | `usize` | `4` | No | social, server | Restart required; Attachments per post. |
 | `posts.max_videos_per_post` | `usize` | `1` | No | social, server | Restart required; Attachments per post. |
 | `posts.max_media_per_post` | `usize` | `4` | No | social, server | Restart required; Attachments per post. |
-| `posts.allow_reposts` | `bool` | `true` | No | posts runtime | Restart required; Allow this feature. |
-| `posts.allow_replies` | `bool` | `true` | No | posts runtime | Restart required; Allow this feature. |
-| `posts.allow_likes` | `bool` | `true` | No | posts runtime | Restart required; Allow this feature. |
-| `posts.allow_bookmarks` | `bool` | `true` | No | posts runtime | Restart required; Allow this feature. |
+| `posts.allow_reposts` | `bool` | `true` | No | posts runtime | Allow new reposts and quote posts. Existing reposts can still be removed. Changes apply after restart. |
+| `posts.allow_replies` | `bool` | `true` | No | posts runtime | Allow replies, including drafts and scheduled publication. Existing replies stay readable. Changes apply after restart. |
+| `posts.allow_likes` | `bool` | `true` | No | posts runtime | Allow new likes. Existing likes can still be removed. Changes apply after restart. |
+| `posts.allow_bookmarks` | `bool` | `true` | No | posts runtime | Allow new bookmarks. Existing bookmarks can still be removed. Changes apply after restart. |
 | `posts.allow_hashtags` | `bool` | `true` | No | Reserved; hashtag extraction is unconditional | Restart required; Reserved: hashtag extraction currently operates regardless of this flag. |
 | `posts.allow_mentions` | `bool` | `true` | No | social | Restart required; Allow this feature. |
 | `storage.min_free_bytes` | `u64` | `536870912` | Yes | storage, upload, backup | Restart required; Free-space admission target in bytes, not a capacity reservation or guaranteed floor. Concurrent work can consume the same headroom. 0 disables probe. |
@@ -77,19 +77,19 @@ All entries below live in `settings.toml` under their canonical section/key. Non
 | `media.nsfw_blur_enabled` | `bool` | `true` | Yes | portability, auth, server | Immediate; Blur flagged media unless a user disables their own blur setting. |
 | `media.max_image_size` | `u64` | `52428800` | No | server | Restart required; MiB per image (1 MiB = 1,048,576 bytes). Decimal values are accepted. |
 | `media.max_video_size` | `u64` | `157286400` | No | media, server | Restart required; MiB per video (1 MiB = 1,048,576 bytes). Decimal values are accepted. |
-| `media.generate_video_thumbnails` | `bool` | `true` | No | media runtime | Restart required; Use FFmpeg to extract video previews. |
+| `media.generate_video_thumbnails` | `bool` | `true` | No | Reserved; no video poster generation | Kept for settings compatibility. Changing this flag has no effect. |
 | `media.allowed_image_mime_types` | `Vec<String>` | `["image/jpeg", "image/png", "image/gif", "image/webp"]` | No | portability | Restart required; One MIME type per line, for example image/jpeg. Empty disables image uploads. |
 | `media.allowed_video_mime_types` | `Vec<String>` | `["video/mp4", "video/webm", "video/quicktime"]` | No | portability | Restart required; One MIME type per line, for example video/mp4. Empty disables video uploads. |
 | `media.webp_quality` | `u8` | `82` | No | ffmpeg | Restart required; Image quality, 0–100. Higher values produce larger files. |
 | `media.vp9_crf` | `u8` | `32` | No | ffmpeg | Restart required; VP9 constant quality, 0–63. Lower values produce larger files. |
 | `media.vp9_deadline` | `String` | `"good"` | No | ffmpeg | Restart required; Best prioritizes quality; good balances speed; realtime prioritizes speed. |
-| `tor.enabled` | `bool` | `false` | No | server, backup, tor, cli | Restart required; Start the embedded Arti onion service on restart. |
-| `tor.tor_only` | `bool` | `false` | No | tor, cli | Restart required; Disable the public HTTP listener. Requires the onion service; ensure onion access before restarting. |
+| `tor.enabled` | `bool` | `false` | No | server, backup, tor, cli | Restart required. Start Arti in the background when serving HTTP. A bootstrap failure leaves the public HTTP listener available in dual mode. |
+| `tor.tor_only` | `bool` | `false` | No | tor, cli | Restart required. Disable the public HTTP listener. Requires `tor.enabled` and successful Arti startup. |
 | `tor.data_dir` | `String` | `"tor"` | No | runtime, backup, cli | Private-key storage relocation needs a filesystem migration; changing it alone can lose onion identity. |
-| `tor.onion_service_name` | `String` | `"microblog"` | No | tor | Restart required; Validated local name. Changing it selects a different onion identity on restart; it does not migrate keys. |
-| `tor.display_onion_address` | `String` | `""` | Yes | tor runtime | Restart required; Must remain blank by validation. The running Arti service supplies the displayed address. |
-| `tor.bootstrap_timeout_secs` | `u64` | `120` | No | tor | Restart required; Seconds allowed for Arti bootstrap. |
-| `tor.max_concurrent_streams` | `usize` | `512` | No | tor | Restart required; Positive bound used for Arti streams per circuit and global forwarding concurrency; must fit the runtime limit. |
+| `tor.onion_service_name` | `String` | `"microblog"` | No | tor | Restart required. Changing this local Arti nickname selects a different identity. Existing keys stay in place. |
+| `tor.display_onion_address` | `String` | `""` | Yes | compatibility validation | Read-only in the editor. Must remain blank. The running Arti service supplies the displayed address. |
+| `tor.bootstrap_timeout_secs` | `u64` | `120` | No | tor | Restart required. Arti bootstrap timeout in either mode, from 1 to 3600 seconds. |
+| `tor.max_concurrent_streams` | `usize` | `512` | No | tor | Restart required. Positive limit for streams per circuit and all concurrent forwarding tasks. Must fit both the 32-bit Arti limit and the runtime limit. |
 | `tor.include_tor_keys_in_backups_by_default` | `bool` | `false` | No | config validation forbids true; manual backups use explicit consent | Must remain false by validation; manual private-key inclusion requires explicit consent. |
 | `moderation.posts_per_minute` | `i64` | `5` | No | server | Restart required; Posts per account per minute; values of 0 or less block posting. |
 | `moderation.replies_per_minute` | `i64` | `10` | No | server | Restart required; Replies per account per minute; values of 0 or less block replies. |
@@ -102,8 +102,8 @@ All entries below live in `settings.toml` under their canonical section/key. Non
 | `backup.backup_dir` | `String` | `"backups"` | Yes | runtime paths + backup scheduler/restore | Backup storage relocation needs a filesystem migration; startup paths are immutable. |
 | `backup.automatic_enabled` | `bool` | `false` | Yes | server, backup | Live / next scheduler check; Run automatic backups using the configured interval. |
 | `backup.automatic_interval_minutes` | `u64` | `1440` | Yes | server, backup | Live / next scheduler check; Minutes between backups; minimum 1. Scheduler checks once per minute. |
-| `backup.retention_keep_last` | `usize` | `10` | Yes | server, backup | Live / next scheduler check; Keep the newest 1–10000 automatic backups. Manual backups are unaffected. |
-| `backup.retention_max_age_days` | `u64` | `30` | Yes | server, backup | Live / next scheduler check; Days, 0–3650. Set 0 to disable age-based pruning. |
+| `backup.retention_keep_last` | `usize` | `10` | Yes | server, backup | After each automatic backup, protect the newest copies regardless of age. Choose a minimum of 1–10000. |
+| `backup.retention_max_age_days` | `u64` | `30` | Yes | server, backup | After each automatic backup, prune only additional copies older than the chosen age (1–3650 days). Set 0 to keep all copies and monitor disk usage. |
 | `backup.automatic_include_tor_keys` | `bool` | `false` | Yes | server, backup | Live / next scheduler check; Sensitive: backups will contain private onion identity keys. Protect backup files. |
 
 ## Other persisted site options

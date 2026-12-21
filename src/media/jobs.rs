@@ -4,7 +4,7 @@ use super::*;
 
 pub const QUEUE_LIMIT: i64 = 128;
 
-pub(super) fn conversion_requested(
+pub(crate) const fn conversion_requested(
     settings: &Settings,
     ffmpeg: &FfmpegStatus,
     kind: MediaKind,
@@ -13,6 +13,7 @@ pub(super) fn conversion_requested(
         && match kind {
             MediaKind::Image => settings.media.convert_images_to_webp && ffmpeg.supports_webp,
             MediaKind::Video => settings.media.convert_videos_to_webm && ffmpeg.supports_vp9,
+            MediaKind::Markdown => false,
         }
 }
 
@@ -35,13 +36,27 @@ pub async fn recover(pool: &SqlitePool) -> anyhow::Result<()> {
     }).await
 }
 
-pub async fn retry(pool: &SqlitePool, user_id: i64, id: i64) -> anyhow::Result<()> {
+pub async fn retry(
+    pool: &SqlitePool,
+    settings: &Settings,
+    ffmpeg: &FfmpegStatus,
+    user_id: i64,
+    id: i64,
+) -> anyhow::Result<()> {
+    let images = conversion_requested(settings, ffmpeg, MediaKind::Image);
+    let videos = conversion_requested(settings, ffmpeg, MediaKind::Video);
     pool.call(move |conn| {
         let tx=conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let count:i64=tx.query_row("SELECT COUNT(*) FROM media_work WHERE status IN ('queued','running')",[],|r|r.get(0))?;
         anyhow::ensure!(count<QUEUE_LIMIT,"media queue is full; try later");
-        let changed=tx.execute("UPDATE media_work SET status='queued',run_after=0,error='',lease_token='' WHERE media_id=(SELECT COALESCE(canonical_media_id,id) FROM media WHERE id=? AND owner_user_id=?) AND status='failed' AND attempts<9",params![id,user_id])?;
-        anyhow::ensure!(changed==1,"this media cannot be retried or its retry limit was reached");
+        let changed = tx.execute(
+            "UPDATE media_work SET status='queued',run_after=0,error='',lease_token=''
+             WHERE media_id=(SELECT COALESCE(canonical_media_id,id) FROM media
+                 WHERE id=? AND owner_user_id=? AND ((media_kind='image' AND ?) OR (media_kind='video' AND ?)))
+             AND status='failed' AND attempts<9",
+            params![id, user_id, images, videos],
+        )?;
+        anyhow::ensure!(changed == 1, "conversion is unavailable for this upload or its retry limit was reached");
         tx.execute("UPDATE media SET conversion_state='queued' WHERE COALESCE(canonical_media_id,id)=(SELECT COALESCE(canonical_media_id,id) FROM media WHERE id=?)",[id])?;
         tx.execute("UPDATE media_jobs SET status='queued',finished_at=NULL WHERE media_id=(SELECT COALESCE(canonical_media_id,id) FROM media WHERE id=?)",[id])?;
         tx.commit()?; Ok(())
@@ -66,6 +81,8 @@ pub async fn process_next(
         Ok(Some(Work{id,token,original:PathBuf::from(path),mime,kind:if kind=="image"{MediaKind::Image}else{MediaKind::Video}}))
     }).await?;
     let Some(work) = work else { return Ok(false) };
+    #[cfg(test)]
+    handoff::pause().await;
     let id = work.id;
     let token = work.token.clone();
     if let Err(error) = process_claimed(pool, settings, paths, ffmpeg, work).await {
@@ -96,28 +113,19 @@ async fn process_claimed(
         "unsafe conversion source"
     );
     delete::validate_media_deletion_path(paths, &work.original).await?;
-    crate::storage_limits::check_available(
-        pool,
-        settings,
-        paths,
-        if work.kind == MediaKind::Image {
+    if conversion_requested(settings, ffmpeg, work.kind) {
+        let limit = if work.kind == MediaKind::Image {
             settings.media.max_image_size
         } else {
             settings.media.max_video_size
-        },
-    )
-    .await?;
-    let basename = work
-        .original
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .ok_or_else(|| anyhow::anyhow!("invalid conversion source"))?;
+        };
+        crate::storage_limits::check_available(pool, settings, paths, limit).await?;
+    }
     let mut stored = convert_or_original(
         settings,
         paths,
         ffmpeg,
         &work.original,
-        basename,
         work.kind,
         &work.mime,
     )
@@ -156,7 +164,7 @@ async fn publication_lease(paths: &RuntimePaths) -> anyhow::Result<crate::runtim
         match crate::runtime::snapshot_lease(paths, false) {
             Ok(lease) => return Ok(lease),
             Err(_) if crate::backup::operation_in_progress(paths) => {
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             }
             Err(error) => return Err(error),
         }

@@ -213,7 +213,7 @@ pub async fn mention_suggestions(
     pool.call(move |conn| {
         if let Some(viewer_id) = viewer_id {
             let mut stmt = conn.prepare(
-                r#"
+                r"
                 SELECT username, display_name
                 FROM users u
                 WHERE u.is_deleted = 0
@@ -227,7 +227,7 @@ pub async fn mention_suggestions(
                   )
                 ORDER BY u.normalized_username, u.id
                 LIMIT ?
-                "#,
+                ",
             )?;
             let rows = stmt
                 .query_map(
@@ -243,7 +243,7 @@ pub async fn mention_suggestions(
             Ok(rows)
         } else {
             let mut stmt = conn.prepare(
-                r#"
+                r"
                 SELECT username, display_name
                 FROM users u
                 WHERE u.is_deleted = 0
@@ -251,7 +251,7 @@ pub async fn mention_suggestions(
                   AND u.normalized_username LIKE ? ESCAPE '\'
                 ORDER BY u.normalized_username, u.id
                 LIMIT ?
-                "#,
+                ",
             )?;
             let rows = stmt
                 .query_map(params![username_query, limit], |row| {
@@ -342,7 +342,7 @@ async fn search_users(
         let display_query = format!("%{user_query}%");
         let viewer_id = viewer_id.unwrap_or(-1);
         let mut stmt = conn.prepare(
-            r#"
+            r"
                 SELECT u.id, u.username, u.display_name, u.bio,
                   COALESCE(pic.thumbnail_public_path, pic.public_path),
                   EXISTS(SELECT 1 FROM follows WHERE follower_id = ? AND followed_id = u.id)
@@ -364,7 +364,7 @@ async fn search_users(
                 AND u.normalized_username > ?
                 ORDER BY u.normalized_username
                 LIMIT 21
-                "#,
+                ",
         )?;
         let rows = stmt
             .query_map(

@@ -48,4 +48,12 @@ Listeners display actual bound sockets, including ephemeral ports. Tor distingui
 
 Logs retain the last 200 safe event summaries and write `logs/events.log` (1 MiB plus one previous file). Only allowlisted messages/diagnostic categories and source metadata are retained; arbitrary diagnostic fields, request data and secrets are omitted. The Logs view identifies queue drops, evictions and persistence failures. Bounded nonblocking queues isolate logging IO; event-sink drain waits at most one second at exit. This is best-effort event retention, not a durable audit journal.
 
-Shutdown owns the scheduler tasks and finishes admitted backup/maintenance work. HTTP drain is capped at 30 seconds; transactional backup work is not force-aborted. There is no hard whole-process bound for a stuck filesystem. Native Windows console/VT/code-page behavior and Linux SSH/tmux behavior require native interactive validation; portable builds alone do not establish it.
+## Service failures and shutdown
+
+RustPost monitors automatic backups, account maintenance, scheduled publishing, and media conversion while HTTP serves, including with `--console off`. A failed job follows its existing retry or failure policy. If a required worker exits unexpectedly, RustPost reports the affected responsibility, starts orderly shutdown, and exits with an error.
+
+Shutdown stops new onion transfers and drains HTTP and admitted onion transfers concurrently. HTTP has a 30-second drain limit. All forwarding tasks share a 30-second drain limit, after which RustPost cancels and joins the remaining tasks before releasing Arti. A late transfer can update the last traffic time without clearing a terminal failure.
+
+RustPost waits for admitted backup and maintenance work before releasing the server lease. A stuck filesystem can still delay process exit.
+
+Native Windows console/VT/code-page behavior and Linux SSH/tmux behavior require native interactive validation.

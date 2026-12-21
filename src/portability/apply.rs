@@ -4,29 +4,27 @@ use super::*;
 
 /// Applies the import in one transaction, retaining file ownership through
 /// commit even if the HTTP client disconnects while the job is queued.
-#[expect(
-    clippy::too_many_lines,
-    reason = "the import transaction inserts every record family in one auditable block"
-)]
 pub(super) async fn apply_import(
     pool: &SqlitePool,
     user_id: i64,
     max_username_len: usize,
-    mut plan: ImportPlan,
-) -> anyhow::Result<ImportReport> {
+    plan: std::sync::Arc<StagedArchive>,
+    mut installed: InstalledMedia,
+    reservation_id: String,
+) -> anyhow::Result<Option<ImportReport>> {
     pool.call(move |conn| {
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
 
         // Re-check the destination inside the transaction; concurrent account
         // deletion must not race with the import.
         let destination = tx
             .query_row(
-                r#"
+                r"
                 SELECT is_deleted, deletion_requested_at, deletion_scheduled_at,
                   display_name, bio, location, website, theme, nsfw_blur_enabled,
                   liked_posts_public, follow_approval_required
                 FROM users WHERE id = ?
-                "#,
+                ",
                 [user_id],
                 |row| {
                     Ok((
@@ -108,12 +106,12 @@ pub(super) async fn apply_import(
             &mut profile_fields_skipped,
         );
         tx.execute(
-            r#"
+            r"
             UPDATE users SET display_name = ?, bio = ?, location = ?, website = ?,
               theme = ?, nsfw_blur_enabled = ?, liked_posts_public = ?,
               follow_approval_required = ?, updated_at = CURRENT_TIMESTAMP
             WHERE id = ?
-            "#,
+            ",
             params![
                 display_name,
                 bio,
@@ -128,81 +126,9 @@ pub(super) async fn apply_import(
         )?;
 
         // Media rows first so posts can attach remapped media ids.
-        if plan.media.len() != plan.media_install.len() {
-            anyhow::bail!("internal import error: media install plan is incomplete");
-        }
-        let mut media_id_map: HashMap<i64, i64> = HashMap::with_capacity(plan.media.len());
-        let mut unused_copies: Vec<PathBuf> = Vec::new();
-        for (media, decision) in plan.media.iter().zip(plan.media_install.iter()) {
-            let (stored_path, public_path, canonical_id) = match decision {
-                MediaInstallDecision::Copied {
-                    stored_path,
-                    public_path,
-                } => {
-                    // A canonical row may have appeared since planning. Prefer
-                    // it and leave our copy for post-commit cleanup.
-                    match find_canonical_media_tx(&tx, &media.media_kind, &media.sha256)? {
-                        Some((canonical_id, canonical_stored, canonical_public)) => {
-                            unused_copies.push(stored_path.clone());
-                            (canonical_stored, canonical_public, Some(canonical_id))
-                        }
-                        None => (
-                            stored_path.to_string_lossy().to_string(),
-                            public_path.clone(),
-                            None,
-                        ),
-                    }
-                }
-                MediaInstallDecision::Canonical {
-                    canonical_id,
-                    stored_path,
-                    public_path,
-                } => {
-                    let still_valid = tx
-                        .query_row(
-                            r#"
-                            SELECT 1 FROM media
-                            WHERE id = ? AND canonical_media_id IS NULL
-                              AND media_kind = ? AND original_sha256 = ?
-                            "#,
-                            params![canonical_id, media.media_kind, media.sha256],
-                            |_| Ok(()),
-                        )
-                        .optional()?
-                        .is_some();
-                    if !still_valid {
-                        anyhow::bail!(
-                            "media deduplication target disappeared during import"
-                        );
-                    }
-                    (stored_path.clone(), public_path.clone(), Some(*canonical_id))
-                }
-            };
-            tx.execute(
-                r#"
-                INSERT INTO media (
-                  owner_user_id, original_filename, stored_path, public_path,
-                  mime_type, media_kind, byte_len, alt_text, conversion_state,
-                  original_sha256, canonical_media_id, is_nsfw
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'imported', ?, ?, ?)
-                "#,
-                params![
-                    user_id,
-                    media.original_filename,
-                    stored_path,
-                    public_path,
-                    media.mime_type,
-                    media.media_kind,
-                    i64::try_from(media.byte_len)?,
-                    media.alt_text,
-                    media.sha256,
-                    canonical_id,
-                    i64::from(media.is_nsfw),
-                ],
-            )?;
-            media_id_map.insert(media.id, tx.last_insert_rowid());
-        }
+        let Some(media_id_map) = attach_media(&tx, user_id, &plan.media, &installed.decisions)? else {
+            return Ok(None);
+        };
 
         // Posts are inserted in two phases: first without references, then an
         // UPDATE per row. This avoids ordering problems when a quote points at
@@ -243,13 +169,13 @@ pub(super) async fn apply_import(
             }
             for embed in &post.embeds {
                 tx.execute(
-                    r#"
+                    r"
                     INSERT INTO post_embeds (
                       post_id, provider, video_id, original_url, canonical_url, title,
                       thumbnail_url, embed_url, position, fetched_at
                     )
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, CASE WHEN ? IS NULL THEN NULL ELSE CURRENT_TIMESTAMP END)
-                    "#,
+                    ",
                     params![
                         new_id,
                         embed.provider,
@@ -365,8 +291,8 @@ pub(super) async fn apply_import(
         }
 
         let report = ImportReport {
-            archive_id: plan.archive_id.clone(),
-            archive_username: plan.archive_username.clone(),
+            archive_id: plan.manifest.archive_id.clone(),
+            archive_username: plan.manifest.username.clone(),
             posts_imported: plan.posts.len(),
             media_imported: plan.media.len(),
             follows_imported,
@@ -380,16 +306,16 @@ pub(super) async fn apply_import(
         // The UNIQUE(user_id, archive_id) constraint makes concurrent double
         // imports fail here, inside the transaction, and roll everything back.
         let insert_result = tx.execute(
-            r#"
+            r"
             INSERT INTO account_imports (
               user_id, archive_id, format_version, posts_imported, media_imported,
               follows_imported, follows_pending, follows_skipped
             )
             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            "#,
+            ",
             params![
                 user_id,
-                plan.archive_id,
+                plan.manifest.archive_id,
                 i64::from(FORMAT_VERSION),
                 i64::try_from(report.posts_imported)?,
                 i64::try_from(report.media_imported)?,
@@ -409,11 +335,10 @@ pub(super) async fn apply_import(
             Err(error) => return Err(error.into()),
         }
 
-        tx.execute("DELETE FROM storage_reservations WHERE id=?",[&plan.reservation_id])?;
+        tx.execute("DELETE FROM storage_reservations WHERE id=?", [reservation_id])?;
         tx.commit()?;
-        for guard in &mut plan.cleanup { guard.disarm(); }
-        remove_files_best_effort(&unused_copies);
-        Ok(report)
+        for guard in &mut installed.cleanup { guard.disarm(); }
+        Ok(Some(report))
     })
     .await
 }
@@ -448,29 +373,85 @@ pub(super) fn replace_preference<T: PartialEq>(
     }
 }
 
-pub(super) fn find_canonical_media_tx(
+/// A match discovered after planning must first be checked outside SQLite.
+/// Only rows installed earlier in this transaction are already verified.
+fn attach_media(
     tx: &rusqlite::Transaction<'_>,
-    media_kind: &str,
-    sha256: &str,
-) -> anyhow::Result<Option<(i64, String, String)>> {
-    let canonical = tx
-        .query_row(
-            r#"
-            SELECT id, stored_path, public_path FROM media
-            WHERE canonical_media_id IS NULL AND media_kind = ? AND original_sha256 = ?
-            ORDER BY id ASC LIMIT 1
-            "#,
-            params![media_kind, sha256],
-            |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
+    user_id: i64,
+    media: &[ValidatedMedia],
+    decisions: &[MediaInstallDecision],
+) -> anyhow::Result<Option<HashMap<i64, i64>>> {
+    use crate::media::{AliasMetadata, MediaHashKind, canonical_by_hash};
+
+    anyhow::ensure!(
+        media.len() == decisions.len(),
+        "internal import error: media install plan is incomplete"
+    );
+    let mut ids = HashMap::with_capacity(media.len());
+    for (entry, decision) in media.iter().zip(decisions) {
+        let bytes = i64::try_from(entry.byte_len)?;
+        let lookup = || {
+            canonical_by_hash(
+                tx,
+                &entry.media_kind,
+                MediaHashKind::Original,
+                &entry.sha256,
+            )
+        };
+        let earlier;
+        let canonical = match decision {
+            MediaInstallDecision::Canonical(candidate) => candidate,
+            MediaInstallDecision::Repeated => {
+                earlier = lookup()?.context("missing earlier media in this import")?;
+                &earlier
+            }
+            MediaInstallDecision::Copied {
+                stored_path,
+                public_path,
+            } => {
+                if lookup()?.is_some() {
+                    return Ok(None);
+                }
+                tx.execute(
+                    "INSERT INTO media (
+                            owner_user_id, original_filename, stored_path, public_path,
+                            mime_type, media_kind, byte_len, alt_text, conversion_state,
+                            original_sha256, is_nsfw
+                         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'imported', ?, ?)",
+                    params![
+                        user_id,
+                        entry.original_filename,
+                        stored_path.to_string_lossy(),
+                        public_path,
+                        entry.mime_type,
+                        entry.media_kind,
+                        bytes,
+                        entry.alt_text,
+                        entry.sha256,
+                        entry.is_nsfw,
+                    ],
+                )?;
+                ids.insert(entry.id, tx.last_insert_rowid());
+                continue;
+            }
+        };
+        let Some(id) = canonical.attach(
+            tx,
+            Some(user_id),
+            &entry.original_filename,
+            bytes,
+            &entry.sha256,
+            AliasMetadata::Import {
+                alt_text: &entry.alt_text,
+                is_nsfw: entry.is_nsfw,
             },
-        )
-        .optional()?;
-    Ok(canonical)
+        )?
+        else {
+            return Ok(None);
+        };
+        ids.insert(entry.id, id);
+    }
+    Ok(Some(ids))
 }
 
 pub(super) fn is_blocked_tx(
@@ -480,11 +461,11 @@ pub(super) fn is_blocked_tx(
 ) -> anyhow::Result<bool> {
     let blocked = tx
         .query_row(
-            r#"
+            r"
             SELECT 1 FROM blocks
             WHERE (blocker_id = ? AND blocked_id = ?) OR (blocker_id = ? AND blocked_id = ?)
             LIMIT 1
-            "#,
+            ",
             params![left, right, right, left],
             |_| Ok(()),
         )
@@ -507,11 +488,11 @@ pub(super) fn create_notification_tx(
     }
     let exists = tx
         .query_row(
-            r#"
+            r"
             SELECT 1 FROM notifications
             WHERE user_id = ? AND kind = ? AND actor_user_id = ? AND post_id IS NULL
             LIMIT 1
-            "#,
+            ",
             params![user_id, kind, actor_id],
             |_| Ok(()),
         )

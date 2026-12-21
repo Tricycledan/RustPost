@@ -20,19 +20,25 @@ use tower_http::trace::TraceLayer;
 use uuid::Uuid;
 
 use crate::auth::{self, CurrentUser};
+use crate::config::RuntimePaths;
 use crate::config::Settings;
 use crate::db::SqlitePool;
-use crate::errors::{AppError, AppResult, ComposerField};
+use crate::error::{AppError, ComposerField, Result as AppResult};
 use crate::ffmpeg::FfmpegStatus;
 use crate::registration_captcha::RegistrationCaptchaStore;
-use crate::runtime::RuntimePaths;
+use crate::render::small_form;
 use crate::{
     account, admin, backup, csrf, favicon, identity, instance, media, portability, rate_limit,
     render, social,
 };
 
+mod runtime;
+pub(crate) mod status;
 mod update_routes;
-use update_routes::{admin_check_updates, admin_updates};
+
+pub(crate) use runtime::{
+    ServerOptions, migrate_database, run_server, shutdown_sender, wait_for_shutdown,
+};
 
 #[cfg(test)]
 mod csrf_regressions;
@@ -40,6 +46,8 @@ mod csrf_regressions;
 #[derive(Clone)]
 pub struct AppState {
     pub pool: SqlitePool,
+    #[cfg(test)]
+    delete_preview_barrier: Arc<std::sync::OnceLock<tokio::sync::Barrier>>,
     pub update_discovery: Arc<tokio::sync::Mutex<Option<crate::updates::Discovery>>>,
     configuration_write_lock: Arc<tokio::sync::Mutex<()>>,
     pub settings: Settings,
@@ -65,6 +73,8 @@ impl AppState {
         let nsfw_blur_default = settings.media.nsfw_blur_enabled;
         Arc::new(Self {
             pool,
+            #[cfg(test)]
+            delete_preview_barrier: Arc::default(),
             update_discovery: Arc::new(tokio::sync::Mutex::new(None)),
             configuration_write_lock: Arc::new(tokio::sync::Mutex::new(())),
             settings,
@@ -123,8 +133,6 @@ pub fn spawn_maintenance_scheduler_observed(
 ) -> tokio::task::JoinHandle<()> {
     use crate::console::operations::TaskState;
     tokio::spawn(async move {
-        // The longest configured rate-limit window is one hour; keep two hours.
-        const RATE_LIMIT_RETENTION_SECS: i64 = 2 * 60 * 60;
         const MAINTENANCE_INTERVAL: std::time::Duration = std::time::Duration::from_mins(30);
         loop {
             if *shutdown_rx.borrow() {
@@ -139,12 +147,11 @@ pub fn spawn_maintenance_scheduler_observed(
             if !backup::operation_in_progress(&paths)
                 && let Ok(_lease) = crate::runtime::snapshot_lease(&paths, false)
             {
-                match crate::account::recover_pending_media_deletions(&paths).await {
+                match crate::account::recover_pending_media_deletions(&pool, &paths).await {
                     Ok(0) => {}
-                    Ok(recovered) => tracing::info!(
-                        recovered,
-                        "recovered interrupted account deletion media cleanup"
-                    ),
+                    Ok(recovered) => {
+                        tracing::info!(recovered, "recovered interrupted media cleanup");
+                    }
                     Err(error) => {
                         failed = true;
                         tracing::warn!(error = %error, "pending media deletion recovery failed");
@@ -158,7 +165,7 @@ pub fn spawn_maintenance_scheduler_observed(
                 {
                     Ok(Ok(0)) => {}
                     Ok(Ok(removed)) => {
-                        tracing::info!(removed, "removed stale upload staging files")
+                        tracing::info!(removed, "removed stale upload staging files");
                     }
                     Ok(Err(error)) => {
                         failed = true;
@@ -169,9 +176,7 @@ pub fn spawn_maintenance_scheduler_observed(
                         tracing::warn!(error = %error, "temp cleanup worker failed");
                     }
                 }
-                if let Err(error) =
-                    crate::rate_limit::prune_old(&pool, RATE_LIMIT_RETENTION_SECS).await
-                {
+                if let Err(error) = crate::rate_limit::prune_expired(&pool).await {
                     failed = true;
                     tracing::warn!(error = %error, "rate limit event pruning failed");
                 }
@@ -223,10 +228,6 @@ pub fn spawn_maintenance_scheduler_observed(
     })
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "the route table is one flat registration list, matching the original layout"
-)]
 pub fn router(state: Arc<AppState>) -> Router {
     let upload_body_limit = upload_body_limit(&state.settings);
     let import_body_limit = import_upload_body_limit(&state.settings);
@@ -240,105 +241,18 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/favicon.ico", get(site_favicon))
         .route("/local", get(local_redirect))
         .route("/home", get(home))
-        .route("/login", get(login_form).post(login))
-        .route("/register", get(register_form).post(register))
-        .route("/onboarding", get(onboarding).post(onboarding_update))
-        .route("/logout", post(logout))
-        .route("/drafts", get(drafts_routes::index))
-        .route(
-            "/drafts/{id}",
-            get(drafts_routes::edit).post(drafts_routes::update),
-        )
-        .route("/drafts/{id}/cancel", post(drafts_routes::cancel))
-        .route("/drafts/{id}/delete", post(drafts_routes::delete))
-        .route("/media/processing", get(drafts_routes::media_jobs))
-        .route("/media/{id}/retry", post(drafts_routes::retry_media))
-        .route("/polls/{id}/vote", post(drafts_routes::vote))
-        .route("/polls/{id}/close", post(drafts_routes::close_poll))
-        .route("/posts", post(create_post))
-        .route("/settings/deleted-posts", get(drafts_routes::deleted_posts))
-        .route("/posts/{id}/restore", post(drafts_routes::restore_post))
-        .route("/posts/{id}", get(thread))
-        .route("/posts/{id}/edit", get(edit_post_form).post(edit_post))
-        .route("/posts/{id}/delete", get(delete_confirm).post(delete_post))
-        .route("/posts/{id}/like", post(toggle_like))
-        .route("/posts/{id}/bookmark", post(toggle_bookmark))
-        .route("/posts/{id}/pin", post(toggle_pin_post))
-        .route("/posts/{id}/repost", post(repost))
-        .route("/posts/{id}/quote", get(quote_form).post(quote_post))
-        .route("/posts/{id}/reply", post(reply_redirect))
-        .route("/users/{username}", get(profile))
-        .route("/users/{username}/followers", get(profile_followers))
-        .route("/users/{username}/following", get(profile_following))
-        .route("/users/{id}/follow", post(follow))
-        .route("/users/{id}/follow/approve", post(approve_follow_request))
-        .route("/users/{id}/follow/reject", post(reject_follow_request))
-        .route("/users/{id}/follow/cancel", post(cancel_follow_request))
-        .route("/users/{id}/unfollow", post(unfollow))
-        .route("/follow-requests", get(follow_requests))
-        .route("/users/{id}/block", get(block_confirm).post(block))
-        .route("/users/{id}/unblock", post(unblock))
-        .route("/users/{id}/mute", post(mute))
-        .route("/users/{id}/unmute", post(unmute))
-        .route("/settings", get(settings_form).post(settings_update))
-        .route("/settings/muted-words", post(add_muted_word))
-        .route("/settings/muted-words/{id}/remove", post(remove_muted_word))
-        .route(
-            "/settings/password",
-            get(password_change_page).post(change_password),
-        )
-        .route("/settings/username", post(change_username))
-        .route("/settings/export", get(export_account))
-        .route(
-            "/settings/import",
-            get(import_account_form)
-                .post(import_account)
-                .layer(DefaultBodyLimit::max(import_body_limit)),
-        )
-        .route("/settings/delete/cancel", post(cancel_deletion))
-        .route("/settings/delete", get(delete_account_warning))
-        .route("/settings/delete/prepare", post(prepare_delete_account))
-        .route(
-            "/settings/delete/confirm",
-            // Old bookmarks and safe navigation show the initial warning;
-            // only the token-protected preparation POST may replace an intent.
-            get(delete_account_warning).post(delete_account_final),
-        )
-        .route("/account-deleted", get(account_deleted))
-        .route("/following", get(following))
-        .route("/bookmarks", get(bookmarks))
-        .route("/notifications", get(notifications))
-        .route("/notifications/open", post(open_notification_group))
-        .route("/notifications/read", post(mark_notifications_read))
-        .route("/mentions", get(mention_suggestions))
-        .route("/search", get(search))
-        .route("/tags/{tag}", get(tag))
-        .route("/admin/updates", get(admin_updates))
-        .route("/admin/updates/check", post(admin_check_updates))
-        .route("/admin", get(admin_dashboard))
-        .route("/admin/users", get(admin_users))
-        .route("/admin/users/{id}/suspend", post(admin_suspend))
-        .route(
-            "/admin/users/{id}/require-password-reset",
-            post(admin_require_password_reset),
-        )
-        .route(
-            "/admin/users/{id}/revoke-sessions",
-            post(admin_revoke_sessions),
-        )
-        .route("/admin/announcement", post(admin_update_announcement))
-        .route("/admin/maintenance", post(admin_update_maintenance))
-        .route("/admin/posts/{id}/delete", post(admin_delete_post))
-        .route("/admin/posts/{id}/nsfw", post(admin_toggle_post_nsfw))
-        .route("/admin/health", get(admin_health))
-        .route("/admin/media", get(admin_media))
-        .route("/admin/storage", get(drafts_routes::admin_storage))
-        .route(
-            "/admin/deep-settings",
-            get(admin_deep_settings).post(admin_deep_settings_update),
-        )
-        .route("/admin/favicon", post(admin_favicon_upload))
-        .route("/admin/favicon/remove", post(admin_favicon_remove))
+        .merge(auth_routes::routes())
+        .merge(drafts_routes::routes())
+        .merge(media_routes::routes())
+        .merge(poll_routes::routes())
+        .merge(posting::routes())
+        .merge(profiles::routes())
+        .merge(settings::routes())
+        .merge(portability_routes::routes(import_body_limit))
+        .merge(timelines::routes())
+        .merge(notification_routes::routes())
+        .merge(update_routes::routes())
+        .merge(admin_routes::routes())
         .route("/admin/backups", get(admin_backups))
         .route("/admin/backups/create", post(admin_create_backup))
         .route("/admin/backups/verify", post(backups::admin_verify_backup))
@@ -389,7 +303,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         ))
         .layer(middleware::from_fn_with_state(
             state.clone(),
-            drafts_routes::private_media_guard,
+            guards::private_media_guard,
         ))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
@@ -514,15 +428,6 @@ struct CsrfForm {
 }
 
 #[derive(Deserialize)]
-struct NotificationOpenForm {
-    csrf: String,
-    notification_ids: String,
-    group_kind: Option<String>,
-    group_target_post_id: Option<String>,
-    return_to: String,
-}
-
-#[derive(Deserialize)]
 struct QuoteForm {
     csrf: String,
     text: String,
@@ -625,22 +530,6 @@ struct DeleteAccountPasswordForm {
     csrf: String,
     delete_intent: Option<String>,
     password: String,
-}
-
-struct ParsedProfileUpdate {
-    pending_uploads: media::PendingUploads,
-    csrf_token: String,
-    display_name: String,
-    bio: String,
-    location: String,
-    website: String,
-    delete_profile_picture: bool,
-    delete_banner: bool,
-    nsfw_blur_enabled: bool,
-    liked_posts_public: bool,
-    follow_approval_required: bool,
-    profile_picture_media_id: Option<i64>,
-    banner_media_id: Option<i64>,
 }
 
 struct ParsedFaviconUpload {
@@ -802,12 +691,11 @@ async fn home(
         "{}{feed_switch}{}{}",
         render::page_header("Home Feed", selected),
         composer,
-        render::posts_with_controls(
+        post_controls(&state, user.as_ref()).timeline(
             posts,
             user.as_ref(),
             csrf.as_deref(),
-            blur_nsfw_media(&state, user.as_ref()),
-            state.settings.posts.post_edit_window_seconds,
+            render::EmptyState::default_posts(),
         )
     );
     let body = format!("{body}{navigation}");
@@ -920,23 +808,19 @@ async fn posting_enabled_for(state: &AppState, user: Option<&CurrentUser>) -> Ap
     Ok(!instance.maintenance_mode || user.is_some_and(|user| user.is_admin))
 }
 
+fn post_controls(state: &AppState, user: Option<&CurrentUser>) -> render::PostControls {
+    render::PostControls {
+        blur_nsfw_media: blur_nsfw_media(state, user),
+        post_edit_window_seconds: state.settings.posts.post_edit_window_seconds,
+        actions: state.settings.posts.actions(),
+    }
+}
+
 fn blur_nsfw_media(state: &AppState, user: Option<&CurrentUser>) -> bool {
     let global_blur = state
         .nsfw_blur_default
         .load(std::sync::atomic::Ordering::Relaxed);
     global_blur && user.is_none_or(|user| user.nsfw_blur_enabled)
-}
-
-struct SettingsProfile {
-    display_name: String,
-    bio: String,
-    location: String,
-    website: String,
-    nsfw_blur_enabled: bool,
-    liked_posts_public: bool,
-    follow_approval_required: bool,
-    picture_path: Option<String>,
-    banner_path: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -945,9 +829,6 @@ struct UsernameChangeForm {
     new_username: String,
     password: String,
 }
-
-// Multipart parsing is kept in one place so uploaded profile media and text
-// fields share one validation path before any database updates happen.
 
 #[derive(Deserialize)]
 struct AdminDashboardQuery {
@@ -973,17 +854,6 @@ struct MaintenanceForm {
 struct BackupForm {
     csrf: String,
     include_tor_keys: Option<String>,
-}
-
-fn small_form(action: &str, csrf: &str, label: &str, title: &str) -> String {
-    format!(
-        r#"<form method="post" action="{}"><input type="hidden" name="csrf" value="{}"><button type="submit" aria-label="{}" title="{}">{}</button></form>"#,
-        html_escape::encode_double_quoted_attribute(action),
-        html_escape::encode_double_quoted_attribute(csrf),
-        html_escape::encode_double_quoted_attribute(title),
-        html_escape::encode_double_quoted_attribute(title),
-        html_escape::encode_text(label)
-    )
 }
 
 async fn require_user(state: &AppState, headers: &HeaderMap) -> AppResult<CurrentUser> {
@@ -1051,66 +921,38 @@ fn user_actor(user_id: i64) -> String {
 mod guards;
 use guards::{account_state_guard, maintenance_guard, snapshot_guard};
 mod auth_routes;
-use auth_routes::{
-    login, login_form, logout, onboarding, onboarding_update, register, register_form,
-};
+
 mod posting;
-use posting::{
-    create_post, delete_confirm, delete_post, edit_post, edit_post_form, quote_form, quote_post,
-    reply_redirect, repost, thread, toggle_bookmark, toggle_like, toggle_pin_post,
-};
+
 mod profiles;
-use profiles::{
-    account_list_next_link, approve_follow_request, block, block_confirm, cancel_follow_request,
-    follow, follow_requests, profile, profile_followers, profile_following, reject_follow_request,
-    unblock, unfollow,
-};
-mod settings;
-use settings::{
-    account_deleted, add_muted_word, cancel_deletion, change_password, change_username,
-    delete_account_final, delete_account_warning, mute, password_change_page,
-    prepare_delete_account, remove_muted_word, render_profile_website_link, settings_form,
-    settings_profile, settings_update, unmute,
-};
+use profiles::account_list_next_link;
 mod portability_routes;
-use portability_routes::{
-    cleanup_profile_uploads, export_account, import_account, import_account_form,
-    parse_profile_update,
-};
+mod settings;
+
 mod post_actions;
 use post_actions::{
     account_action_return, delete_preview, delete_return_fallback, edit_preview,
     edit_return_fallback, enhanced_request, ensure_parent_post_exists, follow_action_response,
-    parse_notification_group_target, parse_notification_ids, post_action_response, post_is_reply,
-    redirect_to_post_anchor, safe_delete_return_target, safe_edit_return_target,
-    safe_return_target,
+    post_action_response, post_is_reply, redirect_to_post_anchor, safe_delete_return_target,
+    safe_edit_return_target,
 };
 mod timelines;
-use timelines::{
-    bookmarks, following, mark_notifications_read, mention_suggestions, notifications,
-    open_notification_group, search, tag,
-};
+
+mod notification_routes;
+
 mod admin_routes;
-use admin_routes::{
-    admin_dashboard, admin_delete_post, admin_favicon_remove, admin_favicon_upload, admin_health,
-    admin_media, admin_require_password_reset, admin_revoke_sessions, admin_suspend,
-    admin_toggle_post_nsfw, admin_update_announcement, admin_update_maintenance, admin_users,
-};
+
 mod configuration;
-use configuration::{
-    admin_deep_settings, admin_deep_settings_update, load_deep_settings, render_media_jobs_report,
-};
+use configuration::load_deep_settings;
 mod backups;
 use backups::{
     admin_backup_settings_update, admin_backups, admin_create_backup, admin_download_backup,
-    admin_restore_backup, format_bytes, write_multipart_field_to_file,
+    admin_restore_backup, write_multipart_field_to_file,
 };
 
-/// Bound multipart metadata independently from the much larger file-body cap.
-async fn read_form_text(mut field: axum::extract::multipart::Field<'_>) -> AppResult<String> {
-    portability_routes::read_limited_text_field(&mut field, 64 * 1024).await
-}
-
 mod drafts_routes;
+mod media_routes;
+mod multipart;
+mod poll_routes;
 
 mod health;

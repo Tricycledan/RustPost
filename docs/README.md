@@ -13,6 +13,7 @@ Start with [Getting started](getting-started.md) to download RustPost, run it, a
 ## Look after a site
 
 - [Operator guide](operator-guide.md): settings, users, storage, backups, Tor, and command reference.
+- [Runtime data paths](runtime-data.md): data roots, upload folders, Tor identity, and stopped-instance relocation.
 - [Deployment](deployment.md): public access, HTTPS, proxy behavior, and security notes.
 - [Software updates](software-updates.md): release checks and manual installation.
 - [Terminal console](terminal-console.md): controls, status, logs, and their limits.

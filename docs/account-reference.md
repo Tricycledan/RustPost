@@ -168,10 +168,9 @@ instead of silently importing an incomplete post.
   `must_change_password`, `deletion_scheduled_at`, or `password_hash` are
   ignored; they can never synthesize privileged or restricted destination
   state.
-- Media bytes are copied into the destination uploads directories with new
-  unique names. If an identical canonical media file already exists on the
-  destination, the import records a duplicate row pointing at the existing
-  file instead of copying bytes again.
+- Newly copied media get random storage names. The original filename stays
+  with the importing account. Identical media reuse the destination's existing
+  file and URL, which can still contain a [descriptive legacy filename](operator-guide.md#media-and-ffmpeg).
 - Imports are blocked for non-administrators while maintenance mode is active
   and share the posting rate-limit budget. Accounts that are restricted to a
   forced password change or pending deletion cannot start an import at all, so
@@ -253,13 +252,11 @@ RustPost is non-federated and does not invent remote accounts.
   registers a released handle, the new profile is marked as a different
   account. This keeps the username-release policy while ensuring an old
   profile URL can never silently masquerade as the deleted account.
-- Finalization writes a durable pending-media-deletion journal before the
-  database transaction commits and removes files afterwards, deleting the
-  journal only when every file is gone. A crash between commit and file
-  removal is recovered from the journal at startup, so the process is
-  restart-safe and idempotent without depending on in-memory state.
-- Database/filesystem failures during finalization are logged, leave the
-  account intact for retry, and never leave a partially deleted account.
+- Finalization records unreferenced files in SQLite in the same transaction
+  that removes the account. A failed transaction leaves the account and files
+  intact. Once committed, a file error cannot undo the account deletion.
+  Startup and periodic maintenance retry [pending media cleanup](runtime-data.md#media-deletion-records-and-rollback)
+  after checking for new owners and changed files.
 
 ## Username changes and history (#34)
 

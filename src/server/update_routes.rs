@@ -1,10 +1,20 @@
 //! Administrator release checks; installation is an operator action.
 
+use std::fmt::Write as _;
+
 use super::{
     AppError, AppResult, AppState, Arc, CurrentUser, Deserialize, Form, HeaderMap, Html, State,
     admin, form_csrf, page_layout, rate_limit, render, require_admin, validate_csrf,
 };
 use crate::updates::{self, Discovery};
+use axum::Router;
+use axum::routing::{get, post};
+
+pub(super) fn routes() -> Router<Arc<AppState>> {
+    Router::new()
+        .route("/admin/updates", get(admin_updates))
+        .route("/admin/updates/check", post(admin_check_updates))
+}
 
 static CHECKS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
@@ -29,15 +39,9 @@ pub(super) async fn admin_check_updates(
     let user = require_admin(&state, &headers).await?;
     validate_csrf(&state.pool, &headers, &form.csrf).await?;
     let permit = CHECKS.try_acquire().map_err(|_| AppError::Busy)?;
-    rate_limit::check_and_record(
-        &state.pool,
-        rate_limit::Scope::UpdateCheck,
-        &user.id.to_string(),
-        5,
-        900,
-    )
-    .await
-    .map_err(|error| AppError::BadRequest(error.to_string()))?;
+    rate_limit::Limit::new(rate_limit::Scope::UpdateCheck, user.id.to_string(), 5)
+        .check_and_record(&state.pool)
+        .await?;
     let discovery = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         updates::discover()
@@ -67,12 +71,29 @@ async fn updates_page(
         "Software updates",
         "Check the latest RustPost release on GitHub.",
     );
-    body.push_str(&format!(r#"<section class="panel admin-card"><p>Installed version: v{}</p><form method="post" action="/admin/updates/check"><input type="hidden" name="csrf" value="{}"><button type="submit">Check for updates</button></form></section>"#, html_escape::encode_text(updates::VERSION), html_escape::encode_double_quoted_attribute(&csrf)));
+    let _ = write!(
+        body,
+        r#"<section class="panel admin-card"><p>Installed version: v{}</p><form method="post" action="/admin/updates/check"><input type="hidden" name="csrf" value="{}"><button type="submit">Check for updates</button></form></section>"#,
+        html_escape::encode_text(updates::VERSION),
+        html_escape::encode_double_quoted_attribute(&csrf)
+    );
     match state.update_discovery.lock().await.as_ref() {
         None => {}
-        Some(Discovery::UpToDate) => body.push_str(&render::notice("success", "RustPost is up to date.")),
-        Some(Discovery::UnableToCheck) => body.push_str(&render::notice("error", "Unable to check GitHub releases. Try again later.")),
-        Some(Discovery::Available { version, url }) => body.push_str(&format!(r#"<section class="panel"><p>RustPost v{} is available.</p><p><a href="{}" rel="noopener noreferrer">View the latest GitHub release</a></p></section>"#, html_escape::encode_text(version), html_escape::encode_double_quoted_attribute(url))),
+        Some(Discovery::UpToDate) => {
+            body.push_str(&render::notice("success", "RustPost is up to date."));
+        }
+        Some(Discovery::UnableToCheck) => body.push_str(&render::notice(
+            "error",
+            "Unable to check GitHub releases. Try again later.",
+        )),
+        Some(Discovery::Available { version, url }) => {
+            let _ = write!(
+                body,
+                r#"<section class="panel"><p>RustPost v{} is available.</p><p><a href="{}" rel="noopener noreferrer">View the latest GitHub release</a></p></section>"#,
+                html_escape::encode_text(version),
+                html_escape::encode_double_quoted_attribute(url)
+            );
+        }
     }
     Ok(Html(
         page_layout(state, Some(user), Some(&csrf), "Software updates", &body).await?,

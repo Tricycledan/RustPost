@@ -2,6 +2,49 @@
 
 use super::*;
 
+pub(super) fn routes() -> Router<Arc<AppState>> {
+    Router::new()
+        .route("/users/{id}/mute", post(mute))
+        .route("/users/{id}/unmute", post(unmute))
+        .route("/settings", get(settings_form).post(settings_update))
+        .route("/settings/muted-words", post(add_muted_word))
+        .route("/settings/muted-words/{id}/remove", post(remove_muted_word))
+        .route(
+            "/settings/password",
+            get(password_change_page).post(change_password),
+        )
+        .route("/settings/username", post(change_username))
+        .route("/settings/delete/cancel", post(cancel_deletion))
+        .route("/settings/delete", get(delete_account_warning))
+        .route("/settings/delete/prepare", post(prepare_delete_account))
+        .route(
+            "/settings/delete/confirm",
+            // Old bookmarks and safe navigation show the initial warning;
+            // only the token-protected preparation POST may replace an intent.
+            get(delete_account_warning).post(delete_account_final),
+        )
+        .route("/account-deleted", get(account_deleted))
+}
+
+mod profile_upload;
+use profile_upload::{cleanup_profile_uploads, parse_profile_update};
+
+struct ParsedProfileUpdate {
+    pending_uploads: media::PendingUploads,
+    csrf_token: String,
+    display_name: String,
+    bio: String,
+    location: String,
+    website: String,
+    delete_profile_picture: bool,
+    delete_banner: bool,
+    nsfw_blur_enabled: bool,
+    liked_posts_public: bool,
+    follow_approval_required: bool,
+    profile_picture_media_id: Option<i64>,
+    banner_media_id: Option<i64>,
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum SettingsSave {
     Profile,
@@ -70,17 +113,15 @@ pub(super) fn settings_username_panel(
     let history_html = if history.is_empty() {
         r#"<p class="username-history">No previous usernames.</p>"#.to_owned()
     } else {
-        let rows = history
-            .iter()
-            .map(|entry| {
-                format!(
-                    r#"<li>@{} <span class="muted">changed {}</span></li>"#,
-                    html_escape::encode_text(&entry.username),
-                    html_escape::encode_text(&entry.changed_at)
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("");
+        let rows = history.iter().fold(String::new(), |mut html, entry| {
+            let _ = write!(
+                html,
+                r#"<li>@{} <span class="muted">changed {}</span></li>"#,
+                html_escape::encode_text(&entry.username),
+                html_escape::encode_text(&entry.changed_at)
+            );
+            html
+        });
         format!(
             r#"<h3>Previous usernames</h3><p class="username-history">Handles you used before stay reserved so nobody else can claim them. You can always switch back to one of them.</p><ul class="username-history-list">{rows}</ul>"#
         )
@@ -121,11 +162,11 @@ pub(super) fn settings_delete_panel(
 pub(super) async fn settings_profile(
     pool: &SqlitePool,
     user_id: i64,
-) -> AppResult<SettingsProfile> {
+) -> AppResult<render::SettingsProfile> {
     pool.call(move |conn| {
         Ok(conn
             .query_row(
-                r#"
+                r"
         SELECT u.display_name, u.bio, u.location, u.website, u.nsfw_blur_enabled,
           u.liked_posts_public, u.follow_approval_required,
           pic.public_path AS profile_picture_path,
@@ -134,10 +175,10 @@ pub(super) async fn settings_profile(
         LEFT JOIN media pic ON pic.id = u.profile_picture_media_id
         LEFT JOIN media banner ON banner.id = u.banner_media_id
         WHERE u.id = ?
-        "#,
+        ",
                 [user_id],
                 |row| {
-                    Ok(SettingsProfile {
+                    Ok(render::SettingsProfile {
                         display_name: row.get(0)?,
                         bio: row.get(1)?,
                         location: row.get(2)?,
@@ -156,116 +197,6 @@ pub(super) async fn settings_profile(
     .ok_or(AppError::Unauthorized)
 }
 
-pub(super) fn settings_profile_media(
-    picture_path: Option<&str>,
-    banner_path: Option<&str>,
-    allow_profile_pictures: bool,
-    allow_profile_banners: bool,
-) -> String {
-    let banner = banner_path.map_or_else(
-        || {
-            r#"<div class="settings-banner-preview placeholder" aria-hidden="true"></div>"#
-                .to_owned()
-        },
-        |path| {
-            format!(
-                r#"<img class="settings-banner-preview" src="{}" alt="">"#,
-                html_escape::encode_double_quoted_attribute(path)
-            )
-        },
-    );
-    let picture = picture_path.map_or_else(
-        || {
-            r#"<div class="settings-picture-preview placeholder" aria-hidden="true"></div>"#
-                .to_owned()
-        },
-        |path| {
-            format!(
-                r#"<img class="settings-picture-preview" src="{}" alt="">"#,
-                html_escape::encode_double_quoted_attribute(path)
-            )
-        },
-    );
-    let banner_controls = if allow_profile_banners {
-        settings_media_actions(
-            "settings-banner-actions",
-            "banner",
-            "banner",
-            "Change banner",
-            banner_path.map(|_| ("delete_banner", "delete_banner", "Remove banner")),
-        )
-    } else {
-        settings_media_disabled("Profile banners are disabled.")
-    };
-    let picture_controls = if allow_profile_pictures {
-        settings_media_actions(
-            "settings-picture-actions",
-            "profile_picture",
-            "profile_picture",
-            "Change profile picture",
-            picture_path.map(|_| {
-                (
-                    "delete_profile_picture",
-                    "delete_profile_picture",
-                    "Remove profile picture",
-                )
-            }),
-        )
-    } else {
-        settings_media_disabled("Profile pictures are disabled.")
-    };
-    format!(
-        r#"<div class="settings-profile-media"><div class="settings-banner-wrap settings-media-frame" data-profile-media-frame>{banner}{banner_controls}</div><div class="settings-picture-row"><div class="settings-picture-wrap settings-media-frame" data-profile-media-frame>{picture}{picture_controls}</div></div></div>"#
-    )
-}
-
-pub(super) fn settings_media_actions(
-    action_class: &str,
-    file_id: &str,
-    file_name: &str,
-    change_label: &str,
-    delete: Option<(&str, &str, &str)>,
-) -> String {
-    let delete_control =
-        delete.map_or_else(String::new, |(delete_id, delete_name, delete_label)| {
-            settings_media_delete_control(delete_id, delete_name, delete_label)
-        });
-    format!(
-        r#"<div class="settings-media-actions {action_class}">{}{delete_control}</div><span class="sr-only" aria-live="polite" data-profile-media-status></span>"#,
-        settings_media_file_control(file_id, file_name, change_label),
-        action_class = html_escape::encode_double_quoted_attribute(action_class),
-    )
-}
-
-pub(super) fn settings_media_file_control(input_id: &str, name: &str, label: &str) -> String {
-    let input_id = html_escape::encode_double_quoted_attribute(input_id);
-    let name = html_escape::encode_double_quoted_attribute(name);
-    let label_attr = html_escape::encode_double_quoted_attribute(label);
-    let label_text = html_escape::encode_text(label);
-    format!(
-        r#"<span class="settings-media-control"><input class="settings-media-input" id="{input_id}" name="{name}" type="file" accept="image/*" aria-label="{label_attr}" data-profile-media-file><label class="settings-media-icon-button settings-media-change" for="{input_id}" title="{label_attr}">{}<span class="sr-only">{label_text}</span></label></span>"#,
-        render::icon_svg("edit"),
-    )
-}
-
-pub(super) fn settings_media_delete_control(input_id: &str, name: &str, label: &str) -> String {
-    let input_id = html_escape::encode_double_quoted_attribute(input_id);
-    let name = html_escape::encode_double_quoted_attribute(name);
-    let label_attr = html_escape::encode_double_quoted_attribute(label);
-    let label_text = html_escape::encode_text(label);
-    format!(
-        r#"<span class="settings-media-control"><input class="settings-media-delete-input" id="{input_id}" name="{name}" type="checkbox" value="true" aria-label="{label_attr}" data-profile-media-delete><label class="settings-media-icon-button settings-media-remove" for="{input_id}" title="{label_attr}">{}<span class="sr-only">{label_text}</span></label></span>"#,
-        render::icon_svg("trash"),
-    )
-}
-
-pub(super) fn settings_media_disabled(message: &str) -> String {
-    format!(
-        r#"<p class="settings-media-disabled">{}</p>"#,
-        html_escape::encode_text(message),
-    )
-}
-
 pub(super) fn settings_user_list(
     users: &[(i64, String, String)],
     action_suffix: &str,
@@ -279,16 +210,16 @@ pub(super) fn settings_user_list(
     }
     let rows = users
         .iter()
-        .map(|(id, username, display_name)| {
-            format!(
+        .fold(String::new(), |mut html, (id, username, display_name)| {
+            let _ = write!(
+                html,
                 r#"<li><span><strong>{}</strong> <span class="muted">@{}</span></span>{}</li>"#,
                 html_escape::encode_text(display_name),
                 html_escape::encode_text(username),
                 small_form(&format!("/users/{id}{action_suffix}"), csrf, label, label,)
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("");
+            );
+            html
+        });
     format!(r#"<ul class="settings-item-list">{rows}</ul>"#)
 }
 
@@ -299,22 +230,20 @@ pub(super) fn settings_muted_word_list(words: &[social::MutedWord], csrf: &str) 
             "Posts containing muted words will be hidden.",
         );
     }
-    let rows = words
-        .iter()
-        .map(|word| {
-            format!(
-                r#"<li><span>{}</span>{}</li>"#,
-                html_escape::encode_text(&word.term),
-                small_form(
-                    &format!("/settings/muted-words/{}/remove", word.id),
-                    csrf,
-                    "Remove",
-                    "Remove muted word",
-                )
+    let rows = words.iter().fold(String::new(), |mut html, word| {
+        let _ = write!(
+            html,
+            r"<li><span>{}</span>{}</li>",
+            html_escape::encode_text(&word.term),
+            small_form(
+                &format!("/settings/muted-words/{}/remove", word.id),
+                csrf,
+                "Remove",
+                "Remove muted word",
             )
-        })
-        .collect::<Vec<_>>()
-        .join("");
+        );
+        html
+    });
     format!(r#"<ul class="settings-item-list">{rows}</ul>"#)
 }
 
@@ -343,30 +272,12 @@ pub(super) fn validate_profile_website(website: &str) -> AppResult<()> {
             "website URL contains unsupported control characters".to_owned(),
         ));
     }
-    if !is_safe_profile_website_url(website) {
+    if !crate::validation::is_safe_profile_website_url(website) {
         return Err(AppError::BadRequest(
             "website URL must start with http:// or https://".to_owned(),
         ));
     }
     Ok(())
-}
-
-pub(super) fn is_safe_profile_website_url(website: &str) -> bool {
-    website.parse::<Uri>().is_ok_and(|uri| {
-        matches!(uri.scheme_str(), Some("http" | "https")) && uri.authority().is_some()
-    })
-}
-
-pub(super) fn render_profile_website_link(website: &str) -> String {
-    let website = website.trim();
-    if website.is_empty() || !is_safe_profile_website_url(website) {
-        return String::new();
-    }
-    format!(
-        r#"<p class="profile-meta profile-website"><a href="{}" rel="noopener noreferrer nofollow">{}</a></p>"#,
-        html_escape::encode_double_quoted_attribute(website),
-        html_escape::encode_text(website)
-    )
 }
 
 pub(super) async fn mute(
@@ -413,10 +324,6 @@ pub(super) async fn settings_form(
     ))
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "the settings page template is assembled in one place so panels keep a consistent layout"
-)]
 pub(super) async fn settings_page(
     state: &AppState,
     user: &CurrentUser,
@@ -471,47 +378,15 @@ pub(super) async fn settings_page(
         state.settings.accounts.min_password_length,
         "confirm-new-password-requirement",
     );
-    let profile_media = settings_profile_media(
-        profile.picture_path.as_deref(),
-        profile.banner_path.as_deref(),
+    let profile_editor = render::profile_editor(
+        &profile,
+        csrf,
+        &profile_confirmation,
         state.settings.accounts.allow_profile_pictures,
         state.settings.accounts.allow_profile_banners,
     );
-    let profile_fields = format!(
-        r#"<div class="settings-fields settings-profile-fields"><label for="display_name">Display name</label><input id="display_name" name="display_name" value="{}"><label for="bio">Bio</label><textarea id="bio" name="bio">{}</textarea><label for="location">Location</label><input id="location" name="location" value="{}"><label for="website">Website</label><input id="website" type="url" name="website" value="{}"></div>"#,
-        html_escape::encode_double_quoted_attribute(profile.display_name.as_str()),
-        html_escape::encode_text(profile.bio.as_str()),
-        html_escape::encode_double_quoted_attribute(profile.location.as_str()),
-        html_escape::encode_double_quoted_attribute(profile.website.as_str()),
-    );
-    let preference_switches = [
-        settings_switch(
-            "nsfw_blur_enabled",
-            profile.nsfw_blur_enabled,
-            "Blur NSFW media",
-            "Hide NSFW media previews behind a reveal control.",
-        ),
-        settings_switch(
-            "liked_posts_public",
-            profile.liked_posts_public,
-            "Make liked posts public",
-            "Allow other people to view your Likes tab on your profile.",
-        ),
-        settings_switch(
-            "follow_approval_required",
-            profile.follow_approval_required,
-            "Require approval for new followers",
-            "New followers must be approved before they can follow you. Existing followers are kept, and pending requests are not affected.",
-        ),
-    ]
-    .join("");
-    let jump_links = r##"<nav class="settings-category-nav" aria-label="Settings sections"><a href="#profile-settings-form">Profile and privacy</a><a href="#muted-words">Muted words</a><a href="#blocked-users">Blocked and muted users</a><a href="#password">Password and username</a><a href="#account-data">Account data</a></nav>"##;
     let body = format!(
-        r#"{notice_html}<section class="panel settings-card settings-profile-editor" data-testid="settings-card"><div class="settings-editor-bar"><div><h1>Account settings</h1><p class="muted">Profile, privacy, media, and account controls.</p></div></div>{jump_links}<form id="profile-settings-form" method="post" enctype="multipart/form-data" class="settings-profile-form"><input type="hidden" name="csrf" value="{}"><div class="settings-section settings-section-media"><div class="settings-section-heading"><h2>Profile media</h2><p class="settings-section-help">Avatar and banner images for your profile header.</p></div>{}</div><div class="settings-section settings-section-profile"><div class="settings-section-heading"><h2>Profile</h2><p class="settings-section-help">Your name, bio, location, and link as shown on your profile.</p></div>{}</div><div class="settings-section settings-section-preferences"><div class="settings-section-heading"><h2>Preferences and privacy</h2><p class="settings-section-help">Control NSFW media blur and profile activity visibility.</p></div><div class="settings-switch-list">{}</div></div><div id="profile-save">{profile_confirmation}<div class="settings-form-actions"><button class="primary" type="submit">Save profile settings</button></div></div></form></section><div class="settings-grid"><section class="panel settings-card compact-panel settings-list-panel" id="blocked-users" data-testid="settings-card"><h2>Blocked users</h2>{blocked_confirmation}<p class="settings-section-help">Blocked accounts cannot follow or interact with you.</p>{}</section><section class="panel settings-card compact-panel settings-list-panel" id="muted-users" data-testid="settings-card"><h2>Muted users</h2>{muted_confirmation}<p class="settings-section-help">Muted accounts stay hidden from your views.</p>{}</section></div><section class="panel settings-card compact-panel settings-list-panel" id="muted-words" data-testid="settings-card"><h2>Muted words</h2>{word_confirmation}<p class="settings-section-help">Hide posts containing specific words or phrases.</p><form method="post" action="/settings/muted-words" class="inline-settings-form"><input type="hidden" name="csrf" value="{}"><label class="sr-only" for="muted-word">Word or phrase to mute</label><input id="muted-word" name="term" placeholder="Word or phrase" required><button type="submit">Add muted word</button></form>{}</section><section class="panel settings-card compact-panel settings-security-panel" id="password" data-testid="settings-card"><h2>Change password</h2>{password_confirmation}<p class="settings-section-help">Update the password used to sign in to this account.</p><form method="post" action="/settings/password" class="settings-password-form"><input type="hidden" name="csrf" value="{}"><label for="current_password">Current password</label><div class="password-control"><input id="current_password" name="current_password" type="password" autocomplete="current-password"><button type="button" class="password-toggle" data-password-toggle="current_password" aria-label="Show current password">Show</button></div><label for="new_password">New password</label><p class="field-help" id="new-password-requirement">{}</p><div class="password-control"><input id="new_password" name="new_password" type="password" autocomplete="new-password"{}><button type="button" class="password-toggle" data-password-toggle="new_password" aria-label="Show new password">Show</button></div><label for="confirm_new_password">Confirm new password</label><p class="field-help" id="confirm-new-password-requirement">{}</p><div class="password-control"><input id="confirm_new_password" name="confirm_new_password" type="password" autocomplete="new-password"{}><button type="button" class="password-toggle" data-password-toggle="confirm_new_password" aria-label="Show new password confirmation">Show</button></div><div class="settings-form-actions"><button type="submit">Change password</button></div></form></section>{username_panel}{account_data_panel}{delete_panel}"#,
-        html_escape::encode_double_quoted_attribute(&csrf),
-        profile_media,
-        profile_fields,
-        preference_switches,
+        r#"{notice_html}{profile_editor}<div class="settings-grid"><section class="panel settings-card compact-panel settings-list-panel" id="blocked-users" data-testid="settings-card"><h2>Blocked users</h2>{blocked_confirmation}<p class="settings-section-help">Blocked accounts cannot follow or interact with you.</p>{}</section><section class="panel settings-card compact-panel settings-list-panel" id="muted-users" data-testid="settings-card"><h2>Muted users</h2>{muted_confirmation}<p class="settings-section-help">Muted accounts stay hidden from your views.</p>{}</section></div><section class="panel settings-card compact-panel settings-list-panel" id="muted-words" data-testid="settings-card"><h2>Muted words</h2>{word_confirmation}<p class="settings-section-help">Hide posts containing specific words or phrases.</p><form method="post" action="/settings/muted-words" class="inline-settings-form"><input type="hidden" name="csrf" value="{}"><label class="sr-only" for="muted-word">Word or phrase to mute</label><input id="muted-word" name="term" placeholder="Word or phrase" required><button type="submit">Add muted word</button></form>{}</section><section class="panel settings-card compact-panel settings-security-panel" id="password" data-testid="settings-card"><h2>Change password</h2>{password_confirmation}<p class="settings-section-help">Update the password used to sign in to this account.</p><form method="post" action="/settings/password" class="settings-password-form"><input type="hidden" name="csrf" value="{}"><label for="current_password">Current password</label><div class="password-control"><input id="current_password" name="current_password" type="password" autocomplete="current-password"><button type="button" class="password-toggle" data-password-toggle="current_password" aria-label="Show current password">Show</button></div><label for="new_password">New password</label><p class="field-help" id="new-password-requirement">{}</p><div class="password-control"><input id="new_password" name="new_password" type="password" autocomplete="new-password"{}><button type="button" class="password-toggle" data-password-toggle="new_password" aria-label="Show new password">Show</button></div><label for="confirm_new_password">Confirm new password</label><p class="field-help" id="confirm-new-password-requirement">{}</p><div class="password-control"><input id="confirm_new_password" name="confirm_new_password" type="password" autocomplete="new-password"{}><button type="button" class="password-toggle" data-password-toggle="confirm_new_password" aria-label="Show new password confirmation">Show</button></div><div class="settings-form-actions"><button type="submit">Change password</button></div></form></section>{username_panel}{account_data_panel}{delete_panel}"#,
         settings_user_list(
             &blocked,
             "/unblock",
@@ -542,18 +417,6 @@ pub(super) async fn settings_page(
     page_layout(state, Some(user), Some(csrf), "Settings", &body).await
 }
 
-pub(super) fn settings_switch(id: &str, checked: bool, label: &str, help: &str) -> String {
-    let checked_attr = if checked { " checked" } else { "" };
-    let help_id = format!("{id}-help");
-    format!(
-        r#"<label class="settings-switch-row" for="{id}"><span class="settings-switch-copy"><span class="settings-switch-label">{label}</span><span class="settings-switch-help" id="{help_id}">{help}</span></span><span class="settings-switch-toggle"><input class="settings-switch-input" id="{id}" name="{id}" type="checkbox" role="switch" value="true"{checked_attr} aria-describedby="{help_id}"><span class="settings-switch-control" aria-hidden="true"></span></span></label>"#,
-        id = html_escape::encode_double_quoted_attribute(id),
-        help_id = html_escape::encode_double_quoted_attribute(&help_id),
-        label = html_escape::encode_text(label),
-        help = html_escape::encode_text(help),
-    )
-}
-
 pub(super) async fn settings_update(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -572,7 +435,7 @@ pub(super) async fn settings_update(
     outcome
 }
 
-pub(super) async fn apply_profile_update(
+async fn apply_profile_update(
     state: &AppState,
     headers: &HeaderMap,
     user: &CurrentUser,
@@ -915,7 +778,7 @@ pub(super) async fn create_delete_account_intent(
         .pool
         .call(move |conn| {
             Ok(conn.execute(
-                r#"
+                r"
                 UPDATE sessions
                 SET delete_account_token_hash = ?,
                     delete_account_token_expires_at = datetime('now', '+10 minutes')
@@ -923,7 +786,7 @@ pub(super) async fn create_delete_account_intent(
                   AND user_id = ?
                   AND revoked_at IS NULL
                   AND expires_at > CURRENT_TIMESTAMP
-                "#,
+                ",
                 params![delete_intent_hash, token_hash, user_id],
             )?)
         })
@@ -953,7 +816,7 @@ pub(super) async fn consume_delete_account_intent(
         .pool
         .call(move |conn| {
             Ok(conn.execute(
-                r#"
+                r"
                 UPDATE sessions
                 SET delete_account_token_hash = NULL,
                     delete_account_token_expires_at = NULL
@@ -963,7 +826,7 @@ pub(super) async fn consume_delete_account_intent(
                   AND expires_at > CURRENT_TIMESTAMP
                   AND delete_account_token_hash = ?
                   AND delete_account_token_expires_at > CURRENT_TIMESTAMP
-                "#,
+                ",
                 params![token_hash, user_id, delete_intent_hash],
             )? == 1)
         })

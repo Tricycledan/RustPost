@@ -53,3 +53,5 @@ app.sqlite3*
 
 # Local Codex guidance (intentionally not published)
 /rules.md
+AGENTS.md
+agents.md

@@ -39,6 +39,7 @@ pub async fn create_post_with_options(
     if user_id.is_none() && !settings.accounts.anonymous_mode_enabled {
         anyhow::bail!("anonymous posting is disabled");
     }
+    settings.posts.actions().check_reply(parent_post_id)?;
     if media_ids.len() > settings.posts.max_media_per_post {
         anyhow::bail!("too many media attachments");
     }
@@ -108,10 +109,6 @@ pub(super) struct PostInput {
     pub rate: Option<crate::rate_limit::Limit>,
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "post, poll, idempotency key, rate event and notifications must commit atomically"
-)]
 pub(super) fn insert_post_tx(
     tx: &rusqlite::Transaction<'_>,
     settings: &Settings,
@@ -151,6 +148,7 @@ pub(super) fn insert_post_tx(
             return Ok(id);
         }
     }
+    settings.posts.actions().check_reply(parent_post_id)?;
     if let Some(rate) = rate {
         crate::rate_limit::check_in_transaction(tx, rate)?;
     }
@@ -160,17 +158,15 @@ pub(super) fn insert_post_tx(
     );
     clean_post_text(text, settings.posts.max_text_chars, media_ids.len())?;
     anyhow::ensure!(
-        parent_post_id.is_none() || settings.posts.allow_replies,
-        "replies are disabled"
-    );
-    anyhow::ensure!(
         poll.is_none() || user_id.is_some(),
         "polls require an account"
     );
+    let reply_owner = if let (Some(parent_id), Some(actor_id)) = (parent_post_id, user_id) {
+        ensure_post_interaction_accessible_tx(tx, actor_id, parent_id)?
+    } else {
+        None
+    };
     let root_post_id = if let Some(parent_id) = parent_post_id {
-        if let Some(actor_id) = user_id {
-            ensure_post_interaction_accessible_tx(tx, actor_id, parent_id)?;
-        }
         let root = tx
             .query_row(
                 "SELECT COALESCE(root_post_id, id) FROM posts WHERE id = ? AND is_deleted = 0",
@@ -205,22 +201,18 @@ pub(super) fn insert_post_tx(
             params![post_id, media_id, i64::try_from(position)?],
         )?;
     }
-    let reply_owner = if let (Some(parent_id), Some(actor_id)) = (parent_post_id, user_id) {
+    if let Some(actor_id) = user_id {
         notify_post_owner_tx(
             tx,
-            parent_id,
+            reply_owner,
             actor_id,
             post_id,
             "reply",
             "replied to your post",
-        )?
-    } else {
-        None
-    };
-    if settings.posts.allow_mentions
-        && let Some(actor_id) = user_id
-    {
-        notify_mentioned_users_tx(tx, text, actor_id, post_id, reply_owner)?;
+        )?;
+        if settings.posts.allow_mentions {
+            notify_mentioned_users_tx(tx, text, actor_id, post_id, reply_owner)?;
+        }
     }
     if let Some(spec) = poll {
         polls::insert_tx(tx, post_id, spec)?;
@@ -250,7 +242,8 @@ pub(super) fn media_kind_counts_tx(
             )
             .optional()?;
         match media_kind.as_deref() {
-            Some("image") => image_count += 1,
+            // Markdown uses an existing non-video slot, including in drafts.
+            Some("image" | "markdown") => image_count += 1,
             Some("video") => video_count += 1,
             Some(_) => anyhow::bail!("media attachment has unsupported kind"),
             None => anyhow::bail!("media attachment not found"),
@@ -274,7 +267,7 @@ pub async fn edit_post(
         .call(move |conn| {
             let row = conn
                 .query_row(
-                    r#"
+                    r"
                 SELECT p.user_id, p.text,
                   CASE
                     WHEN ? IS NULL THEN 0
@@ -283,7 +276,7 @@ pub async fn edit_post(
                   (SELECT COUNT(*) FROM post_media WHERE post_id = p.id) AS media_count
                 FROM posts p
                 WHERE p.id = ? AND p.is_deleted = 0
-                "#,
+                ",
                     params![
                         edit_window_for_check.clone(),
                         edit_window_for_check,
@@ -342,11 +335,11 @@ pub async fn edit_post(
             return Ok(Err(EditPostError::WindowExpired));
         };
         let changed = tx.execute(
-            r#"
+            r"
             UPDATE posts
             SET text = ?, edited_at = CURRENT_TIMESTAMP
             WHERE id = ? AND user_id = ? AND is_deleted = 0 AND created_at >= datetime('now', ?)
-            "#,
+            ",
             params![text, post_id, user_id, edit_window_modifier],
         )?;
         if changed == 0 {
@@ -451,12 +444,12 @@ pub async fn profile_activity_visible(
     }
     pool.call(move |conn| {
         let hidden: i64 = conn.query_row(
-            r#"
+            r"
             SELECT
               EXISTS(SELECT 1 FROM blocks WHERE blocker_id = ? AND blocked_id = ?)
               OR EXISTS(SELECT 1 FROM mutes WHERE muter_id = ? AND muted_id = ?)
               OR EXISTS(SELECT 1 FROM blocks WHERE blocker_id = ? AND blocked_id = ?)
-            "#,
+            ",
             params![viewer_id, user_id, viewer_id, user_id, user_id, viewer_id],
             |row| row.get(0),
         )?;
@@ -496,42 +489,37 @@ pub async fn post_thread(
 }
 
 pub async fn repost(pool: &SqlitePool, user_id: i64, post_id: i64) -> anyhow::Result<bool> {
-    pool.call(move |conn| {
-        let tx = conn.transaction()?;
-        ensure_post_interaction_accessible_tx(&tx, user_id, post_id)?;
-        let owner: Option<i64> = tx
-            .query_row(
-                "SELECT user_id FROM posts WHERE id = ? AND is_deleted = 0",
-                [post_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if owner.is_none() {
-            anyhow::bail!("post not found");
-        }
-        if owner == Some(user_id) {
-            anyhow::bail!("cannot repost your own post");
-        }
-        let changed = tx.execute(
-            "INSERT OR IGNORE INTO reposts (user_id, post_id) VALUES (?, ?)",
-            params![user_id, post_id],
-        )?;
-        if changed == 0 {
+    PostActions::ALL.repost(pool, user_id, post_id).await
+}
+
+impl PostActions {
+    pub async fn repost(
+        self,
+        pool: &SqlitePool,
+        user_id: i64,
+        post_id: i64,
+    ) -> anyhow::Result<bool> {
+        pool.call(move |conn| {
+            let tx = conn.transaction()?;
+            self.require(PostAction::Repost)?;
+            let owner = ensure_post_interaction_accessible_tx(&tx, user_id, post_id)?;
+            if !query::can_reshare(user_id, owner) {
+                anyhow::bail!("cannot repost your own post");
+            }
+            let changed = tx.execute(
+                "INSERT OR IGNORE INTO reposts (user_id, post_id) VALUES (?, ?)",
+                params![user_id, post_id],
+            )?;
+            if changed == 0 {
+                tx.commit()?;
+                return Ok(false);
+            }
+            notify_post_owner_tx(&tx, owner, user_id, post_id, "repost", "reposted your post")?;
             tx.commit()?;
-            return Ok(false);
-        }
-        notify_post_owner_tx(
-            &tx,
-            post_id,
-            user_id,
-            post_id,
-            "repost",
-            "reposted your post",
-        )?;
-        tx.commit()?;
-        Ok(true)
-    })
-    .await
+            Ok(true)
+        })
+        .await
+    }
 }
 
 pub async fn create_quote_post(
@@ -541,6 +529,8 @@ pub async fn create_quote_post(
     quote_post_id: i64,
     text: &str,
 ) -> anyhow::Result<QuotePostOutcome> {
+    let actions = settings.posts.actions();
+    actions.require(PostAction::Quote)?;
     let text = clean_post_text(text, settings.posts.max_text_chars, 0)?;
     let duplicate_text = text.clone();
     let existing_post_id = pool
@@ -549,11 +539,11 @@ pub async fn create_quote_post(
             ensure_quote_target_accessible_tx(&tx, user_id, quote_post_id)?;
             let existing_post_id = tx
                 .query_row(
-                    r#"
+                    r"
                     SELECT id FROM posts
                     WHERE user_id = ? AND quote_post_id = ? AND text = ? AND is_deleted = 0
                     ORDER BY id DESC LIMIT 1
-                    "#,
+                    ",
                     params![user_id, quote_post_id, duplicate_text],
                     |row| row.get(0),
                 )
@@ -573,7 +563,8 @@ pub async fn create_quote_post(
     let allow_mentions = settings.posts.allow_mentions;
     pool.call(move |conn| {
         let tx = conn.transaction()?;
-        ensure_quote_target_accessible_tx(&tx, user_id, quote_post_id)?;
+        actions.require(PostAction::Quote)?;
+        let quote_owner = ensure_quote_target_accessible_tx(&tx, user_id, quote_post_id)?;
         let changed = tx.execute(
             "INSERT OR IGNORE INTO posts (user_id, text, quote_post_id) VALUES (?, ?, ?)",
             params![user_id, text, quote_post_id],
@@ -582,20 +573,20 @@ pub async fn create_quote_post(
             tx.last_insert_rowid()
         } else {
             tx.query_row(
-                r#"
+                r"
                 SELECT id FROM posts
                 WHERE user_id = ? AND quote_post_id = ? AND text = ? AND is_deleted = 0
                 ORDER BY id DESC LIMIT 1
-                "#,
+                ",
                 params![user_id, quote_post_id, text],
                 |row| row.get(0),
             )?
         };
         if changed > 0 {
             replace_youtube_embeds_tx(&tx, post_id, &youtube_embeds)?;
-            let quote_owner = notify_post_owner_tx(
+            notify_post_owner_tx(
                 &tx,
-                quote_post_id,
+                quote_owner,
                 user_id,
                 post_id,
                 "quote",
@@ -620,7 +611,15 @@ pub async fn quote_target_preview(
     post_id: i64,
 ) -> anyhow::Result<QuotePreview> {
     let previews = pool
-        .call(move |conn| quote_previews(conn, viewer_id, &[post_id]))
+        .call(move |conn| {
+            let tx = conn.transaction()?;
+            if let Some(user_id) = viewer_id {
+                ensure_quote_target_accessible_tx(&tx, user_id, post_id)?;
+            }
+            let previews = quote_previews(&tx, viewer_id, &[post_id])?;
+            tx.commit()?;
+            Ok(previews)
+        })
         .await?;
     previews
         .get(&post_id)

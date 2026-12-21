@@ -288,7 +288,7 @@ const MENTION_QUERY_MAX_CHARS: usize = 32;
 /// SQL fragment that hides notifications whose actor is blocked in either
 /// direction, muted, or whose post text matches one of the recipient's muted
 /// words. Binds `VIEWER_FILTER_BINDINGS` copies of the recipient's user id.
-const NOTIFICATION_VISIBLE_SQL: &str = r#"
+const NOTIFICATION_VISIBLE_SQL: &str = r"
   AND (
     n.actor_user_id IS NULL
     OR (
@@ -304,7 +304,7 @@ const NOTIFICATION_VISIBLE_SQL: &str = r#"
       WHERE mw.user_id = ? AND rustpost_muted_word_match(COALESCE(p.text, ''), mw.normalized_term)
     )
   )
-"#;
+";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct NotificationGroupKey {
@@ -339,6 +339,8 @@ impl ViewerRelation {
     }
 }
 
+mod actions;
+pub(crate) use actions::{DisabledAction, PostAction, PostActions};
 mod posting;
 pub use posting::{
     PostOptions, create_post, create_post_with_options, create_quote_post, edit_post,

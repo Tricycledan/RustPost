@@ -47,6 +47,11 @@ pub struct LogSnapshot {
 }
 
 impl Logs {
+    #[cfg(test)]
+    pub(crate) fn test_subscriber(&self) -> impl Subscriber + Send + Sync + 'static + use<> {
+        tracing_subscriber::registry().with(Capture(self.clone()))
+    }
+
     pub fn snapshot(&self) -> LogSnapshot {
         self.inner.lock().map_or_else(
             |_| LogSnapshot {
@@ -151,7 +156,9 @@ impl Logs {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
             if worker.is_finished() {
-                let _ = worker.join();
+                if worker.join().is_err() {
+                    self.disk_state("[UNAVAILABLE] event sink worker panicked");
+                }
             } else {
                 self.disk_state(
                     "[STALE] event sink still draining; final records may be unavailable",
@@ -250,6 +257,10 @@ struct SafeMessage {
 }
 fn safe_diagnostic(value: &str) -> Option<&'static str> {
     match value {
+        "automatic backup scheduler" => Some("automatic backup scheduler"),
+        "account maintenance worker" => Some("account maintenance worker"),
+        "scheduled publishing worker" => Some("scheduled publishing worker"),
+        "media conversion worker" => Some("media conversion worker"),
         "permission denied" => Some("permission denied"),
         "required file/directory missing" => Some("required file/directory missing"),
         "storage full" => Some("storage full"),
@@ -277,16 +288,25 @@ impl Visit for SafeMessage {
         // Compare a bounded temporary, never store arbitrary values. Display
         // formatting can contain secrets, so unknown messages are omitted too.
         let mut bounded = Bounded::default();
-        let _ = std::fmt::write(&mut bounded, format_args!("{value:?}"));
+        if std::fmt::write(&mut bounded, format_args!("{value:?}")).is_err() {
+            return;
+        }
         self.message = match bounded.0.as_str() {
             "runtime paths ready" => Some("runtime paths ready"),
             "RustPost listening" => Some("RustPost listening"),
             "RustPost command failed" => Some("RustPost command failed"),
+            "terminal console worker failed" => Some("terminal console worker failed"),
+            "console metrics worker failed" => Some("console metrics worker failed"),
+            "required service worker exited" => Some("required service worker exited"),
             "pending media deletion recovery failed" => {
                 Some("pending media deletion recovery failed")
             }
             "temp file cleanup failed" => Some("temp file cleanup failed"),
             "temp cleanup worker failed" => Some("temp cleanup worker failed"),
+            "upload reservation cleanup failed" => Some("upload reservation cleanup failed"),
+            "media cleanup could not verify references" => {
+                Some("media cleanup could not verify references")
+            }
             "rate limit event pruning failed" => Some("rate limit event pruning failed"),
             "session pruning failed" => Some("session pruning failed"),
             "scheduled account deletion finalization failed" => {
@@ -306,6 +326,8 @@ impl Visit for SafeMessage {
                 Some("Tor startup failed; clearnet continues")
             }
             "Tor onion stream forwarding failed" => Some("Tor forwarding failed"),
+            "FFmpeg process termination failed" => Some("FFmpeg process termination failed"),
+            "FFmpeg process wait failed" => Some("FFmpeg process wait failed"),
             "ffmpeg unavailable; uploads will safely fall back to allowed originals" => {
                 Some("FFmpeg unavailable; original-media fallback")
             }
@@ -349,13 +371,19 @@ pub fn init() -> Logs {
     STORE
         .get_or_init(|| {
             let logs = Logs::default();
-            let _ = logs.start_output();
+            if logs.start_output().is_err() {
+                logs.record("[UNAVAILABLE] cannot start terminal log output".to_owned());
+            }
             let filter = EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| EnvFilter::new("rustpost=info,tower_http=info"));
-            let _ = tracing_subscriber::registry()
+            if tracing_subscriber::registry()
                 .with(filter)
                 .with(Capture(logs.clone()))
-                .try_init();
+                .try_init()
+                .is_err()
+            {
+                logs.record("[UNAVAILABLE] cannot install event capture".to_owned());
+            }
             logs
         })
         .clone()

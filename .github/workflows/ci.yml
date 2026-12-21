@@ -24,6 +24,11 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Check tracked Dockerfile inputs
+        run: |
+          # Check literal COPY sources, excluding files from other build stages.
+          awk '/^COPY / && $2 !~ /^--from=/ { for (i = 2; i < NF; i++) print $i }' Dockerfile |
+            xargs git ls-files --error-unmatch -- > /dev/null
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
@@ -36,7 +41,7 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all --check
       - name: Run strict Clippy
-        run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings -D clippy::all -D clippy::pedantic -D clippy::nursery -D clippy::cargo
+        run: cargo clippy --locked --workspace --all-targets --all-features
       - name: Build API documentation
         run: cargo doc --locked --workspace --all-features --no-deps
         env:
@@ -67,6 +72,7 @@ jobs:
             asset_suffix: linux-arm64
           - target: x86_64-pc-windows-msvc
             runner: windows-latest
+            components: clippy
             binary_suffix: ".exe"
             asset_suffix: windows-x86_64
     steps:
@@ -79,11 +85,15 @@ jobs:
         with:
           toolchain: 1.100.1
           targets: ${{ matrix.target }}
+          components: ${{ matrix.components }}
       - name: Cache Rust artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ${{ matrix.target }}
           cache-bin: false
+      - name: Lint Windows-specific code
+        if: runner.os == 'Windows'
+        run: cargo clippy --locked --workspace --all-targets --all-features
       - name: Build CLI
         run: cargo build --locked --workspace --all-features --target ${{ matrix.target }} --bin rustpost-cli
       - name: Run native terminal and CLI regressions

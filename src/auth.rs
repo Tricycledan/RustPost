@@ -1,3 +1,5 @@
+use std::fmt::Write as _;
+
 use anyhow::Context as _;
 use argon2::password_hash::{PasswordHasher as _, PasswordVerifier as _, phc::PasswordHash};
 use argon2::{Algorithm, Argon2, Params, Version};
@@ -185,11 +187,11 @@ pub async fn prune_stale_sessions(pool: &SqlitePool, grace_days: i64) -> anyhow:
     let modifier = format!("-{grace_days} days");
     pool.call(move |conn| {
         let changed = conn.execute(
-            r#"
+            r"
             DELETE FROM sessions
             WHERE (revoked_at IS NOT NULL AND datetime(revoked_at) < datetime('now', ?1))
                OR datetime(expires_at) < datetime('now', ?1)
-            "#,
+            ",
             [modifier],
         )?;
         Ok(changed)
@@ -320,7 +322,7 @@ pub async fn current_user(
     let token_hash = hash_token(&token);
     pool.call(move |conn| {
         conn.query_row(
-            r#"
+            r"
         SELECT u.id, u.username, u.display_name, u.is_admin, u.is_suspended, u.theme,
                u.nsfw_blur_enabled, u.must_change_password, u.deletion_scheduled_at
         FROM sessions s
@@ -328,7 +330,7 @@ pub async fn current_user(
         WHERE s.token_hash = ? AND s.revoked_at IS NULL
           AND datetime(s.expires_at) > CURRENT_TIMESTAMP
           AND u.is_deleted = 0
-        "#,
+        ",
             [token_hash],
             |row| {
                 Ok(CurrentUser {
@@ -440,7 +442,7 @@ fn cookie_value(name: &str, value: &str, secure: bool, max_age: Option<u64>) -> 
         cookie.push_str("; Secure");
     }
     if let Some(max_age) = max_age {
-        cookie.push_str(&format!("; Max-Age={max_age}"));
+        let _ = write!(cookie, "; Max-Age={max_age}");
     }
     cookie
 }
