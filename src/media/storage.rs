@@ -132,29 +132,13 @@ pub fn reject_path_tricks(filename: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Only fixed extensions can reach a path. Preserve the historical fallback
-/// extensions for additional formats recognized by the content probe.
 fn safe_extension(mime: &str, kind: MediaKind) -> anyhow::Result<&'static str> {
-    match (kind, mime) {
-        (MediaKind::Image, "image/jpeg") => Ok("jpg"),
-        (MediaKind::Image, "image/png") => Ok("png"),
-        (MediaKind::Image, "image/gif") => Ok("gif"),
-        (MediaKind::Image, "image/webp") => Ok("webp"),
-        (MediaKind::Video, "video/webm") => Ok("webm"),
-        (MediaKind::Video, "video/quicktime") => Ok("mov"),
-        (MediaKind::Markdown, markdown::MIME) => Ok("md"),
-        (MediaKind::Image, other)
-            if other.starts_with("image/") && infer::is_mime_supported(other) =>
-        {
-            Ok("img")
-        }
-        (MediaKind::Video, other)
-            if other.starts_with("video/") && infer::is_mime_supported(other) =>
-        {
-            Ok("mp4")
-        }
-        _ => anyhow::bail!("unsupported media type for upload path"),
-    }
+    anyhow::ensure!(
+        MediaKind::sniffable(mime) == Some(kind)
+            || (kind == MediaKind::Markdown && mime == markdown::MIME),
+        "unsupported media type for upload path"
+    );
+    Ok(kind.extension(mime))
 }
 
 #[cfg(test)]

@@ -176,7 +176,7 @@ pub(super) async fn validate_canonical_media(
     expected_hash: &str,
 ) -> bool {
     if candidate.media_kind != expected_kind.as_str()
-        || !mime_matches_kind(&candidate.mime_type, expected_kind)
+        || MediaKind::from_mime(&candidate.mime_type) != Some(expected_kind)
     {
         return false;
     }
@@ -246,30 +246,9 @@ pub(super) fn path_extension_matches_mime(
     media_kind: MediaKind,
     mime_type: &str,
 ) -> bool {
-    let Some(extension) = path
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .map(str::to_ascii_lowercase)
-    else {
+    let Some(extension) = path.extension() else {
         return false;
     };
-    match (media_kind, mime_type) {
-        (MediaKind::Image, "image/jpeg") => extension == "jpg" || extension == "jpeg",
-        (MediaKind::Image, "image/png") => extension == "png",
-        (MediaKind::Image, "image/gif") => extension == "gif",
-        (MediaKind::Image, "image/webp") => extension == "webp",
-        (MediaKind::Video, "video/webm") => extension == "webm",
-        (MediaKind::Video, "video/quicktime") => extension == "mov",
-        (MediaKind::Video, _) => extension == "mp4",
-        (MediaKind::Image, _) => extension == "img",
-        (MediaKind::Markdown, _) => extension == "md" && mime_type == markdown::MIME,
-    }
-}
-
-pub(super) fn mime_matches_kind(mime_type: &str, media_kind: MediaKind) -> bool {
-    match media_kind {
-        MediaKind::Image => mime_type.starts_with("image/"),
-        MediaKind::Video => mime_type.starts_with("video/"),
-        MediaKind::Markdown => mime_type == markdown::MIME,
-    }
+    extension.eq_ignore_ascii_case(media_kind.extension(mime_type))
+        || (mime_type == "image/jpeg" && extension.eq_ignore_ascii_case("jpeg"))
 }

@@ -8,6 +8,8 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use crate::media::MediaKind;
+
 pub const DEFAULT_POST_EDIT_WINDOW_SECONDS: u64 = 15;
 pub const MAX_POST_EDIT_WINDOW_SECONDS: u64 = 300;
 pub const DEFAULT_DELETION_GRACE_PERIOD_DAYS: u64 = 30;
@@ -425,25 +427,29 @@ impl Settings {
             anyhow::bail!("media.vp9_crf must be 0–63");
         }
         self.media.vp9_deadline.parse::<VideoEncodingSpeed>()?;
-        for (key, types) in [
+        for (key, kind, types) in [
             (
                 "media.allowed_image_mime_types",
+                MediaKind::Image,
                 &self.media.allowed_image_mime_types,
             ),
             (
                 "media.allowed_video_mime_types",
+                MediaKind::Video,
                 &self.media.allowed_video_mime_types,
             ),
         ] {
+            let mut seen = std::collections::BTreeSet::new();
             for mime in types {
-                if mime.split_once('/').is_none_or(|(kind, subtype)| {
-                    kind.is_empty() || subtype.is_empty() || subtype.contains('/')
-                }) || !mime
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"/-+._".contains(&b))
-                {
-                    anyhow::bail!("{key} contains an invalid MIME type");
-                }
+                anyhow::ensure!(
+                    MediaKind::sniffable(mime) == Some(kind),
+                    "{key} must use supported lowercase MIME types beginning with {}/",
+                    kind.as_str()
+                );
+                anyhow::ensure!(
+                    seen.insert(mime),
+                    "{key} must list each MIME type only once"
+                );
             }
         }
         let streams = self.tor.max_concurrent_streams;
@@ -460,6 +466,91 @@ impl Settings {
         }
         Ok(())
     }
+}
+
+#[test]
+fn media_lists_have_the_same_rules_in_config_and_admin() -> anyhow::Result<()> {
+    use crate::admin::{
+        DeepSettingsField as Field, DeepSettingsForm, parse_deep_settings_form, write_deep_settings,
+    };
+    use anyhow::Context as _;
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("settings.toml");
+    let current = Settings::default();
+    let original = toml::to_string(&current)?;
+    let image = Field::AllowedImageMimeTypes;
+    let video = Field::AllowedVideoMimeTypes;
+    for (images, videos, invalid) in [
+        (
+            current.media.allowed_image_mime_types.join("\n").as_str(),
+            current.media.allowed_video_mime_types.join("\n").as_str(),
+            None,
+        ),
+        ("", "", None),
+        ("image/bmp\nimage/jpeg", "video/mpeg", None),
+        ("Image/png", "", Some(image)),
+        ("", "video/MP4", Some(video)),
+        ("image/png\nimage/png", "", Some(image)),
+        ("image/png", "image/png", Some(video)),
+        ("video/webm", "video/webm", Some(image)),
+        ("video/mp4", "", Some(image)),
+        ("", "text/markdown", Some(video)),
+        ("image//png", "", Some(image)),
+        ("", "video/", Some(video)),
+        ("image/not-sniffable", "", Some(image)),
+    ] {
+        let mut candidate = current.clone();
+        candidate.media.allowed_image_mime_types = images.lines().map(str::to_owned).collect();
+        candidate.media.allowed_video_mime_types = videos.lines().map(str::to_owned).collect();
+        let raw = toml::to_string(&candidate)?;
+        fs::write(&path, &raw)?;
+        let cli = Config::load(Some(dir.path()), None, true);
+        assert_eq!(fs::read_to_string(&path)?, raw);
+
+        fs::write(&path, &original)?;
+        let form = DeepSettingsForm::from_settings(&candidate);
+        let admin = parse_deep_settings_form(&form, &current);
+        let saved = write_deep_settings(&path, &candidate);
+        if let Some(field) = invalid {
+            let key = format!("media.{}", field.toml_key());
+            assert!(
+                cli.err()
+                    .context("CLI accepted invalid MIME list")?
+                    .to_string()
+                    .contains(&key)
+            );
+            assert!(
+                admin
+                    .err()
+                    .context("admin accepted invalid MIME list")?
+                    .to_string()
+                    .contains(field.label())
+            );
+            assert!(
+                saved
+                    .err()
+                    .context("saved invalid MIME list")?
+                    .to_string()
+                    .contains(&key)
+            );
+            assert_eq!(fs::read_to_string(&path)?, original);
+        } else {
+            cli?;
+            let values = admin?;
+            saved?;
+            let stored = Settings::load(&path)?;
+            assert_eq!(
+                stored.media.allowed_image_mime_types,
+                values.allowed_image_mime_types
+            );
+            assert_eq!(
+                stored.media.allowed_video_mime_types,
+                values.allowed_video_mime_types
+            );
+        }
+    }
+    Ok(())
 }
 
 #[test]

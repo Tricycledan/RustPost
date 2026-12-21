@@ -29,29 +29,31 @@ pub async fn set_media_nsfw(
 }
 
 pub(super) fn classify(settings: &Settings, mime: &str, bytes: u64) -> anyhow::Result<MediaKind> {
-    if settings
+    let media = &settings.media;
+    let kind =
+        MediaKind::sniffable(mime).ok_or_else(|| anyhow::anyhow!("unsupported media type"))?;
+    let (allowed, limit) = match kind {
+        MediaKind::Image => (&media.allowed_image_mime_types, media.max_image_size),
+        MediaKind::Video => (&media.allowed_video_mime_types, media.max_video_size),
+        MediaKind::Markdown => anyhow::bail!("unsupported media type"),
+    };
+    anyhow::ensure!(
+        allowed.iter().any(|entry| entry == mime),
+        "unsupported media type"
+    );
+    anyhow::ensure!(bytes <= limit, "{} exceeds maximum size", kind.as_str());
+    Ok(kind)
+}
+
+#[test]
+fn an_unvalidated_image_list_cannot_admit_a_video() {
+    let mut settings = Settings::default();
+    settings
         .media
         .allowed_image_mime_types
-        .iter()
-        .any(|allowed| allowed == mime)
-    {
-        if bytes > settings.media.max_image_size {
-            anyhow::bail!("image exceeds maximum size");
-        }
-        return Ok(MediaKind::Image);
-    }
-    if settings
-        .media
-        .allowed_video_mime_types
-        .iter()
-        .any(|allowed| allowed == mime)
-    {
-        if bytes > settings.media.max_video_size {
-            anyhow::bail!("video exceeds maximum size");
-        }
-        return Ok(MediaKind::Video);
-    }
-    anyhow::bail!("unsupported media type");
+        .push("video/mp4".to_owned());
+    settings.media.allowed_video_mime_types.clear();
+    assert!(classify(&settings, "video/mp4", 1).is_err());
 }
 
 pub(super) async fn convert_or_original(

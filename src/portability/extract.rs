@@ -509,14 +509,8 @@ pub(super) fn validate_media_documents(
         if !ids.insert(document.id) {
             anyhow::bail!("media.json contains duplicate media id {}", document.id);
         }
-        if !matches!(document.media_kind.as_str(), "image" | "video" | "markdown") {
-            anyhow::bail!("media {} has an unsupported media kind", document.id);
-        }
-        let matches_kind = match document.media_kind.as_str() {
-            "markdown" => document.mime_type == crate::media::markdown::MIME,
-            kind => document.mime_type.starts_with(&format!("{kind}/")),
-        };
-        if !matches_kind
+        if crate::media::MediaKind::from_mime(&document.mime_type)
+            .is_none_or(|kind| kind.as_str() != document.media_kind)
             || document.mime_type.chars().count() > 255
             || document.mime_type.chars().any(char::is_control)
         {

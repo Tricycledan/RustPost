@@ -152,11 +152,59 @@ impl ProfileMediaSlot {
 }
 
 impl MediaKind {
-    fn as_str(self) -> &'static str {
+    pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::Image => "image",
             Self::Video => "video",
             Self::Markdown => "markdown",
+        }
+    }
+
+    /// Family agreement is independent of this instance's upload lists.
+    /// Format-1 archives can have mixed-case subtypes, checked against the
+    /// actual bytes by the importer before normalization.
+    pub(crate) fn from_mime(mime: &str) -> Option<Self> {
+        if mime == markdown::MIME {
+            return Some(Self::Markdown);
+        }
+        let (family, subtype) = mime.split_once('/')?;
+        if subtype.is_empty()
+            || !subtype
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-+._".contains(&b))
+        {
+            return None;
+        }
+        match family {
+            "image" => Some(Self::Image),
+            "video" => Some(Self::Video),
+            _ => None,
+        }
+    }
+
+    /// New binary uploads must be identifiable by the content probe.
+    pub(crate) fn sniffable(mime: &str) -> Option<Self> {
+        Self::from_mime(mime)
+            .filter(|kind| *kind != Self::Markdown && infer::is_mime_supported(mime))
+    }
+
+    /// Use fixed extensions, including the historical fallbacks for custom lists.
+    pub(crate) fn extension(self, mime: &str) -> &'static str {
+        match self {
+            Self::Image => match mime {
+                "image/jpeg" => "jpg",
+                "image/png" => "png",
+                "image/gif" => "gif",
+                "image/webp" => "webp",
+                _ => "img",
+            },
+            Self::Video => match mime {
+                "video/webm" => "webm",
+                "video/quicktime" => "mov",
+                // MP4 and historical custom video types both use .mp4.
+                _ => "mp4",
+            },
+            Self::Markdown => "md",
         }
     }
 }

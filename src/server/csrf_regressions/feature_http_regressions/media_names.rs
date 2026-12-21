@@ -4,9 +4,20 @@ use std::fs;
 
 use super::*;
 
+mod admission;
+
 const IMAGE: &str = "family-marker.jpg";
 const VIDEO: &str = "location-marker.mov";
 const MP4: &[u8] = b"\0\0\0\x14ftypisom\0\0\0\0isom";
+
+async fn post_attachment(f: &Fixture, name: &str, bytes: &[u8]) -> anyhow::Result<u16> {
+    let (body, headers) = super::super::multipart(&[
+        ("csrf", None, f.session.csrf_token.as_bytes()),
+        ("text", None, name.as_bytes()),
+        ("media", Some(name), bytes),
+    ]);
+    Ok(f.request("POST", "/posts", &body, headers).await?.0)
+}
 
 fn opaque(path: &str, directory: &str, extension: &str) -> anyhow::Result<Uuid> {
     let name = path
@@ -21,6 +32,9 @@ fn opaque(path: &str, directory: &str, extension: &str) -> anyhow::Result<Uuid> 
 
 struct Attachment {
     owner: i64,
+    kind: String,
+    mime: String,
+    state: String,
     public: String,
     original: Option<String>,
     thumbnail: Option<String>,
@@ -35,7 +49,8 @@ async fn attachment(f: &Fixture, name: &'static str) -> anyhow::Result<Attachmen
     f.state.pool.call(move |conn| {
         let mut query = conn.prepare(
             "SELECT owner_user_id, public_path, original_public_path, thumbnail_public_path,
-                    canonical_media_id, alt_text, is_nsfw, byte_len, stored_path, original_path, thumbnail_path
+                    canonical_media_id, alt_text, is_nsfw, byte_len, stored_path, original_path, thumbnail_path,
+                    media_kind, mime_type, conversion_state
              FROM media WHERE original_filename=?",
         )?;
         let mut rows = query.query([name])?;
@@ -49,6 +64,9 @@ async fn attachment(f: &Fixture, name: &'static str) -> anyhow::Result<Attachmen
             alt: row.get(5)?,
             nsfw: row.get(6)?,
             size: usize::try_from(row.get::<_, i64>(7)?)?,
+            kind: row.get(11)?,
+            mime: row.get(12)?,
+            state: row.get(13)?,
         };
         for (column, url) in [(8, Some(&item.public)), (9, item.original.as_ref()), (10, item.thumbnail.as_ref())] {
             let path = row.get::<_, Option<String>>(column)?.map(std::path::PathBuf::from);
