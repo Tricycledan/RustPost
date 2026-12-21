@@ -1,5 +1,9 @@
 # RustPost
 
+<p align="center">
+  <img src="docs/assets/branding/rustpost-mascot.png" width="340" alt="RustPost’s anime courier mascot holding up a phone with a community post.">
+</p>
+
 **Your own small social network, on your own computer or server.**
 
 [![CI](https://img.shields.io/github/actions/workflow/status/csd113/RustPost/ci.yml?branch=dev&label=CI)](https://github.com/csd113/RustPost/actions/workflows/ci.yml)
