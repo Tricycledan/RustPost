@@ -109,10 +109,6 @@ pub(super) struct PostInput {
     pub rate: Option<crate::rate_limit::Limit>,
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "post, poll, idempotency key, rate event and notifications must commit atomically"
-)]
 pub(super) fn insert_post_tx(
     tx: &rusqlite::Transaction<'_>,
     settings: &Settings,

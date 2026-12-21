@@ -97,11 +97,69 @@ codegen-units = 1
 strip = true
 
 [lints.rust]
+warnings = { level = "deny", priority = -1 }
 unsafe_code = "forbid"
 
 [lints.clippy]
+all = { level = "deny", priority = -1 }
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
+ignore_without_reason = "deny"
+should_panic_without_expect = "deny"
+cargo_common_metadata = "deny"
+negative_feature_names = "deny"
+redundant_feature_names = "deny"
+wildcard_dependencies = "deny"
+
+# Requests, uploads and restored values cross integer, UTF-8 and path boundaries.
+as_conversions = "deny"
+cast_possible_truncation = "deny"
+cast_possible_wrap = "deny"
+cast_precision_loss = "deny"
+cast_sign_loss = "deny"
+checked_conversions = "deny"
+fallible_impl_from = "deny"
+invalid_upcast_comparisons = "deny"
+path_buf_push_overwrite = "deny"
+read_zero_byte_vec = "deny"
+string_slice = "deny"
+unchecked_time_subtraction = "deny"
+
+# Preserve errors and make unexpected exits and state transitions visible.
 unwrap_used = "deny"
 expect_used = "deny"
 panic = "deny"
 todo = "deny"
 unimplemented = "deny"
+unreachable = "deny"
+exit = "deny"
+dbg_macro = "deny"
+unused_result_ok = "deny"
+match_wild_err_arm = "deny"
+match_wildcard_for_single_variants = "deny"
+match_same_arms = "deny"
+debug_assert_with_mut_call = "deny"
+mixed_read_write_in_expression = "deny"
+suspicious_operation_groupings = "deny"
+
+# Clippy's normal checks already cover locks and RefCell borrows across await.
+future_not_send = "deny"
+unused_async = "deny"
+large_futures = "deny"
+large_stack_arrays = "deny"
+large_stack_frames = "deny"
+mem_forget = "deny"
+significant_drop_in_scrutinee = "deny"
+significant_drop_tightening = "deny"
+
+# Keep request parsing, database queries and HTML rendering allocation-conscious.
+collection_is_never_read = "deny"
+format_collect = "deny"
+format_push_string = "deny"
+implicit_clone = "deny"
+inefficient_to_string = "deny"
+needless_collect = "deny"
+needless_pass_by_value = "deny"
+or_fun_call = "deny"
+redundant_clone = "deny"
+unnecessary_join = "deny"

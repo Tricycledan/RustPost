@@ -39,10 +39,6 @@ impl From<&str> for Theme {
 }
 
 #[derive(Debug, Clone)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "independent session and account flags match persisted user state"
-)]
 pub struct CurrentUser {
     pub id: i64,
     pub username: String,

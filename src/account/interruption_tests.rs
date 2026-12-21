@@ -71,7 +71,10 @@ fn interrupted_scrub_preserves_committed_media() -> anyhow::Result<()> {
         } else {
             tx.commit()?;
         }
-        // Exit without dropping the transaction, connection, or cleanup state.
+        #[expect(
+            clippy::exit,
+            reason = "the crash-recovery child must exit without running transaction or cleanup destructors"
+        )]
         std::process::exit(42);
     }
 

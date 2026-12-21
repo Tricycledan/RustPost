@@ -245,23 +245,26 @@ async fn run_ffmpeg(path: &str, args: &[String], duration: Duration) -> anyhow::
         )
     })
     .await;
-    match result {
-        Ok(Ok((status, stdout, stderr))) => Ok(Output {
-            status,
-            stdout,
-            stderr,
-        }),
-        Ok(Err(error)) => {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            Err(error.into())
+    let failure = match result {
+        Ok(Ok((status, stdout, stderr))) => {
+            return Ok(Output {
+                status,
+                stdout,
+                stderr,
+            });
         }
-        Err(_) => {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            anyhow::bail!("ffmpeg timed out");
+        Ok(Err(error)) => error.into(),
+        Err(_) => anyhow::anyhow!("ffmpeg timed out"),
+    };
+    // Tokio's kill waits on success. If it fails, still try to reap the
+    // child and preserve the original timeout or pipe error for the caller.
+    if let Err(error) = child.kill().await {
+        tracing::warn!(%error, "FFmpeg process termination failed");
+        if let Err(error) = child.wait().await {
+            tracing::warn!(%error, "FFmpeg process wait failed");
         }
     }
+    Err(failure)
 }
 
 /// Drain continuously to avoid pipe deadlocks, retaining only a bounded tail.
@@ -414,15 +417,10 @@ fn video_webm_args(settings: &MediaSettings, input: &Path, output: &Path) -> Vec
 }
 
 pub fn stderr_summary(stderr: &[u8]) -> String {
-    String::from_utf8_lossy(stderr)
-        .lines()
-        .rev()
-        .take(8)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect::<Vec<_>>()
-        .join("\n")
+    let text = String::from_utf8_lossy(stderr);
+    let mut tail = text.lines().rev().take(8).collect::<Vec<_>>();
+    tail.reverse();
+    tail.join("\n")
 }
 
 #[cfg(test)]
@@ -432,6 +430,16 @@ mod tests {
     const ENCODERS: &str =
         "Encoders:\n V....D libwebp WebP\n V....D libvpx-vp9 VP9\n A....D libopus Opus\n";
     const MUXERS: &str = "Formats:\n  E webm WebM\n  E webp WebP\n";
+
+    #[test]
+    fn stderr_summary_preserves_order_and_normalizes_line_endings() {
+        assert_eq!(stderr_summary(b""), "");
+        assert_eq!(stderr_summary(b"one\r\n\r\n\xff\n"), "one\n\n\u{fffd}");
+        assert_eq!(
+            stderr_summary(b"1\n2\n3\n4\n5\n6\n7\n8\n9\n"),
+            "2\n3\n4\n5\n6\n7\n8\n9"
+        );
+    }
 
     #[test]
     fn recipes_require_exact_encoders_and_muxers() {

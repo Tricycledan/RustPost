@@ -206,8 +206,8 @@ fn rewrite_settings_toml(
     for field in &fields {
         let section = field.toml_section();
         let key = field.toml_key();
-        let value = &after_values[section][key];
-        if value == &before_values[section][key] {
+        let value = setting_value(&after_values, section, key)?;
+        if value == setting_value(&before_values, section, key)? {
             continue;
         }
         if let Some(existing) = spans
@@ -225,14 +225,17 @@ fn rewrite_settings_toml(
     for (section, lines) in missing {
         if let Some(table) = spans.get(section) {
             let span = table.span();
-            if raw[span.start..].starts_with('{') {
+            let table_text = raw.get(span.clone()).context("invalid TOML table span")?;
+            if table_text.starts_with('{') {
                 // Insert inside the opening brace, preserving existing keys and comments.
                 let start = span.start + 1;
                 let comma = if table.get_ref().is_empty() { "" } else { "," };
                 edits.push((start..start, format!(" {}{comma}", lines.join(", "))));
             } else {
                 // Keep any trailing comment on the table header.
-                let end = raw[span.end..]
+                let end = raw
+                    .get(span.end..)
+                    .context("invalid TOML table end")?
                     .find('\n')
                     .map_or(raw.len(), |i| span.end + i);
                 edits.push((end..end, format!("\n{}", lines.join("\n"))));
@@ -247,6 +250,9 @@ fn rewrite_settings_toml(
     edits.sort_by_key(|(left, _)| std::cmp::Reverse(left.start));
     let mut rewritten = raw.to_owned();
     for (span, value) in edits {
+        rewritten
+            .get(span.clone())
+            .context("invalid TOML edit span")?;
         rewritten.replace_range(span, &value);
     }
     let parsed: Settings =
@@ -257,11 +263,22 @@ fn rewrite_settings_toml(
         let section = field.toml_section();
         let key = field.toml_key();
         anyhow::ensure!(
-            saved[section][key] == after_values[section][key],
+            setting_value(&saved, section, key)? == setting_value(&after_values, section, key)?,
             "Failed to update {section}.{key}"
         );
     }
     Ok(rewritten)
+}
+
+fn setting_value<'a>(
+    settings: &'a toml::Value,
+    section: &str,
+    key: &str,
+) -> anyhow::Result<&'a toml::Value> {
+    settings
+        .get(section)
+        .and_then(|table| table.get(key))
+        .with_context(|| format!("Missing setting {section}.{key}"))
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
@@ -401,10 +418,6 @@ LIMIT __LIMIT__
 ";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "independent investigation flags mirror user and moderation state"
-)]
 pub struct AdminUserInvestigation {
     pub id: i64,
     pub username: String,

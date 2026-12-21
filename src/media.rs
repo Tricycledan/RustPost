@@ -55,12 +55,6 @@ struct StoredVariant {
     stderr: String,
 }
 
-#[derive(Debug, Clone)]
-struct OriginalVariant {
-    path: PathBuf,
-    public_path: String,
-}
-
 struct UploadContext<'a> {
     pool: &'a SqlitePool,
     settings: &'a Settings,
@@ -122,10 +116,9 @@ impl Drop for StagedUploadGuard {
         if let Err(error) = std::fs::remove_file(&self.path)
             && error.kind() != std::io::ErrorKind::NotFound
         {
-            tracing::debug!(
-                path = %self.path.display(),
-                error = %error,
-                "failed to remove staged upload during guard drop"
+            tracing::warn!(
+                diagnostic = crate::console::operations::failure_reason(&error.into()),
+                "temp file cleanup failed"
             );
         }
     }

@@ -1,17 +1,6 @@
-#![allow(
-    clippy::missing_const_for_fn,
-    clippy::missing_errors_doc,
-    clippy::multiple_crate_versions,
-    clippy::must_use_candidate
-)]
-
 pub mod account;
 pub mod admin;
 pub mod auth;
-#[expect(
-    clippy::semicolon_if_nothing_returned,
-    reason = "the backup scheduler is excluded from the lint cleanup"
-)]
 pub mod backup;
 pub mod cli;
 pub mod compression;

@@ -4,10 +4,6 @@ use super::*;
 
 /// Applies the import in one transaction, retaining file ownership through
 /// commit even if the HTTP client disconnects while the job is queued.
-#[expect(
-    clippy::too_many_lines,
-    reason = "the import transaction inserts every record family in one auditable block"
-)]
 pub(super) async fn apply_import(
     pool: &SqlitePool,
     user_id: i64,

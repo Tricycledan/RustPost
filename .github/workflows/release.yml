@@ -32,7 +32,7 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all --check
       - name: Run strict Clippy
-        run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings -D clippy::all -D clippy::pedantic -D clippy::nursery -D clippy::cargo
+        run: cargo clippy --locked --workspace --all-targets --all-features
       - name: Build API documentation
         run: cargo doc --locked --workspace --all-features --no-deps
         env:

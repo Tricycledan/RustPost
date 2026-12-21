@@ -71,11 +71,7 @@ impl State {
         let slot = if self.help { 6 } else { self.tab };
         match key {
             KeyCode::Char('q' | 'Q') if !self.stopping => self.confirm = true,
-            KeyCode::Char('1'..='6') => {
-                if let KeyCode::Char(ch) = key {
-                    self.tab = (ch as usize) - ('1' as usize);
-                }
-            }
+            KeyCode::Char(ch) if let Some(tab) = "123456".find(ch) => self.tab = tab,
             KeyCode::Tab | KeyCode::Right => self.tab = (self.tab + 1) % VIEWS.len(),
             KeyCode::BackTab | KeyCode::Left => {
                 self.tab = (self.tab + VIEWS.len() - 1) % VIEWS.len();
@@ -611,6 +607,21 @@ mod tests {
             .iter()
             .map(ratatui::buffer::Cell::symbol)
             .collect()
+    }
+
+    #[test]
+    fn number_keys_select_only_the_six_views() {
+        let context = context();
+        let (shutdown, _) = watch::channel(false);
+        let mut state = State::default();
+        for (tab, key) in ('1'..='6').enumerate() {
+            state.key(KeyCode::Char(key), &context, &shutdown);
+            assert_eq!(state.tab, tab);
+        }
+        for key in ['0', '7', '１'] {
+            state.key(KeyCode::Char(key), &context, &shutdown);
+            assert_eq!(state.tab, VIEWS.len() - 1);
+        }
     }
 
     #[test]

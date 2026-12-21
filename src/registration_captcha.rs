@@ -57,9 +57,11 @@ impl RegistrationCaptchaStore {
     pub async fn create_challenge(&self) -> anyhow::Result<RegistrationCaptchaChallenge> {
         let token = Uuid::new_v4().to_string();
         let answer = challenge_answer()?;
-        let image_data_uri = captcha_image_data_uri(&answer)?;
-        let expires_at = Instant::now() + CAPTCHA_TTL;
         let answer_digest = answer_digest(&token, &answer);
+        let image_data_uri = tokio::task::spawn_blocking(move || captcha_image_data_uri(&answer))
+            .await
+            .context("CAPTCHA rendering task failed")??;
+        let expires_at = Instant::now() + CAPTCHA_TTL;
 
         let mut challenges = self.challenges.lock().await;
         remove_expired(&mut challenges, Instant::now());
@@ -117,7 +119,7 @@ fn challenge_answer() -> anyhow::Result<String> {
     getrandom::fill(&mut bytes).context("failed to generate CAPTCHA randomness")?;
     Ok(bytes
         .iter()
-        .map(|byte| CAPTCHA_CHARS[usize::from(*byte) % CAPTCHA_CHARS.len()] as char)
+        .map(|byte| char::from(CAPTCHA_CHARS[usize::from(*byte) % CAPTCHA_CHARS.len()]))
         .collect())
 }
 
@@ -150,4 +152,26 @@ fn normalize_answer(answer: &str) -> String {
 
 fn remove_expired(challenges: &mut HashMap<String, StoredChallenge>, now: Instant) {
     challenges.retain(|_, challenge| challenge.expires_at > now);
+}
+
+#[tokio::test]
+async fn rendered_challenge_is_a_png_and_consumed_once() -> anyhow::Result<()> {
+    let store = RegistrationCaptchaStore::default();
+    let challenge = store.create_challenge().await?;
+    let encoded = challenge
+        .image_data_uri
+        .strip_prefix("data:image/png;base64,")
+        .context("missing image data URI")?;
+    let bytes = base64::engine::general_purpose::STANDARD.decode(encoded)?;
+    assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+    let token = Some(challenge.token.as_str());
+    assert_eq!(
+        store.validate(token, Some("!")).await,
+        Err(RegistrationCaptchaError::Incorrect)
+    );
+    assert_eq!(
+        store.validate(token, Some("!")).await,
+        Err(RegistrationCaptchaError::ExpiredOrUsed)
+    );
+    Ok(())
 }

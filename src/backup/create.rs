@@ -14,10 +14,6 @@ pub fn create_backup(paths: &RuntimePaths, include_tor_keys: bool) -> anyhow::Re
     )
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "backup creation is a linear archive assembly pipeline"
-)]
 pub(super) fn create_backup_inner(
     paths: &RuntimePaths,
     include_tor_keys: bool,

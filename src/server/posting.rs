@@ -258,10 +258,6 @@ pub(super) async fn parse_post_create(
     outcome.map(|()| form)
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "ordered multipart parsing keeps CSRF-before-upload checks and cleanup ownership together"
-)]
 pub(super) async fn fill_post_create_form(
     state: &AppState,
     headers: &HeaderMap,
@@ -277,10 +273,10 @@ pub(super) async fn fill_post_create_form(
         .await
         .map_err(|err| AppError::BadRequest(err.to_string()))?
     {
-        let Some(name) = field.name().map(ToOwned::to_owned) else {
+        let Some(name) = field.name() else {
             continue;
         };
-        match name.as_str() {
+        match name {
             "text" => {
                 // Multipart encodes a textarea line break as CRLF. Count it as one.
                 form.text = read_form_text(field).await?.replace("\r\n", "\n");
@@ -349,8 +345,8 @@ pub(super) async fn fill_post_create_form(
                     }
                 }
             }
-            name if name.starts_with("alt_") => {
-                let index: usize = name[4..]
+            name if let Some(index) = name.strip_prefix("alt_") => {
+                let index: usize = index
                     .parse()
                     .map_err(|_| AppError::BadRequest("invalid description index".to_owned()))?;
                 let text = read_form_text(field).await?;
@@ -359,8 +355,8 @@ pub(super) async fn fill_post_create_form(
                 }
                 form.descriptions.insert(index, text);
             }
-            name if name.starts_with("existing_alt_") => {
-                let id: i64 = name[13..].parse().map_err(|_| {
+            name if let Some(id) = name.strip_prefix("existing_alt_") => {
+                let id: i64 = id.parse().map_err(|_| {
                     AppError::BadRequest("invalid attachment description".to_owned())
                 })?;
                 let text = read_form_text(field).await?;

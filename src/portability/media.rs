@@ -241,19 +241,21 @@ mod tests {
         }).await?;
         let staged = paths.tmp_dir.join("import");
         fs::write(&staged, b"new")?;
-        let entry = |id, bytes: &[u8]| ValidatedMedia {
-            id,
-            original_filename: "private-marker.png".to_owned(),
-            mime_type: "image/png".to_owned(),
-            media_kind: "image".to_owned(),
-            byte_len: bytes.len() as u64,
-            alt_text: String::new(),
-            is_nsfw: false,
-            sha256: hex_lower(&Sha256::digest(bytes)),
-            archive_path: format!("media/{id}.png"),
-            staged_path: staged.clone(),
+        let entry = |id, bytes: &[u8]| -> anyhow::Result<ValidatedMedia> {
+            Ok(ValidatedMedia {
+                id,
+                original_filename: "private-marker.png".to_owned(),
+                mime_type: "image/png".to_owned(),
+                media_kind: "image".to_owned(),
+                byte_len: u64::try_from(bytes.len())?,
+                alt_text: String::new(),
+                is_nsfw: false,
+                sha256: hex_lower(&Sha256::digest(bytes)),
+                archive_path: format!("media/{id}.png"),
+                staged_path: staged.clone(),
+            })
         };
-        let entries = [entry(1, b"existing"), entry(2, b"new")];
+        let entries = [entry(1, b"existing")?, entry(2, b"new")?];
         // Stop between file installation and transferring the guards to the DB worker.
         let (sender, receiver) = tokio::sync::oneshot::channel();
         let task = tokio::spawn(async move {

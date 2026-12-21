@@ -397,6 +397,29 @@ async fn each_conversion_and_profile_thumbnail_claims_a_fresh_key() -> anyhow::R
 
 #[cfg(unix)]
 #[tokio::test]
+async fn converted_profile_discards_only_the_unwanted_original() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut settings, ffmpeg) = converter(dir.path())?;
+    settings.media.keep_original_uploads = false;
+    let f = Fixture::configured(settings, ffmpeg).await?;
+    let (body, headers) = super::super::multipart(&[
+        ("csrf", None, f.session.csrf_token.as_bytes()),
+        ("display_name", None, b"Profile"),
+        ("profile_picture", Some(IMAGE), &png()?),
+    ]);
+    assert_eq!(f.request("POST", "/settings", &body, headers).await?.0, 303);
+    let avatar = attachment(&f, IMAGE).await?;
+    assert!(avatar.original.is_none());
+    assert_eq!(fs::read_dir(&f.state.paths.uploads_originals)?.count(), 0);
+    let thumbnail = avatar.thumbnail.context("missing thumbnail")?;
+    public_upload(&f, &avatar.public, None).await?;
+    public_upload(&f, &thumbnail, None).await?;
+    assert_eq!(f.files()?.len(), 2);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn queued_conversion_keeps_legacy_input_and_names_the_new_variant_independently()
 -> anyhow::Result<()> {
     let f = restored().await?;

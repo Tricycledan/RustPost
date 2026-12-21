@@ -84,10 +84,6 @@ pub async fn import_account(
 /// is written outside the staging directory, and byte limits are enforced
 /// incrementally while entries stream so a compressed bomb never expands past
 /// `limits.expanded_bytes` on disk or in memory.
-#[expect(
-    clippy::too_many_lines,
-    reason = "one ordered pass validates paths, documents, and streamed media together"
-)]
 pub(super) fn extract_archive(
     archive_path: &Path,
     staging: &Path,
@@ -493,10 +489,6 @@ pub(super) fn parse_document<T: serde::de::DeserializeOwned>(
     serde_json::from_slice(bytes).with_context(|| format!("{name} is not a valid JSON document"))
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "media documents are validated in two passes over ids, paths, bytes, and sniffed content"
-)]
 pub(super) fn validate_media_documents(
     documents: &[MediaDocument],
     extracted: &ExtractedArchive,

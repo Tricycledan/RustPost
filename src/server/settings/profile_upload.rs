@@ -50,22 +50,22 @@ async fn fill_profile_update_form(
         .await
         .map_err(|err| AppError::BadRequest(err.to_string()))?
     {
-        let Some(name) = field.name().map(ToOwned::to_owned) else {
+        let Some(name) = field.name() else {
             continue;
         };
-        if name == "csrf" {
-            if csrf_seen {
-                return Err(AppError::Csrf);
-            }
-            csrf_seen = true;
-        }
-        match name.as_str() {
-            "csrf" | "display_name" | "bio" | "location" | "website" => {
-                fill_profile_text_field(form, &name, field).await?;
-                if name == "csrf" {
-                    validate_csrf(&state.pool, headers, &form.csrf_token).await?;
+        match name {
+            "csrf" => {
+                if csrf_seen {
+                    return Err(AppError::Csrf);
                 }
+                csrf_seen = true;
+                form.csrf_token = read_form_text(field).await?;
+                validate_csrf(&state.pool, headers, &form.csrf_token).await?;
             }
+            "display_name" => form.display_name = read_form_text(field).await?,
+            "bio" => form.bio = read_form_text(field).await?,
+            "location" => form.location = read_form_text(field).await?,
+            "website" => form.website = read_form_text(field).await?,
             "nsfw_blur_enabled" => form.nsfw_blur_enabled = true,
             "liked_posts_public" => form.liked_posts_public = true,
             "follow_approval_required" => form.follow_approval_required = true,
@@ -81,24 +81,6 @@ async fn fill_profile_update_form(
             }
             _ => {}
         }
-    }
-    Ok(())
-}
-
-/// Reads one of the plain text profile fields into the parsed form.
-async fn fill_profile_text_field(
-    form: &mut ParsedProfileUpdate,
-    name: &str,
-    field: Field<'_>,
-) -> AppResult<()> {
-    let text = read_form_text(field).await?;
-    match name {
-        "csrf" => form.csrf_token = text,
-        "display_name" => form.display_name = text,
-        "bio" => form.bio = text,
-        "location" => form.location = text,
-        "website" => form.website = text,
-        _ => {}
     }
     Ok(())
 }

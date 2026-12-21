@@ -25,10 +25,6 @@ pub fn layout_with_csrf(
     )
 }
 
-#[expect(
-    clippy::option_if_let_else,
-    reason = "keep the signed-in and guest navigation branches in reading order"
-)]
 pub fn layout_with_context(
     user: Option<&CurrentUser>,
     csrf: Option<&str>,

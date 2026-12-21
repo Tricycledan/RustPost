@@ -944,11 +944,6 @@ mod admin_routes;
 
 mod configuration;
 use configuration::{load_deep_settings, render_media_jobs_report};
-#[expect(
-    clippy::needless_raw_string_hashes,
-    clippy::unnecessary_join,
-    reason = "the backup route markup is outside the ownership and lint cleanup"
-)]
 mod backups;
 use backups::{
     admin_backup_settings_update, admin_backups, admin_create_backup, admin_download_backup,

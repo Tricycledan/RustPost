@@ -91,10 +91,6 @@ pub struct ServerSettings {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "independent serialized operator settings must keep their existing keys and types"
-)]
 pub struct AccountSettings {
     pub registration_enabled: bool,
     #[serde(default)]
@@ -124,10 +120,6 @@ pub struct AccountSettings {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "independent serialized operator settings must keep their existing keys and types"
-)]
 pub struct PostSettings {
     pub max_text_chars: usize,
     #[serde(default = "default_post_edit_window_seconds")]
@@ -146,10 +138,6 @@ pub struct PostSettings {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "independent serialized operator settings must keep their existing keys and types"
-)]
 pub struct MediaSettings {
     pub ffmpeg_path: String,
     pub convert_images_to_webp: bool,
@@ -458,9 +446,10 @@ impl Settings {
                 }
             }
         }
-        if self.tor.max_concurrent_streams == 0
-            || self.tor.max_concurrent_streams
-                > (u32::MAX as usize).min(tokio::sync::Semaphore::MAX_PERMITS)
+        let streams = self.tor.max_concurrent_streams;
+        if streams == 0
+            || u32::try_from(streams).is_err()
+            || streams > tokio::sync::Semaphore::MAX_PERMITS
         {
             anyhow::bail!(
                 "tor.max_concurrent_streams must be positive and fit the runtime stream limit"
@@ -470,6 +459,20 @@ impl Settings {
             anyhow::bail!("tor.bootstrap_timeout_secs must be between 1 and 3600 seconds");
         }
         Ok(())
+    }
+}
+
+#[test]
+fn tor_stream_limit_must_fit_arti_and_the_runtime() {
+    let mut settings = Settings::default();
+    let maximum = usize::try_from(u32::MAX)
+        .unwrap_or(usize::MAX)
+        .min(tokio::sync::Semaphore::MAX_PERMITS);
+    settings.tor.max_concurrent_streams = maximum;
+    assert!(settings.validate().is_ok());
+    for invalid in [0, maximum + 1, usize::MAX] {
+        settings.tor.max_concurrent_streams = invalid;
+        assert!(settings.validate().is_err());
     }
 }
 
@@ -514,10 +517,6 @@ pub fn write_default_if_missing(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "the generated settings template is intentionally kept in one readable TOML block"
-)]
 fn default_settings_toml() -> String {
     let settings = Settings::default();
 

@@ -89,7 +89,9 @@ impl Console {
     pub async fn finish(self) {
         self.done.store(true, std::sync::atomic::Ordering::Relaxed);
         // Poll is bounded to 50ms; admitted workers have already been drained.
-        let _ = self.handle.await;
+        if !matches!(self.handle.await, Ok(Ok(()))) {
+            tracing::warn!("terminal console worker failed");
+        }
     }
 }
 

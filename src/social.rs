@@ -18,10 +18,6 @@ pub struct AccountView {
 }
 
 #[derive(Debug, Clone)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "independent viewer flags combine account, post, and interaction state"
-)]
 pub struct PostView {
     pub event_id: String,
     pub event_kind: TimelineEventKind,
@@ -261,10 +257,6 @@ pub struct FollowRequestView {
 /// The viewer's relationship to a profile, used to render accurate controls
 /// and profile states instead of always showing unused actions.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "independent relationship directions and states may coexist"
-)]
 pub struct ProfileRelationship {
     pub following: bool,
     /// The viewer has a pending follow request to this profile.
@@ -355,10 +347,6 @@ pub use posting::{
     post_for_request, post_thread, profile_activity_visible, profile_pinned_post,
     profile_tab_timeline, profile_timeline, quote_target_preview, repost, timeline, unrepost,
 };
-#[expect(
-    clippy::similar_names,
-    reason = "directional relationship parameters match the database column names"
-)]
 mod relationships;
 pub(crate) use relationships::follow_in_transaction;
 pub use relationships::{

@@ -52,15 +52,15 @@ pub(super) async fn vote(
     Form(fields): Form<Vec<(String, String)>>,
 ) -> AppResult<Response> {
     let user = require_active_user(&state, &headers).await?;
-    let tokens = fields
+    let mut tokens = fields
         .iter()
         .filter(|(key, _)| key == "csrf")
-        .map(|(_, value)| value)
-        .collect::<Vec<_>>();
-    if tokens.len() != 1 {
+        .map(|(_, value)| value);
+    let token = tokens.next().ok_or(AppError::Csrf)?;
+    if tokens.next().is_some() {
         return Err(AppError::Csrf);
     }
-    validate_csrf(&state.pool, &headers, tokens[0]).await?;
+    validate_csrf(&state.pool, &headers, token).await?;
     let choices = fields
         .iter()
         .filter(|(key, _)| key == "choice")

@@ -1,5 +1,3 @@
-#![allow(clippy::multiple_crate_versions)]
-
 use std::io::Write as _;
 
 #[tokio::main]

@@ -29,6 +29,17 @@ fn multipart(fields: &[(&str, String)], image: Option<&[u8]>) -> Vec<u8> {
 const FORM: &str = "Content-Type: application/x-www-form-urlencoded\r\n";
 
 impl Fixture {
+    async fn grant_admin(&self) -> anyhow::Result<()> {
+        let user = self.user_id;
+        self.state
+            .pool
+            .call(move |conn| {
+                conn.execute("UPDATE users SET is_admin = 1 WHERE id = ?", [user])?;
+                Ok(())
+            })
+            .await
+    }
+
     async fn count(&self, table: &'static str) -> anyhow::Result<i64> {
         self.state
             .pool
@@ -81,17 +92,72 @@ async fn raw(
 }
 
 #[tokio::test]
+async fn export_cleans_up_after_download_or_cancelled_worker_handoff() -> anyhow::Result<()> {
+    use tokio::sync::oneshot;
+
+    let fixture = Fixture::new(7, 10).await?;
+    let initial = fixture.files()?;
+    let (status, response) = raw(
+        &fixture,
+        "GET",
+        "/settings/export",
+        Some(&fixture.session.token),
+        &[],
+        "",
+    )
+    .await?;
+    assert_eq!(status, 200);
+    assert!(
+        response
+            .windows(6)
+            .any(|bytes| bytes == b"\r\n\r\n\x1f\x8b")
+    );
+    assert_eq!(fixture.files()?, initial);
+
+    let state = &fixture.state;
+    let archive = state.paths.tmp_dir.join("account-export-cancelled.tar.gz");
+    let (installed, ready) = oneshot::channel();
+    let (resume, wait) = oneshot::channel();
+    let export = portability::export_account_with(
+        &state.pool,
+        &state.paths,
+        fixture.user_id,
+        archive.clone(),
+        portability::ArchiveLimits::from_settings(&state.settings),
+        move |report| {
+            let path = tempfile::TempPath::try_from_path(report.archive_path)?;
+            installed
+                .send(())
+                .map_err(|()| anyhow::anyhow!("request already gone"))?;
+            wait.blocking_recv()?;
+            Ok(path)
+        },
+    );
+    // Drop the request while the blocking worker still owns the completed archive.
+    tokio::select! {
+        signal = ready => signal?,
+        result = export => anyhow::bail!("export finished before handoff: {result:?}"),
+    }
+    assert!(archive.try_exists()?);
+    resume
+        .send(())
+        .map_err(|()| anyhow::anyhow!("export worker stopped"))?;
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while archive.try_exists()? {
+            tokio::task::yield_now().await;
+        }
+        Ok::<_, std::io::Error>(())
+    })
+    .await??;
+    assert_eq!(fixture.files()?, initial);
+    Ok(())
+}
+
+#[tokio::test]
 async fn deep_settings_preview_and_confirm_storage_on_restart() -> anyhow::Result<()> {
     const PATH: &str = "/admin/deep-settings";
     let f = Fixture::new(30, 10).await?;
-    let user = f.user_id;
-    f.state
-        .pool
-        .call(move |conn| {
-            conn.execute("UPDATE users SET is_admin = 1 WHERE id = ?", [user])?;
-            Ok(())
-        })
-        .await?;
+    f.grant_admin().await?;
     let paths = &f.state.paths;
     let generated = f.directory.path().join("generated.toml");
     crate::config::write_default_if_missing(&generated)?;
@@ -136,8 +202,107 @@ async fn deep_settings_preview_and_confirm_storage_on_restart() -> anyhow::Resul
     assert!(saved.contains("Settings saved successfully"));
     assert!(saved.contains("Restart pending. Running value: 0."));
     assert_eq!(f.state.settings.storage.max_upload_bytes, 0);
+    let (_, stale) = f.form(PATH, &confirm, "").await?;
+    assert!(stale.contains("Settings changed since this form was opened"));
+    assert_eq!(
+        hidden_value(&stale, "revision")?,
+        hidden_value(&saved, "revision")?
+    );
+    assert_eq!(f.count("admin_audit_log").await?, 1);
     let restarted = crate::config::Config::load(Some(&paths.data_dir), None, false)?;
     assert_eq!(restarted.settings.storage.max_upload_bytes, 4096);
+    Ok(())
+}
+
+#[tokio::test]
+async fn disconnected_settings_save_keeps_both_locks_through_the_write() -> anyhow::Result<()> {
+    use tokio::sync::oneshot;
+    use tokio::time::{Duration, timeout};
+
+    let f = Fixture::new(30, 10).await?;
+    let state = f.state.clone();
+    let user = f.user_id;
+    let (started, writing) = oneshot::channel();
+    let (finish, resume) = oneshot::channel();
+    let save = tokio::spawn(async move {
+        let guard = state.configuration_write_lock.clone().lock_owned().await;
+        let mut settings = state.settings.clone();
+        settings.backup.retention_keep_last = 17;
+        configuration::write_settings(&state, guard, user, "update_backup_settings", move |path| {
+            started
+                .send(())
+                .map_err(|_| anyhow::anyhow!("test stopped"))?;
+            resume.blocking_recv()?;
+            admin::write_backup_settings(path, &settings)
+        })
+        .await
+    });
+    timeout(Duration::from_secs(10), writing).await??;
+    save.abort();
+    assert!(matches!(save.await, Err(err) if err.is_cancelled()));
+    assert!(f.state.configuration_write_lock.try_lock().is_err());
+    assert!(crate::runtime::snapshot_lease(&f.state.paths, true).is_err());
+    finish
+        .send(())
+        .map_err(|_| anyhow::anyhow!("save worker stopped"))?;
+    let _guard = timeout(
+        Duration::from_secs(10),
+        f.state.configuration_write_lock.lock(),
+    )
+    .await?;
+    assert_eq!(
+        Settings::load(&f.state.paths.settings_path)?
+            .backup
+            .retention_keep_last,
+        17
+    );
+    assert_eq!(f.count("admin_audit_log").await?, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn backup_download_requires_admin_and_preserves_the_archive() -> anyhow::Result<()> {
+    let f = Fixture::new(30, 10).await?;
+    let path = f.state.paths.backups_dir.join("rustpost-fixture.tar");
+    let bytes = vec![0xab; 64 * 1024 + 1];
+    std::fs::write(&path, &bytes)?;
+    let download = "/admin/backups/download/rustpost-fixture.tar";
+    let cookie = Some(f.session.token.as_str());
+    assert_eq!(raw(&f, "GET", download, cookie, &[], "").await?.0, 403);
+    f.grant_admin().await?;
+    let (status, response) = raw(&f, "GET", download, cookie, &[], "").await?;
+    assert_eq!(status, 200);
+    assert!(response.ends_with(&bytes));
+    assert_eq!(std::fs::read(path)?, bytes);
+    let missing = "/admin/backups/download/rustpost-missing.tar";
+    assert_eq!(raw(&f, "GET", missing, cookie, &[], "").await?.0, 404);
+    Ok(())
+}
+
+#[tokio::test]
+async fn backup_settings_save_requires_admin_and_preserves_other_settings() -> anyhow::Result<()> {
+    let f = Fixture::new(30, 10).await?;
+    let path = "/admin/backups/settings";
+    let form = format!(
+        "csrf={}&enabled=true&automatic_enabled=true&automatic_interval_minutes=720&retention_keep_last=4&retention_max_age_days=8",
+        f.session.csrf_token
+    );
+    let original = std::fs::read(&f.state.paths.settings_path)?;
+    assert_eq!(f.form(path, &form, "").await?.0, 403);
+    assert_eq!(std::fs::read(&f.state.paths.settings_path)?, original);
+    f.grant_admin().await?;
+    let invalid = form.replace("retention_keep_last=4", "retention_keep_last=0");
+    let (_, rejected) = f.form(path, &invalid, "").await?;
+    assert!(!rejected.contains("Backup settings saved."));
+    assert_eq!(std::fs::read(&f.state.paths.settings_path)?, original);
+    let (status, saved) = f.form(path, &form, "").await?;
+    assert_eq!(status, 200);
+    assert!(saved.contains("Backup settings saved."));
+    let updated = Settings::load(&f.state.paths.settings_path)?;
+    assert_eq!(updated.backup.retention_keep_last, 4);
+    assert_eq!(updated.backup.retention_max_age_days, 8);
+    assert_eq!(updated.moderation.posts_per_minute, 10);
+    assert_eq!(f.count("admin_audit_log").await?, 1);
     Ok(())
 }
 
@@ -604,6 +769,30 @@ async fn reply_rollback_and_lost_response_keep_request_key_semantics() -> anyhow
 }
 
 #[tokio::test]
+async fn invalid_description_indices_reject_an_already_staged_post() -> anyhow::Result<()> {
+    let f = Fixture::new(30, 5).await?;
+    let initial = f.files()?;
+    for field in [
+        "alt_é",
+        "alt_18446744073709551616",
+        "existing_alt_9223372036854775808",
+    ] {
+        let (body, headers) = super::multipart(&[
+            ("csrf", None, f.session.csrf_token.as_bytes()),
+            ("media", Some("test.png"), &png()?),
+            (field, None, b"caption"),
+        ]);
+        let (status, _) = f.request("POST", "/posts", &body, headers).await?;
+        assert_eq!(status, 400, "{field}");
+        assert_eq!(f.files()?, initial);
+        assert_eq!(f.count("media").await?, 0);
+        assert_eq!(f.count("posts").await?, 0);
+        assert_eq!(f.quota().await?, 0);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn multipart_retries_preserve_committed_media_and_do_not_charge_again() -> anyhow::Result<()>
 {
     let f = Fixture::new(30, 1).await?;
@@ -894,6 +1083,13 @@ async fn poll_forms_accept_multiple_choices_and_enforce_csrf_and_close_time() ->
         f.session.csrf_token, choices[0].id, choices[1].id
     );
     let path = format!("/polls/{post}/vote");
+    for invalid in [
+        format!("choice={}", choices[0].id),
+        format!("{vote}&csrf={}", f.session.csrf_token),
+    ] {
+        assert_eq!(f.form(&path, &invalid, "").await?.0, 403);
+    }
+    assert_eq!(f.count("poll_votes").await?, 0);
     let first = f.form(&path, &vote, "").await?;
     assert_eq!(first.0, 303, "{}", first.1);
     assert_eq!(f.form(&path, &vote, "").await?.0, 303);

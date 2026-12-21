@@ -72,7 +72,9 @@ pub async fn run_server(
     }
     options.shutdown.send_replace(true);
     for collector in collectors {
-        let _ = collector.await;
+        if collector.await.is_err() {
+            tracing::warn!("console metrics worker failed");
+        }
     }
     if result.is_ok() {
         status::phase(&live, status::Phase::Stopped);

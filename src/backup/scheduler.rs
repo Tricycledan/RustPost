@@ -84,10 +84,10 @@ pub fn spawn_automatic_scheduler_observed(
                     info!(archive = %path.display(), "automatic backup created");
                 }
                 Ok(Ok((true, None))) => {
-                    operations.set(0, TaskState::Skipped, "no automatic backup due")
+                    operations.set(0, TaskState::Skipped, "no automatic backup due");
                 }
                 Ok(Ok((false, None))) => {
-                    operations.set(0, TaskState::Skipped, "automatic backup disabled")
+                    operations.set(0, TaskState::Skipped, "automatic backup disabled");
                 }
                 Ok(Err(error)) => {
                     operations.set(

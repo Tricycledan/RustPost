@@ -1,7 +1,8 @@
 //! Portability for the server subsystem.
 
-use super::multipart::read_limited_text_field;
+use super::multipart::{field_size_after_chunk, read_limited_text_field};
 use super::*;
+use tempfile::TempPath;
 
 pub(super) fn routes(import_body_limit: usize) -> Router<Arc<AppState>> {
     Router::new()
@@ -32,23 +33,23 @@ pub(super) async fn export_account(
             .paths
             .tmp_dir
             .join(format!("{}{}", portability::EXPORT_TMP_PREFIX, filename));
-    let export = match portability::export_account(
+    let staged = match portability::export_account_with(
         &state.pool,
         &state.paths,
         user.id,
-        &destination,
+        destination,
         portability::ArchiveLimits::from_settings(&state.settings),
+        |report| Ok(TempPath::try_from_path(report.archive_path)?),
     )
     .await
     {
-        Ok(export) => export,
+        Ok(path) => path,
         Err(err) => {
             tracing::warn!(user_id = user.id, error = %err, "account export failed");
-            let _ = tokio::fs::remove_file(&destination).await;
             return Err(AppError::BadRequest(err.to_string()));
         }
     };
-    stream_staged_file(&export.archive_path, &filename, "application/gzip").await
+    stream_staged_file(staged, &filename, "application/gzip").await
 }
 
 /// Validates a value for use inside an attachment filename.
@@ -60,37 +61,42 @@ pub(super) fn safe_filename_component(value: &str) -> String {
         .collect()
 }
 
-pub(super) async fn stream_staged_file(
-    path: &std::path::Path,
+async fn close_staged_archive(path: TempPath) {
+    // Never replace an import result or a stream error with a cleanup error.
+    match tokio::task::spawn_blocking(move || path.close()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) if error.kind() == io::ErrorKind::NotFound => {}
+        Ok(Err(error)) => tracing::warn!(
+            diagnostic = crate::console::operations::failure_reason(&error.into()),
+            "temp file cleanup failed"
+        ),
+        Err(error) => tracing::warn!(%error, "temp cleanup worker failed"),
+    }
+}
+
+async fn stream_staged_file(
+    staged: TempPath,
     download_name: &str,
     content_type: &'static str,
 ) -> AppResult<Response> {
-    let metadata = tokio::fs::metadata(path).await?;
-    let file = tokio::fs::File::open(path).await?;
-    let cleanup_path = path.to_owned();
-    let stream = futures_util::stream::unfold(
-        (file, cleanup_path),
-        |(mut file, cleanup_path)| async move {
+    let file = tokio::fs::File::open(&staged).await?;
+    let metadata = file.metadata().await?;
+    // The body owns the TempPath so a disconnect also cleans up a partial download.
+    let stream =
+        futures_util::stream::try_unfold((file, staged), |(mut file, staged)| async move {
             let mut buffer = vec![0u8; 64 * 1024];
             match file.read(&mut buffer).await {
-                Ok(0) => {
-                    let _ = tokio::fs::remove_file(&cleanup_path).await;
-                    None
-                }
-                Ok(read) => {
+                Ok(read) if read > 0 => {
                     buffer.truncate(read);
-                    Some((
-                        Ok::<Bytes, io::Error>(Bytes::from(buffer)),
-                        (file, cleanup_path),
-                    ))
+                    Ok::<_, io::Error>(Some((Bytes::from(buffer), (file, staged))))
                 }
-                Err(error) => {
-                    let _ = tokio::fs::remove_file(&cleanup_path).await;
-                    Some((Err(error), (file, cleanup_path)))
+                end => {
+                    drop(file);
+                    close_staged_archive(staged).await;
+                    end.map(|_| None)
                 }
             }
-        },
-    );
+        });
     let disposition = format!(
         "attachment; filename=\"{}\"",
         download_name.replace('"', "")
@@ -109,6 +115,42 @@ pub(super) async fn stream_staged_file(
         HeaderValue::from_str(&disposition).map_err(|err| AppError::BadRequest(err.to_string()))?,
     );
     Ok(response)
+}
+
+#[tokio::test]
+async fn staged_download_cleanup_covers_eof_disconnect_and_bad_headers() -> anyhow::Result<()> {
+    use http_body_util::BodyExt as _;
+
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("account-export-fixture.tar.gz");
+    let bytes = vec![42; 128 * 1024];
+    let stage = || -> io::Result<TempPath> {
+        std::fs::write(&path, &bytes)?;
+        TempPath::try_from_path(&path)
+    };
+    let full = stream_staged_file(stage()?, "archive.tar.gz", "application/gzip").await?;
+    assert_eq!(
+        full.headers()[header::CONTENT_LENGTH],
+        bytes.len().to_string()
+    );
+    assert_eq!(full.into_body().collect().await?.to_bytes(), bytes);
+    assert!(!path.try_exists()?);
+
+    let mut partial = stream_staged_file(stage()?, "archive.tar.gz", "application/gzip")
+        .await?
+        .into_body();
+    assert!(partial.frame().await.transpose()?.is_some());
+    assert!(path.try_exists()?);
+    drop(partial);
+    assert!(!path.try_exists()?);
+
+    assert!(
+        stream_staged_file(stage()?, "bad\nname", "application/gzip")
+            .await
+            .is_err()
+    );
+    assert!(!path.try_exists()?);
+    Ok(())
 }
 
 pub(super) async fn import_account_form(
@@ -191,7 +233,7 @@ pub(super) async fn import_account(
     let report =
         portability::import_account(&state.pool, &state.paths, &state.settings, user.id, &staged)
             .await;
-    let _ = tokio::fs::remove_file(&staged).await;
+    close_staged_archive(staged).await;
     match report {
         Ok(report) => {
             let csrf = form_csrf(&state, &headers)
@@ -233,7 +275,7 @@ pub(super) async fn stage_account_import(
     state: &AppState,
     headers: &HeaderMap,
     mut multipart: Multipart,
-) -> AppResult<tempfile::TempPath> {
+) -> AppResult<TempPath> {
     /// Smallest accepted `csrf` field; larger values are rejected so a
     /// malicious request cannot make the server buffer an arbitrary string.
     const MAX_CSRF_FIELD_BYTES: u64 = 4 * 1024;
@@ -241,13 +283,13 @@ pub(super) async fn stage_account_import(
     const MAX_IGNORED_FIELD_BYTES: u64 = 64 * 1024;
 
     let mut csrf: Option<String> = None;
-    let mut staged: Option<tempfile::TempPath> = None;
+    let mut staged = None;
     while let Some(mut field) = multipart
         .next_field()
         .await
         .map_err(|err| AppError::BadRequest(err.to_string()))?
     {
-        let name = field.name().map_or_default(ToOwned::to_owned);
+        let name = field.name().unwrap_or_default();
         if name == "csrf" {
             if csrf.is_some() {
                 return Err(AppError::Csrf);
@@ -259,28 +301,33 @@ pub(super) async fn stage_account_import(
             drain_limited_field(&mut field, MAX_IGNORED_FIELD_BYTES).await?;
             continue;
         }
-        let csrf_token = csrf.clone().ok_or(AppError::Forbidden)?;
-        validate_csrf(&state.pool, headers, &csrf_token).await?;
+        let csrf_token = csrf.as_deref().ok_or(AppError::Forbidden)?;
+        validate_csrf(&state.pool, headers, csrf_token).await?;
         if staged.is_some() {
             return Err(AppError::BadRequest(
                 "only one archive can be imported at a time".to_owned(),
             ));
         }
-        let path = tempfile::Builder::new()
-            .prefix(portability::IMPORT_TMP_PREFIX)
-            .suffix(".tar.gz")
-            .tempfile_in(&state.paths.tmp_dir)?
-            .into_temp_path();
+        let directory = state.paths.tmp_dir.clone();
+        let (file, path) = tokio::task::spawn_blocking(move || {
+            tempfile::Builder::new()
+                .prefix(portability::IMPORT_TMP_PREFIX)
+                .suffix(".tar.gz")
+                .tempfile_in(directory)
+        })
+        .await
+        .map_err(anyhow::Error::from)??
+        .into_parts();
         let written = write_multipart_field_to_file(
             field,
-            &path,
-            Some(state.settings.accounts.max_archive_upload_bytes),
+            file,
+            state.settings.accounts.max_archive_upload_bytes,
         )
         .await;
         match written {
-            Ok(_bytes) => staged = Some(path),
+            Ok(()) => staged = Some(path),
             Err(err) => {
-                let _ = tokio::fs::remove_file(&path).await;
+                close_staged_archive(path).await;
                 return Err(err);
             }
         }
@@ -301,12 +348,9 @@ pub(super) async fn drain_limited_field(
         .await
         .map_err(|err| AppError::BadRequest(err.to_string()))?
     {
-        read = read.saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
-        if read > max_bytes {
-            return Err(AppError::BadRequest(
-                "a multipart form field is too large".to_owned(),
-            ));
-        }
+        read = field_size_after_chunk(read, chunk.len(), max_bytes).ok_or_else(|| {
+            AppError::BadRequest("a multipart form field is too large".to_owned())
+        })?;
     }
     Ok(())
 }

@@ -105,17 +105,20 @@ async fn stage_upload(
     reject_path_tricks(&original_filename)?;
     let id = Uuid::new_v4().simple().to_string();
     let staging_path = paths.staged_upload_path(&id);
-    // Reserve synchronously before arming cleanup: cancellation cannot race a
-    // detached create operation or remove a file that this request never owned.
-    let file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&staging_path)?;
-    let staging = StagedUploadGuard::new(staging_path);
+    // Return the file and its guard together. Cancellation during create
+    // must clean up only a path that the worker successfully reserved.
+    let (file, mut staging) = tokio::task::spawn_blocking(move || {
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&staging_path)?;
+        Ok::<_, std::io::Error>((file, StagedUploadGuard::new(staging_path)))
+    })
+    .await??;
     let reservation =
         crate::storage_limits::Reservation::new(pool, settings, paths, owner_user_id).await?;
     let bytes =
-        write_upload_to_staging(settings, staging.path(), &mut field, file, &reservation).await?;
+        write_upload_to_staging(settings, &mut staging, &mut field, file, &reservation).await?;
     Ok(StagedUpload {
         reservation,
         owner_user_id,
@@ -201,7 +204,7 @@ pub(super) async fn store_new_upload(
         upload.media_kind,
         &upload.mime,
     )?;
-    let original_cleanup = StagedUploadGuard::new(original_path.clone());
+    let mut original_cleanup = StagedUploadGuard::new(original_path.clone());
     let original_public_path = public_upload_path(context.paths, &original_path)?;
     // Rename is a short metadata operation. Keep it synchronous so cancellation
     // cannot race a detached Tokio filesystem operation with guard cleanup.
@@ -215,8 +218,9 @@ pub(super) async fn store_new_upload(
             return Err(error);
         }
     };
-    if stored.state == "converted" && !context.settings.media.keep_original_uploads {
-        let _ = tokio::fs::remove_file(&original_path).await;
+    let keep_original = stored.state != "converted" || context.settings.media.keep_original_uploads;
+    if !keep_original {
+        original_cleanup.remove().await;
     }
 
     if let Some(media_id) = try_insert_duplicate(
@@ -231,27 +235,21 @@ pub(super) async fn store_new_upload(
         return Ok(media_id);
     }
 
-    let original_variant =
-        if stored.state == "converted" && !context.settings.media.keep_original_uploads {
-            None
-        } else {
-            Some(OriginalVariant {
-                path: original_path.clone(),
-                public_path: original_public_path,
-            })
-        };
-    let cleanup_paths = [original_path.clone(), stored.path.clone()];
-    let original_path = original_variant
-        .as_ref()
-        .map(|variant| variant.path.to_string_lossy().to_string());
+    // Only transfer published paths to the database worker. If removing an
+    // unwanted original failed, its local guard will retry on drop.
+    let cleanup = if keep_original {
+        vec![original_cleanup, stored.cleanup]
+    } else {
+        vec![stored.cleanup]
+    };
     let record = NewMediaRecord {
         reservation_id: upload.reservation.id().to_owned(),
-        cleanup: vec![original_cleanup, stored.cleanup],
+        cleanup,
         owner_user_id: upload.owner_user_id,
         original_filename: upload.original_filename.clone(),
-        original_path,
-        original_public_path: original_variant.map(|variant| variant.public_path),
-        stored_path: stored.path.to_string_lossy().to_string(),
+        original_path: keep_original.then(|| original_path.to_string_lossy().into_owned()),
+        original_public_path: keep_original.then_some(original_public_path),
+        stored_path: stored.path.to_string_lossy().into_owned(),
         public_path: stored.public_path,
         mime_type: stored.mime_type,
         media_kind: upload.media_kind.as_str().to_owned(),
@@ -268,12 +266,10 @@ pub(super) async fn store_new_upload(
                 try_insert_duplicate_after_canonical_conflict(context, &upload, &normalized_sha256)
                     .await?
             {
-                cleanup_unreferenced_uploads(context.pool, [&cleanup_paths[0], &cleanup_paths[1]])
-                    .await;
+                cleanup_unreferenced_uploads(context.pool, [&original_path, &stored.path]).await;
                 return Ok(media_id);
             }
-            cleanup_unreferenced_uploads(context.pool, [&cleanup_paths[0], &cleanup_paths[1]])
-                .await;
+            cleanup_unreferenced_uploads(context.pool, [&original_path, &stored.path]).await;
             return Err(error);
         }
     };
@@ -363,7 +359,7 @@ pub(super) fn record_media_job_in_tx(
 
 pub(super) async fn write_upload_to_staging(
     settings: &Settings,
-    staging: &Path,
+    staging: &mut StagedUploadGuard,
     field: &mut Field<'_>,
     file: std::fs::File,
     reservation: &crate::storage_limits::Reservation,
@@ -375,7 +371,7 @@ pub(super) async fn write_upload_to_staging(
     .await
     .map_err(|_| anyhow::anyhow!("upload timed out"))?;
     if result.is_err() {
-        remove_staged_upload(staging).await;
+        staging.remove().await;
     }
     result
 }
@@ -427,7 +423,10 @@ pub(super) async fn remove_staged_upload(path: &Path) -> bool {
         Ok(()) => true,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
         Err(error) => {
-            tracing::debug!(error = %error, "failed to remove rejected staged upload");
+            tracing::warn!(
+                diagnostic = crate::console::operations::failure_reason(&error.into()),
+                "temp file cleanup failed"
+            );
             false
         }
     }
@@ -443,7 +442,7 @@ pub(super) async fn cleanup_unreferenced_uploads<const N: usize>(
 ) {
     let unique_paths = paths.into_iter().collect::<BTreeSet<_>>();
     for path in unique_paths {
-        let path_string = path.to_string_lossy().to_string();
+        let path_string = path.to_string_lossy().into_owned();
         let referenced = pool
             .call(move |conn| {
                 Ok(conn
@@ -455,20 +454,19 @@ pub(super) async fn cleanup_unreferenced_uploads<const N: usize>(
                     .optional()?
                     .is_some())
             })
-            .await
-            .unwrap_or(true);
-        if referenced {
-            continue;
+            .await;
+        match referenced {
+            Ok(false) => {}
+            Ok(true) => continue,
+            Err(error) => {
+                tracing::warn!(
+                    diagnostic = crate::console::operations::failure_reason(&error),
+                    "media cleanup could not verify references"
+                );
+                continue;
+            }
         }
-        if let Err(error) = tokio::fs::remove_file(path).await
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            tracing::warn!(
-                path = %path.display(),
-                error = %error,
-                "failed to remove duplicate upload scratch file"
-            );
-        }
+        remove_staged_upload(path).await;
     }
 }
 

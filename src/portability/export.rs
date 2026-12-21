@@ -16,12 +16,24 @@ pub async fn export_account(
     destination: &Path,
     limits: ArchiveLimits,
 ) -> anyhow::Result<ExportReport> {
+    export_account_with(pool, paths, user_id, destination.to_owned(), limits, Ok).await
+}
+
+/// Finish inside the worker so a cancelled HTTP request drops an owned
+/// temporary file even when it never receives the completed export.
+pub(crate) async fn export_account_with<T: Send + 'static>(
+    pool: &SqlitePool,
+    paths: &RuntimePaths,
+    user_id: i64,
+    destination: PathBuf,
+    limits: ArchiveLimits,
+    finish: impl FnOnce(ExportReport) -> anyhow::Result<T> + Send + 'static,
+) -> anyhow::Result<T> {
     let snapshot = load_export_snapshot(pool, user_id).await?;
     let paths = paths.clone();
-    let destination = destination.to_owned();
     tokio::task::spawn_blocking(move || {
         let _operation = crate::runtime::begin_temp_operation();
-        write_export_snapshot(&paths, &snapshot, &destination, limits, user_id)
+        write_export_snapshot(&paths, &snapshot, &destination, limits, user_id).and_then(finish)
     })
     .await
     .context("account export worker failed")?
@@ -203,10 +215,6 @@ pub(super) fn keep_exported_reference(
 /// Reads every exportable record in one consistent snapshot. Only non-deleted
 /// posts authored by the account are considered, and media is limited to rows
 /// owned by the account that are attached to one of those posts.
-#[expect(
-    clippy::too_many_lines,
-    reason = "one consistent read of every exportable record family keeps the snapshot coherent"
-)]
 pub(super) async fn load_export_snapshot(
     pool: &SqlitePool,
     user_id: i64,
@@ -466,12 +474,13 @@ pub(super) fn write_export_archive(
         anyhow::bail!("export destination must be a plain file name");
     };
     let temp_path = destination_dir.join(format!(".{file_name}.{}.tmp", Uuid::new_v4().simple()));
-    let mut guard = TempOutputGuard::new(temp_path.clone());
     let file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&temp_path)
         .with_context(|| format!("failed to create account archive {}", temp_path.display()))?;
+    // Only a successful exclusive create gives us the right to unlink this path.
+    let mut guard = TempOutputGuard::new(temp_path.clone());
     let writer = CappedWriter::new(file, limits.compressed_bytes);
     let encoder = GzEncoder::new(writer, Compression::default());
     let mut builder = Builder::new(encoder);

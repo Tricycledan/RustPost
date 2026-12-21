@@ -142,7 +142,12 @@ async fn post_actions_follow_the_saved_switches_after_restart() -> anyhow::Resul
         assert_ne!(f.state.settings.posts.actions(), settings.posts.actions());
         f.restart().await?;
         assert_eq!(f.state.settings.posts.actions(), settings.posts.actions());
-        for path in [&thread[..], "/home", "/users/owner", "/search?q=example"] {
+        for path in [
+            thread.as_str(),
+            "/home",
+            "/users/owner",
+            "/search?q=example",
+        ] {
             let (status, page) = f.request("GET", path, &[], "").await?;
             assert_eq!(status, 200, "{path}");
             assert!(page.contains("example"), "{path}");
@@ -200,7 +205,7 @@ async fn existing_actions_remain_readable_and_removable_without_charges() -> any
     let charges = f.count("rate_limit_events").await?;
     let notices = f.count("notifications").await?;
     f.restart().await?;
-    for page in [&path[..], "/bookmarks"] {
+    for page in [path.as_str(), "/bookmarks"] {
         let (_, html) = f.request("GET", page, &[], "").await?;
         for (action, _, label) in toggles {
             assert!(html.contains(&format!(r#"data-action-kind="{action}" data-remove-only"#)));

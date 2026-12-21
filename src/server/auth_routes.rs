@@ -381,10 +381,10 @@ pub(super) async fn parse_onboarding_update(
         .await
         .map_err(|err| AppError::BadRequest(err.to_string()))?
     {
-        let Some(name) = field.name().map(ToOwned::to_owned) else {
+        let Some(name) = field.name() else {
             continue;
         };
-        match name.as_str() {
+        match name {
             "csrf" => {
                 if csrf_seen {
                     return Err(AppError::Csrf);

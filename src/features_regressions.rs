@@ -805,6 +805,41 @@ async fn long_conversations_and_deep_reply_links_are_navigable() -> anyhow::Resu
 }
 
 #[tokio::test]
+async fn cancelled_reservation_releases_an_insert_queued_on_the_db_worker() -> anyhow::Result<()> {
+    let f = Fixture::new().await?;
+    let (resume, gate) = std::sync::mpsc::channel();
+    let blocker = f.pool.call(move |conn| {
+        conn.execute_batch(
+            "CREATE TEMP TABLE observed(id TEXT);
+             CREATE TEMP TRIGGER note_insert AFTER INSERT ON storage_reservations
+             BEGIN INSERT INTO observed VALUES (NEW.id); END;",
+        )?;
+        gate.recv()?;
+        Ok(())
+    });
+    tokio::pin!(blocker);
+    assert!(futures_util::poll!(blocker.as_mut()).is_pending());
+    {
+        let pending =
+            storage_limits::Reservation::new(&f.pool, &f.settings, &f.paths, Some(f.alice));
+        tokio::pin!(pending);
+        assert!(futures_util::poll!(pending.as_mut()).is_pending());
+        // Cancel while the insert is queued, before a caller can get the guard.
+    }
+    resume.send(())?;
+    blocker.await?;
+    assert_eq!(f.count("observed").await?, 1);
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while f.count("storage_reservations").await? != 0 {
+            tokio::task::yield_now().await;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    Ok(())
+}
+
+#[tokio::test]
 async fn concurrent_upload_reservations_enforce_quotas_and_recover_after_restart()
 -> anyhow::Result<()> {
     let mut f = Fixture::new().await?;

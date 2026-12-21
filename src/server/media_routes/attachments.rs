@@ -28,9 +28,22 @@ pub(in crate::server) async fn set_new_descriptions(
 pub(in crate::server) async fn cleanup_unattached(state: &AppState, ids: &[i64]) {
     for id in ids {
         let media_id = *id;
-        let attached=state.pool.call(move |conn|Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM post_media WHERE media_id=? UNION ALL SELECT 1 FROM draft_media WHERE media_id=? UNION ALL SELECT 1 FROM users WHERE profile_picture_media_id=? OR banner_media_id=?)",params![media_id,media_id,media_id,media_id],|r|r.get::<_,bool>(0))?)).await.unwrap_or(true);
-        if !attached {
-            cleanup_post_uploads(state, &[media_id]).await;
+        let attached = state.pool.call(move |conn| {
+            Ok(conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM post_media WHERE media_id=?1
+                 UNION ALL SELECT 1 FROM draft_media WHERE media_id=?1
+                 UNION ALL SELECT 1 FROM users WHERE profile_picture_media_id=?1 OR banner_media_id=?1)",
+                [media_id],
+                |row| row.get::<_, bool>(0),
+            )?)
+        }).await;
+        match attached {
+            Ok(false) => cleanup_post_uploads(state, &[media_id]).await,
+            Ok(true) => {}
+            Err(error) => tracing::warn!(
+                diagnostic = crate::console::operations::failure_reason(&error),
+                "media cleanup could not verify references"
+            ),
         }
     }
 }

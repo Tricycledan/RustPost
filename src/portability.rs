@@ -398,10 +398,9 @@ impl Drop for TempOutputGuard {
         if let Err(error) = fs::remove_file(&self.path)
             && error.kind() != io::ErrorKind::NotFound
         {
-            tracing::debug!(
-                path = %self.path.display(),
-                error = %error,
-                "failed to remove staged account archive"
+            tracing::warn!(
+                diagnostic = crate::console::operations::failure_reason(&error.into()),
+                "temp file cleanup failed"
             );
         }
     }
@@ -571,6 +570,7 @@ struct DestinationRow {
 
 mod export;
 pub use export::export_account;
+pub(crate) use export::export_account_with;
 mod extract;
 pub use extract::import_account;
 mod media;

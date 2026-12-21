@@ -17,10 +17,6 @@ pub enum PostAction {
 pub struct DisabledAction(pub &'static str);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "these are the four independent creation switches in PostSettings"
-)]
 pub struct PostActions {
     likes: bool,
     bookmarks: bool,
