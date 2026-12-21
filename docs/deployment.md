@@ -30,15 +30,18 @@ cookie_secure = true
 trusted_proxy_cidrs = ["127.0.0.1/32", "::1/128"]
 ```
 
-Replace the example domain with your real HTTPS address; keep the rest of the generated settings file. Validate and restart RustPost. `public_url` is display information, not a substitute for DNS, TLS, host validation, or proxy configuration; generated site links remain relative.
+Use your own domain and keep the rest of the generated file. Validate the settings and restart RustPost. `public_url` accepts an HTTP(S) URL without credentials or a blank value. It is for terminal display only. Site links remain relative. Configure DNS, TLS, and routing separately.
 
-The proxy must preserve the public **Host** header, supply a correct **X-Forwarded-Proto**, and build a trustworthy **X-Forwarded-For** chain. Strip or overwrite untrusted client-supplied forwarding headers at your public edge. Trust only the actual proxy addresses; avoid broad CIDRs that include visitors.
+Preserve the public **Host** header at the proxy. Strip or overwrite client-supplied forwarding headers at the public edge. List only your proxy IPs or CIDRs in `trusted_proxy_cidrs`. RustPost accepts the following headers only when the direct peer is on that list.
+
+- **X-Forwarded-Proto** supplies `http` or `https` for origin checks and the Secure flag on session cookies. Without a trusted scheme, `cookie_secure` selects HTTPS when true and HTTP when false.
+- **X-Forwarded-For** supplies a chain of up to 16 IP addresses. RustPost reads from right to left, skipping trusted proxies until it reaches an untrusted address or the start of the chain. Without a trusted chain it uses the direct peer address.
+
+Send each header once. Duplicate or malformed forwarding headers from a trusted proxy can cause request rejection.
 
 Honor RustPost's `Cache-Control` headers on `/uploads/`, including partial responses and errors. Owner-only files and previews use `private, no-store`. A path shared with a public post can still be public. Avoid blanket caching rules for uploads because access can change when a post is deleted or restored.
 
-In v1.1.0, RustPost accepts forwarding metadata only from a direct peer listed in `trusted_proxy_cidrs`. It walks X-Forwarded-For from the right through trusted addresses to find the client IP. Untrusted peers use their direct address. Malformed or duplicate forwarding metadata can be rejected. This differs from older documentation describing the setting as unused.
-
-The request guard checks browser origin information and secure-cookie behavior against the request host and scheme. A wrong Host or scheme can cause rejected forms or login failures. Authenticated forms also require CSRF tokens. Test the whole login/posting flow through HTTPS, not just the home page.
+An incorrect Host or scheme can cause rejected forms or login failures. Authenticated forms also require CSRF tokens. Test login and posting through HTTPS.
 
 ### Containers and proxies on other hosts
 
@@ -48,13 +51,15 @@ Set `trusted_proxy_cidrs` to the actual proxy peer address seen by RustPost. Doc
 
 ## Tor alongside HTTPS
 
-You can add an [onion address](operator-guide.md#tor--arti) while keeping HTTPS available. Version 1.1.0 distinguishes Arti-forwarded requests from ordinary proxy traffic, so onion clients cannot impersonate a trusted loopback proxy. Onion HTTP does not inherit the clearnet secure-cookie setting.
+You can add an [onion address](operator-guide.md#tor--arti) while keeping HTTPS available. Keep `tor.display_onion_address` blank. RustPost displays the address supplied by the running Arti service. In dual mode, HTTP keeps serving if Arti startup fails. With `tor.tor_only = true`, startup requires Arti and the public HTTP listener is disabled.
+
+Onion requests ignore both forwarding headers, even on trusted loopback connections. Requests on the Arti listener or with a `.onion` host use HTTP for origin and cookie checks regardless of `cookie_secure`.
 
 Test ordinary HTTPS and onion login separately. Publishing an onion address is not proof of external reachability or an anonymity guarantee.
 
 ## Health and logs
 
-Use the [terminal console](terminal-console.md), **Admin → Health**, and **Media jobs** to inspect the running app. `/`, `/home`, `/login`, and `/register` are public routes useful for HTTP checks. RustPost does not provide `/healthz` or `/readyz`; the health page requires an admin session.
+Use `GET /health/live` to check that HTTP responds. `GET /health/ready` checks local snapshot access and SQLite availability. Neither endpoint checks worker health, Tor publication, or external reachability. For details use the [terminal console](terminal-console.md), **Admin → Health**, and **Media jobs**. The admin pages require an admin session.
 
 Operational events are retained in a bounded in-memory log and `logs/events.log`. These omit arbitrary request/secret fields and are best-effort diagnostics, not a durable audit journal. Retain the data directory and back up the whole site using the app's backup format rather than copying a live SQLite file alone.
 

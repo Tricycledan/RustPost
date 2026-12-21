@@ -554,6 +554,31 @@ fn media_lists_have_the_same_rules_in_config_and_admin() -> anyhow::Result<()> {
 }
 
 #[test]
+fn generated_network_help_preserves_default_settings() -> anyhow::Result<()> {
+    let template = default_settings_toml();
+    let generated: Settings = toml::from_str(&template)?;
+    generated.validate()?;
+    assert_eq!(
+        toml::Value::try_from(&generated)?,
+        toml::Value::try_from(Settings::default())?
+    );
+    for phrase in [
+        "terminal display only",
+        "links remain relative",
+        "direct peer",
+        "X-Forwarded-Proto",
+        "X-Forwarded-For",
+        "Onion requests ignore",
+        "Must remain blank",
+        "running Arti service",
+    ] {
+        assert!(template.contains(phrase), "missing help about {phrase}");
+    }
+    assert!(!template.contains("used for absolute links"));
+    Ok(())
+}
+
+#[test]
 fn tor_stream_limit_must_fit_arti_and_the_runtime() {
     let mut settings = Settings::default();
     let maximum = usize::try_from(u32::MAX)
@@ -632,15 +657,18 @@ host = {server_host}
 # HTTP port for the RustPost listener.
 port = {server_port}
 
-# Public base URL used for absolute links. Leave empty for local or proxy-only setups.
+# Optional HTTP(S) URL without credentials for terminal display only.
+# Site links remain relative. This value does not configure proxy trust or routing.
 public_url = {public_url}
 
-# SECURITY: Set true only when users always reach RustPost over HTTPS.
-# This marks session cookies as Secure.
+# Set true for HTTPS origin checks and Secure session cookies when no trusted
+# X-Forwarded-Proto is supplied. Onion requests use HTTP regardless of this setting.
 cookie_secure = {cookie_secure}
 
-# SECURITY: Reverse-proxy CIDRs allowed to provide forwarded client IP headers.
-# Keep this list narrow; do not add public networks.
+# List only trusted proxy IPs or CIDRs. Only a listed direct peer can supply
+# X-Forwarded-Proto (http or https) and X-Forwarded-For. RustPost reads the
+# client address chain from right to left, skipping trusted proxies.
+# Onion requests ignore both headers, even from a trusted loopback address.
 trusted_proxy_cidrs = {trusted_proxy_cidrs}
 
 
@@ -779,26 +807,29 @@ vp9_deadline = {vp9_deadline}
 # Tor onion service
 
 [tor]
-# SECURITY: Start the embedded Arti onion service.
+# Start the embedded Arti onion service. If bootstrap fails, the public HTTP
+# listener stays available unless tor_only is enabled.
 enabled = {tor_enabled}
 
-# SECURITY: Serve only through Tor. Requires tor.enabled = true.
+# Disable the public HTTP listener. Requires tor.enabled = true.
+# In this mode RustPost stops if Arti cannot start.
 tor_only = {tor_only}
 
 # Relative directory for Tor state under the RustPost data directory.
 data_dir = {tor_data_dir}
 
-# Local name for the onion service state directory.
+# Local Arti nickname. Changing it selects a different identity on restart.
 onion_service_name = {onion_service_name}
 
-# Deprecated compatibility setting. Must remain blank; the public UI only
-# shows the active address reported by the running Arti onion service.
+# Legacy field. Must remain blank. RustPost displays the address supplied
+# by the running Arti service.
 display_onion_address = {display_onion_address}
 
-# Seconds to wait for Tor bootstrap during Tor-only startup.
+# Seconds allowed for Arti bootstrap in either mode, from 1 to 3600.
 bootstrap_timeout_secs = {bootstrap_timeout_secs}
 
-# Maximum concurrent onion streams accepted by the service.
+# Positive limit for streams per circuit and for all concurrent forwarding tasks.
+# Must fit both the 32-bit Arti limit and the runtime limit.
 max_concurrent_streams = {max_concurrent_streams}
 
 # Deprecated compatibility setting. Must remain false; Tor keys are included
@@ -999,7 +1030,7 @@ fn validate_display_onion_address(value: &str) -> anyhow::Result<()> {
         return Ok(());
     }
     anyhow::bail!(
-        "tor.display_onion_address must remain blank; RustPost only displays the active Arti onion address"
+        "tor.display_onion_address must remain blank. The running Arti service supplies the address."
     )
 }
 

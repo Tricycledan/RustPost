@@ -153,6 +153,31 @@ async fn export_cleans_up_after_download_or_cancelled_worker_handoff() -> anyhow
     Ok(())
 }
 
+fn settings_preview_form(page: &str, values: &admin::DeepSettingsValues) -> anyhow::Result<String> {
+    let mut form = url::form_urlencoded::Serializer::new(String::new());
+    form.append_pair("csrf", &hidden_value(page, "csrf")?)
+        .append_pair("revision", &hidden_value(page, "revision")?)
+        .append_pair("intent", "preview");
+    for field in admin::DeepSettingsField::ALL {
+        form.append_pair(field.form_name(), &values.form_value(field));
+    }
+    Ok(form.finish())
+}
+
+fn settings_confirmation_form(preview: &str) -> anyhow::Result<String> {
+    let mut confirm = url::form_urlencoded::Serializer::new(String::new());
+    for name in ["csrf", "revision", "intent"]
+        .into_iter()
+        .chain(admin::DeepSettingsField::ALL.map(admin::DeepSettingsField::form_name))
+    {
+        confirm.append_pair(
+            name,
+            &html_escape::decode_html_entities(&hidden_value(preview, name)?),
+        );
+    }
+    Ok(confirm.finish())
+}
+
 #[tokio::test]
 async fn deep_settings_preview_and_confirm_storage_on_restart() -> anyhow::Result<()> {
     const PATH: &str = "/admin/deep-settings";
@@ -167,29 +192,13 @@ async fn deep_settings_preview_and_confirm_storage_on_restart() -> anyhow::Resul
     assert_eq!(status, 200);
     let mut values = admin::DeepSettingsValues::from_settings(&Settings::load(&generated)?);
     values.storage_max_upload_bytes = 4096;
-    let mut form = url::form_urlencoded::Serializer::new(String::new());
-    form.append_pair("csrf", &f.session.csrf_token)
-        .append_pair("revision", &hidden_value(&page, "revision")?)
-        .append_pair("intent", "preview");
-    for field in admin::DeepSettingsField::ALL {
-        form.append_pair(field.form_name(), &values.form_value(field));
-    }
-    let (status, preview) = f.form(PATH, &form.finish(), "").await?;
+    let form = settings_preview_form(&page, &values)?;
+    let (status, preview) = f.form(PATH, &form, "").await?;
     assert_eq!(status, 200);
     assert!(preview.contains("Instance upload quota"));
     assert_eq!(std::fs::read(&paths.settings_path)?, original);
 
-    let mut confirm = url::form_urlencoded::Serializer::new(String::new());
-    for name in ["csrf", "revision", "intent"]
-        .into_iter()
-        .chain(admin::DeepSettingsField::ALL.map(admin::DeepSettingsField::form_name))
-    {
-        confirm.append_pair(
-            name,
-            &html_escape::decode_html_entities(&hidden_value(&preview, name)?),
-        );
-    }
-    let confirm = confirm.finish();
+    let confirm = settings_confirmation_form(&preview)?;
     let invalid = confirm.replace(
         "storage_max_upload_bytes=4096",
         "storage_max_upload_bytes=-1",
@@ -211,6 +220,83 @@ async fn deep_settings_preview_and_confirm_storage_on_restart() -> anyhow::Resul
     assert_eq!(f.count("admin_audit_log").await?, 1);
     let restarted = crate::config::Config::load(Some(&paths.data_dir), None, false)?;
     assert_eq!(restarted.settings.storage.max_upload_bytes, 4096);
+    Ok(())
+}
+
+#[tokio::test]
+async fn deep_settings_proxy_and_onion_help_and_no_script_round_trip() -> anyhow::Result<()> {
+    const PATH: &str = "/admin/deep-settings";
+    let f = Fixture::with_settings(Settings::default()).await?;
+    f.grant_admin().await?;
+    let path = &f.state.paths.settings_path;
+    let original = format!(
+        "# Local proxy configuration\n{}",
+        std::fs::read_to_string(path)?
+    );
+    std::fs::write(path, &original)?;
+    let (status, page) = f.request("GET", PATH, b"", "").await?;
+    assert_eq!(status, 200);
+    for phrase in [
+        "direct peer",
+        "X-Forwarded-Proto",
+        "X-Forwarded-For",
+        "right to left",
+        "Onion requests ignore",
+        "terminal display only",
+        "links remain relative",
+        "Must remain blank",
+        "running Arti service",
+    ] {
+        assert!(page.contains(phrase), "missing help about {phrase}");
+    }
+    assert!(!page.contains("ignores forwarded IP headers"));
+    assert!(!page.contains("Optional 56-character"));
+    let legacy = page
+        .split_once(r#"id="deep-display_onion_address""#)
+        .context("legacy field")?
+        .1
+        .split_once('>')
+        .context("input")?
+        .0;
+    assert!(legacy.contains(r#"name="display_onion_address""#));
+    assert!(legacy.contains(r#"value="""#) && legacy.contains("readonly"));
+    assert!(!legacy.contains("disabled"));
+
+    let mut values = admin::DeepSettingsValues::from_settings(&f.state.settings);
+    values.trusted_proxy_cidrs = vec!["192.0.2.8".to_owned(), "2001:db8:1::/48".to_owned()];
+    "https://social.example.com".clone_into(&mut values.public_url);
+    let form = settings_preview_form(&page, &values)?;
+    let (status, preview) = f.form(PATH, &form, "").await?;
+    assert_eq!(status, 200);
+    assert_eq!(hidden_value(&preview, "display_onion_address")?, "");
+    assert_eq!(
+        hidden_value(&preview, "trusted_proxy_cidrs")?,
+        values.trusted_proxy_cidrs.join("\n")
+    );
+    let confirm = settings_confirmation_form(&preview)?;
+    let invalid = confirm.replace(
+        "display_onion_address=",
+        "display_onion_address=custom.onion",
+    );
+    let (_, rejected) = f.form(PATH, &invalid, "").await?;
+    assert!(rejected.contains("Legacy onion address must remain blank"));
+    assert!(rejected.contains(
+        r#"deep-display_onion_address-help settings-error" aria-invalid="true" value="" readonly"#
+    ));
+    assert_eq!(std::fs::read_to_string(path)?, original);
+    let (status, saved) = f.form(PATH, &confirm, "").await?;
+    assert_eq!(status, 200);
+    assert!(saved.contains("Settings saved successfully"));
+    assert_eq!(f.count("admin_audit_log").await?, 1);
+    assert!(std::fs::read_to_string(path)?.starts_with("# Local proxy configuration\n"));
+    assert_eq!(f.state.settings.server.public_url, "");
+    let updated = Settings::load(path)?;
+    assert_eq!(updated.server.public_url, values.public_url);
+    assert_eq!(
+        updated.server.trusted_proxy_cidrs,
+        values.trusted_proxy_cidrs
+    );
+    assert_eq!(updated.tor.display_onion_address, "");
     Ok(())
 }
 

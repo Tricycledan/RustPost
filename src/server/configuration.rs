@@ -373,6 +373,12 @@ pub(super) fn render_deep_settings_field(
         described
     };
     let control = match field.input_kind() {
+        admin::DeepSettingsInputKind::Text
+            if field == admin::DeepSettingsField::DisplayOnionAddress =>
+        {
+            // Submit the required blank value even after rejecting a tampered form.
+            format!(r#"<input id="{id}" name="{name}" type="text" {described} value="" readonly>"#)
+        }
         admin::DeepSettingsInputKind::Text | admin::DeepSettingsInputKind::Url => {
             let kind = if field.input_kind() == admin::DeepSettingsInputKind::Url {
                 "url"
