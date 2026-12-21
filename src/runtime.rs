@@ -1,6 +1,8 @@
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use anyhow::Context as _;
 use tracing::warn;
@@ -12,6 +14,38 @@ pub use crate::config::RuntimePaths;
 /// File cleanup is skipped while any operation is active so a slow but healthy
 /// operation can never have its staging directory removed underneath it.
 static ACTIVE_TEMP_OPERATIONS: AtomicUsize = AtomicUsize::new(0);
+
+// Register the generated destination before the writer can publish it. A
+// slow response then protects just that path, even from an already-running
+// sweep. Process exit clears these reservations for normal crash recovery.
+fn active_exports() -> MutexGuard<'static, BTreeSet<Arc<Path>>> {
+    static ACTIVE_EXPORTS: Mutex<BTreeSet<Arc<Path>>> = Mutex::new(BTreeSet::new());
+    ACTIVE_EXPORTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+pub(crate) struct ExportGuard(Arc<Path>);
+
+impl ExportGuard {
+    pub(crate) fn reserve(path: &Path) -> std::io::Result<Self> {
+        let path = Arc::<Path>::from(path);
+        if !active_exports().insert(Arc::clone(&path)) {
+            return Err(std::io::ErrorKind::AlreadyExists.into());
+        }
+        Ok(Self(path))
+    }
+}
+
+impl Drop for ExportGuard {
+    fn drop(&mut self) {
+        active_exports().remove(&self.0);
+    }
+}
+
+pub(crate) fn export_active(path: &Path) -> bool {
+    active_exports().contains(path)
+}
 
 /// Maximum directory entries inspected in one cleanup pass. Cleanup is
 /// opportunistic; bounding each pass keeps a pathological temp directory from
@@ -49,8 +83,8 @@ impl RuntimePaths {
     /// a grace period during startup and while running.
     ///
     /// Safety properties:
-    /// * Returns without touching anything while a staged operation is active,
-    ///   so in-flight uploads/imports/exports are never removed.
+    /// * Skips the pass during staging. Once an account export is ready to
+    ///   download, only that export is protected until its body is released.
     /// * Only entries directly inside `tmp_dir` or `tmp_uploads` matching known
     ///   staging prefixes are candidates; symlinks are unlinked, never
     ///   followed, and directories are removed only with `remove_dir_all`
@@ -92,12 +126,13 @@ impl RuntimePaths {
                 let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
                     continue;
                 };
+                let is_export = name.starts_with(crate::portability::EXPORT_TMP_PREFIX);
                 let is_staging_name = name.ends_with(".upload")
                     || Path::new(name)
                         .extension()
                         .is_some_and(|extension| extension.eq_ignore_ascii_case("tmp"))
                     || name.starts_with("restore-upload-")
-                    || name.starts_with(crate::portability::EXPORT_TMP_PREFIX)
+                    || is_export
                     || name.starts_with(crate::portability::IMPORT_TMP_PREFIX);
                 if !is_staging_name {
                     continue;
@@ -114,7 +149,7 @@ impl RuntimePaths {
                 let stale = metadata
                     .modified()
                     .is_ok_and(|modified| modified.elapsed().is_ok_and(|age| age >= max_age));
-                if !stale {
+                if !stale || (is_export && export_active(&path)) {
                     continue;
                 }
                 let removed_entry = if is_symlink || metadata.is_file() {

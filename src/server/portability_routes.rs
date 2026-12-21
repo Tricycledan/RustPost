@@ -2,6 +2,7 @@
 
 use super::multipart::{field_size_after_chunk, read_limited_text_field};
 use super::*;
+use crate::runtime::ExportGuard;
 use tempfile::TempPath;
 
 pub(super) fn routes(import_body_limit: usize) -> Router<Arc<AppState>> {
@@ -20,9 +21,6 @@ pub(super) async fn export_account(
     headers: HeaderMap,
 ) -> AppResult<Response> {
     let user = require_active_user(&state, &headers).await?;
-    // The guard keeps runtime temp cleanup from removing the staged export
-    // archive while it is being written.
-    let _operation = crate::runtime::begin_temp_operation();
     let filename = format!(
         "rustpost-account-{}-{}.tar.gz",
         safe_filename_component(&user.username),
@@ -33,23 +31,28 @@ pub(super) async fn export_account(
             .paths
             .tmp_dir
             .join(format!("{}{}", portability::EXPORT_TMP_PREFIX, filename));
-    let staged = match portability::export_account_with(
+    // The export worker already guards its temporary sibling while writing.
+    // Reserve the final name before publication and hand it to the response.
+    let protection = ExportGuard::reserve(&destination)?;
+    match portability::export_account_with(
         &state.pool,
         &state.paths,
         user.id,
         destination,
         portability::ArchiveLimits::from_settings(&state.settings),
-        |report| Ok(TempPath::try_from_path(report.archive_path)?),
+        move |report| {
+            let path = TempPath::try_from_path(report.archive_path)?;
+            Ok(stream_staged_file(protection, path, &filename))
+        },
     )
     .await
     {
-        Ok(path) => path,
+        Ok(response) => response,
         Err(err) => {
             tracing::warn!(user_id = user.id, error = %err, "account export failed");
-            return Err(AppError::BadRequest(err.to_string()));
+            Err(AppError::BadRequest(err.to_string()))
         }
-    };
-    stream_staged_file(staged, &filename, "application/gzip").await
+    }
 }
 
 /// Validates a value for use inside an attachment filename.
@@ -61,50 +64,82 @@ pub(super) fn safe_filename_component(value: &str) -> String {
         .collect()
 }
 
-async fn close_staged_archive(path: TempPath) {
+fn remove_staged_archive(path: TempPath) {
     // Never replace an import result or a stream error with a cleanup error.
-    match tokio::task::spawn_blocking(move || path.close()).await {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) if error.kind() == io::ErrorKind::NotFound => {}
-        Ok(Err(error)) => tracing::warn!(
+    match path.close() {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => tracing::warn!(
             diagnostic = crate::console::operations::failure_reason(&error.into()),
             "temp file cleanup failed"
         ),
-        Err(error) => tracing::warn!(%error, "temp cleanup worker failed"),
     }
 }
 
-async fn stream_staged_file(
-    staged: TempPath,
-    download_name: &str,
-    content_type: &'static str,
-) -> AppResult<Response> {
-    let file = tokio::fs::File::open(&staged).await?;
-    let metadata = file.metadata().await?;
-    // The body owns the TempPath so a disconnect also cleans up a partial download.
-    let stream =
-        futures_util::stream::try_unfold((file, staged), |(mut file, staged)| async move {
-            let mut buffer = vec![0u8; 64 * 1024];
-            match file.read(&mut buffer).await {
-                Ok(read) if read > 0 => {
-                    buffer.truncate(read);
-                    Ok::<_, io::Error>(Some((Bytes::from(buffer), (file, staged))))
-                }
-                end => {
-                    drop(file);
-                    close_staged_archive(staged).await;
-                    end.map(|_| None)
-                }
+async fn close_staged_archive(path: TempPath) {
+    if let Err(error) = tokio::task::spawn_blocking(move || remove_staged_archive(path)).await {
+        tracing::warn!(%error, "temp cleanup worker failed");
+    }
+}
+
+// Fields drop in declaration order on cancellation, including before the
+// first poll and after the last data frame without a separate EOF poll.
+struct Download<R> {
+    reader: R,
+    path: TempPath,
+    _protection: ExportGuard,
+}
+
+impl<R: io::Read + Send + 'static> Download<R> {
+    fn read_chunk(mut self) -> io::Result<Option<(Bytes, Self)>> {
+        let mut buffer = vec![0u8; 64 * 1024];
+        match self.reader.read(&mut buffer) {
+            Ok(read) if read > 0 => {
+                buffer.truncate(read);
+                Ok(Some((Bytes::from(buffer), self)))
             }
-        });
+            end => {
+                drop(self.reader);
+                remove_staged_archive(self.path);
+                end.map(|_| None)
+            }
+        }
+    }
+
+    fn into_body(self) -> Body {
+        // Keep the file and its cleanup together in the blocking task. A
+        // cancelled async read can otherwise outlive the owning body.
+        Body::from_stream(futures_util::stream::try_unfold(
+            self,
+            |download| async move {
+                tokio::task::spawn_blocking(move || download.read_chunk())
+                    .await
+                    .map_err(io::Error::other)?
+            },
+        ))
+    }
+}
+
+fn stream_staged_file(
+    protection: ExportGuard,
+    path: TempPath,
+    download_name: &str,
+) -> AppResult<Response> {
+    let download = Download {
+        reader: std::fs::File::open(&path)?,
+        path,
+        _protection: protection,
+    };
+    let metadata = download.reader.metadata()?;
     let disposition = format!(
         "attachment; filename=\"{}\"",
         download_name.replace('"', "")
     );
-    let mut response = Body::from_stream(stream).into_response();
-    response
-        .headers_mut()
-        .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    let mut response = download.into_body().into_response();
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/gzip"),
+    );
     response.headers_mut().insert(
         header::CONTENT_LENGTH,
         HeaderValue::from_str(&metadata.len().to_string())
@@ -117,41 +152,8 @@ async fn stream_staged_file(
     Ok(response)
 }
 
-#[tokio::test]
-async fn staged_download_cleanup_covers_eof_disconnect_and_bad_headers() -> anyhow::Result<()> {
-    use http_body_util::BodyExt as _;
-
-    let directory = tempfile::tempdir()?;
-    let path = directory.path().join("account-export-fixture.tar.gz");
-    let bytes = vec![42; 128 * 1024];
-    let stage = || -> io::Result<TempPath> {
-        std::fs::write(&path, &bytes)?;
-        TempPath::try_from_path(&path)
-    };
-    let full = stream_staged_file(stage()?, "archive.tar.gz", "application/gzip").await?;
-    assert_eq!(
-        full.headers()[header::CONTENT_LENGTH],
-        bytes.len().to_string()
-    );
-    assert_eq!(full.into_body().collect().await?.to_bytes(), bytes);
-    assert!(!path.try_exists()?);
-
-    let mut partial = stream_staged_file(stage()?, "archive.tar.gz", "application/gzip")
-        .await?
-        .into_body();
-    assert!(partial.frame().await.transpose()?.is_some());
-    assert!(path.try_exists()?);
-    drop(partial);
-    assert!(!path.try_exists()?);
-
-    assert!(
-        stream_staged_file(stage()?, "bad\nname", "application/gzip")
-            .await
-            .is_err()
-    );
-    assert!(!path.try_exists()?);
-    Ok(())
-}
+#[cfg(test)]
+mod download_tests;
 
 pub(super) async fn import_account_form(
     State(state): State<Arc<AppState>>,
