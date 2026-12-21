@@ -19,7 +19,7 @@ async fn assert_pages(f: &Fixture, status: &str, counts: [i64; 4]) -> anyhow::Re
     let row = format!(
         "<td>1</td><td>{pending}</td><td>{running}</td><td>{succeeded}</td><td>{failed}</td>"
     );
-    for route in ["/admin/media", "/admin/health"] {
+    for route in ["/admin/media", "/admin/health", "/admin/storage"] {
         let (code, page) = f.request("GET", route, &[], "").await?;
         assert_eq!(code, 200);
         assert!(page.contains(&row), "{route}: {row}");

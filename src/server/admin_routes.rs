@@ -4,6 +4,8 @@ use super::configuration;
 use super::multipart::read_form_text;
 use super::*;
 
+mod reports;
+
 pub(super) fn routes() -> Router<Arc<AppState>> {
     Router::new()
         .route("/admin", get(admin_dashboard))
@@ -21,9 +23,9 @@ pub(super) fn routes() -> Router<Arc<AppState>> {
         .route("/admin/maintenance", post(admin_update_maintenance))
         .route("/admin/posts/{id}/delete", post(admin_delete_post))
         .route("/admin/posts/{id}/nsfw", post(admin_toggle_post_nsfw))
-        .route("/admin/health", get(admin_health))
-        .route("/admin/media", get(admin_media))
-        .route("/admin/storage", get(drafts_routes::admin_storage))
+        .route("/admin/health", get(reports::admin_health))
+        .route("/admin/media", get(reports::admin_media))
+        .route("/admin/storage", get(reports::admin_storage))
         .route("/admin/favicon", post(admin_favicon_upload))
         .route("/admin/favicon/remove", post(admin_favicon_remove))
         .merge(configuration::routes())
@@ -302,74 +304,6 @@ pub(super) async fn parse_favicon_upload(
     Ok(ParsedFaviconUpload { uploaded })
 }
 
-pub(super) async fn admin_health(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-) -> AppResult<Html<String>> {
-    let user = require_admin(&state, &headers).await?;
-    let csrf = form_csrf(&state, &headers)
-        .await?
-        .ok_or(AppError::Unauthorized)?;
-    let media_jobs = admin::reports::conversion_report(&state.pool).await?;
-    let jobs = render_media_jobs_report(&media_jobs);
-    let schema = crate::db::schema_report(&state.pool).await?;
-    let schema_version = if schema.is_compatible() {
-        schema
-            .version()
-            .map_or_else(|| "unknown".to_owned(), |version| version.to_string())
-    } else {
-        "incompatible".to_owned()
-    };
-    let schema_summary = if schema.is_compatible() {
-        schema.summary()
-    } else {
-        format!("INCOMPATIBLE: {}", schema.summary())
-    };
-    let onion = state
-        .tor
-        .onion_address()
-        .unwrap_or_else(|| "unavailable".to_owned());
-    let tor_error = state.tor.error().unwrap_or_else(|| "none".to_owned());
-    let bootstrap = state
-        .tor
-        .bootstrap_status()
-        .unwrap_or_else(|| "unavailable".to_owned());
-    let enabled = |kind| media::jobs::conversion_requested(&state.settings, &state.ffmpeg, kind);
-    let body = format!(
-        r#"<section class="panel admin-card" data-testid="admin-card"><h1>Site health</h1><dl><dt>DB path</dt><dd>{}</dd><dt>DB schema version</dt><dd>{}</dd><dt>DB diagnostics</dt><dd>{}</dd><dt>Upload path</dt><dd>{}</dd><dt>Media path</dt><dd>{}</dd><dt>Logs path</dt><dd>{}</dd><dt>Backup path</dt><dd>{}</dd><dt>FFmpeg</dt><dd>{}</dd><dt>WebP images and thumbnails</dt><dd>{}</dd><dt>WebM video (VP9 + Opus)</dt><dd>{}</dd><dt>Tor</dt><dd>{}</dd><dt>Tor enabled</dt><dd>{}</dd><dt>Tor service active</dt><dd>{}</dd><dt>Tor bootstrap</dt><dd>{}</dd><dt>Tor error</dt><dd>{}</dd><dt>Onion address</dt><dd>{}</dd><dt>Anonymous mode</dt><dd>{}</dd><dt>Registration</dt><dd>{}</dd></dl><h2>Recent media jobs</h2>{}</section>"#,
-        html_escape::encode_text(&state.paths.database_path.display().to_string()),
-        html_escape::encode_text(&schema_version),
-        html_escape::encode_text(&schema_summary),
-        html_escape::encode_text(&state.paths.uploads_originals.display().to_string()),
-        html_escape::encode_text(&state.paths.uploads_images.display().to_string()),
-        html_escape::encode_text(&state.paths.logs_dir.display().to_string()),
-        html_escape::encode_text(&state.paths.backups_dir.display().to_string()),
-        html_escape::encode_text(&state.ffmpeg.summary()),
-        if enabled(media::MediaKind::Image) {
-            "Enabled"
-        } else {
-            "Original images retained"
-        },
-        if enabled(media::MediaKind::Video) {
-            "Enabled"
-        } else {
-            "Original videos retained, including silent videos"
-        },
-        html_escape::encode_text(&state.tor.summary()),
-        state.tor.enabled(),
-        state.tor.running(),
-        html_escape::encode_text(&bootstrap),
-        html_escape::encode_text(&tor_error),
-        html_escape::encode_text(&onion),
-        state.settings.accounts.anonymous_mode_enabled,
-        state.settings.accounts.registration_enabled,
-        jobs
-    );
-    Ok(Html(
-        page_layout(&state, Some(&user), Some(&csrf), "Site health", &body).await?,
-    ))
-}
-
 pub(super) async fn admin_users(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -623,22 +557,4 @@ pub(super) async fn admin_toggle_post_nsfw(
     )
     .await?;
     Ok(redirect_to_post_anchor(&headers, id, false).into_response())
-}
-
-pub(super) async fn admin_media(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-) -> AppResult<Html<String>> {
-    let user = require_admin(&state, &headers).await?;
-    let csrf = form_csrf(&state, &headers)
-        .await?
-        .ok_or(AppError::Unauthorized)?;
-    let jobs = admin::reports::conversion_report(&state.pool).await?;
-    let body = format!(
-        r#"<section class="panel admin-card" data-testid="admin-card"><h1>Media jobs</h1>{}</section>"#,
-        render_media_jobs_report(&jobs)
-    );
-    Ok(Html(
-        page_layout(&state, Some(&user), Some(&csrf), "Media jobs", &body).await?,
-    ))
 }

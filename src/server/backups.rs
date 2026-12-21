@@ -1,6 +1,7 @@
 //! Backups for the server subsystem.
 
 use super::*;
+use crate::render::format_bytes;
 
 pub(super) async fn admin_backups(
     State(state): State<Arc<AppState>>,
@@ -411,7 +412,7 @@ fn backup_history_limits_rows_and_escapes_metadata_and_form_fields() {
     assert!(html.contains(r#"name="csrf" value="a&quot;b""#));
     assert!(html.contains(r#"name="filename" value="backup-&quot;19.tar""#));
     assert!(!html.contains("backup-&quot;20.tar"));
-    assert!(html.contains("<td>automatic</td><td>&lt;time&gt;</td>"));
+    assert!(html.contains("<td>automatic</td><td>&lt;time&gt;</td><td>512 B</td>"));
     assert!(html.contains("<td>excluded</td><td>readable</td>"));
 }
 
@@ -426,27 +427,6 @@ pub(super) fn public_backup_error(prefix: &str, error: &anyhow::Error) -> String
     } else {
         format!("{prefix}: {detail}")
     }
-}
-
-pub(super) fn format_bytes(bytes: u64) -> String {
-    const KIB: u64 = 1024;
-    const MIB: u64 = KIB * 1024;
-    const GIB: u64 = MIB * 1024;
-    if bytes >= GIB {
-        return format_scaled_bytes(bytes, GIB, "GiB");
-    }
-    if bytes >= MIB {
-        return format_scaled_bytes(bytes, MIB, "MiB");
-    }
-    if bytes >= KIB {
-        return format_scaled_bytes(bytes, KIB, "KiB");
-    }
-    format!("{bytes} B")
-}
-
-pub(super) fn format_scaled_bytes(bytes: u64, unit: u64, suffix: &str) -> String {
-    let tenths = u128::from(bytes) * 10 / u128::from(unit);
-    format!("{}.{:01} {suffix}", tenths / 10, tenths % 10)
 }
 
 #[derive(Deserialize)]

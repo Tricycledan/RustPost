@@ -2,6 +2,7 @@
 
 use super::multipart::{field_size_after_chunk, read_limited_text_field};
 use super::*;
+use crate::render::format_bytes;
 use crate::runtime::ExportGuard;
 use tempfile::TempPath;
 

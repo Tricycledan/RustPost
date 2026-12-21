@@ -258,6 +258,45 @@ pub fn error_page(status: StatusCode, message: &str) -> String {
     )
 }
 
+pub(crate) fn format_bytes(bytes: u64) -> String {
+    const KIB: u64 = 1024;
+    const MIB: u64 = KIB * 1024;
+    const GIB: u64 = MIB * 1024;
+    if bytes >= GIB {
+        return format_scaled_bytes(bytes, GIB, "GiB");
+    }
+    if bytes >= MIB {
+        return format_scaled_bytes(bytes, MIB, "MiB");
+    }
+    if bytes >= KIB {
+        return format_scaled_bytes(bytes, KIB, "KiB");
+    }
+    format!("{bytes} B")
+}
+
+fn format_scaled_bytes(bytes: u64, unit: u64, suffix: &str) -> String {
+    let tenths = u128::from(bytes) * 10 / u128::from(unit);
+    format!("{}.{:01} {suffix}", tenths / 10, tenths % 10)
+}
+
+#[test]
+fn byte_units_truncate_at_one_decimal_place_without_overflow() {
+    for (size, expected) in [
+        (0, "0 B"),
+        (1023, "1023 B"),
+        (1024, "1.0 KiB"),
+        (1126, "1.0 KiB"),
+        (1127, "1.1 KiB"),
+        ((1 << 20) - 1, "1023.9 KiB"),
+        (1 << 20, "1.0 MiB"),
+        ((1 << 30) - 1, "1023.9 MiB"),
+        (1 << 30, "1.0 GiB"),
+        (u64::MAX, "17179869183.9 GiB"),
+    ] {
+        assert_eq!(format_bytes(size), expected);
+    }
+}
+
 pub(crate) const SITE_STYLESHEET_PATH: &str = "/assets/rustpost.css";
 pub(crate) const CSS: &str = include_str!("../assets/site.css");
 

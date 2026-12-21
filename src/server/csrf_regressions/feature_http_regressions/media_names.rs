@@ -7,6 +7,7 @@ use super::*;
 mod admission;
 mod publication;
 mod queue;
+mod reports;
 
 const IMAGE: &str = "family-marker.jpg";
 const VIDEO: &str = "location-marker.mov";

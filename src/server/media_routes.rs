@@ -10,12 +10,11 @@ use axum::response::{Html, IntoResponse as _, Redirect, Response};
 use axum::routing::{get, post};
 
 use crate::errors::{AppError, AppResult};
-use crate::media::{MediaKind, jobs::conversion_requested};
-use crate::{media, render};
+use crate::media::{self, MediaKind, jobs::conversion_requested};
+use crate::render::{self, format_bytes};
 
 use super::{
-    AppState, CsrfForm, backups, form_csrf, page_layout, require_active_user, require_user,
-    validate_csrf,
+    AppState, CsrfForm, form_csrf, page_layout, require_active_user, require_user, validate_csrf,
 };
 
 pub(super) fn routes() -> Router<Arc<AppState>> {
@@ -75,12 +74,12 @@ pub(super) async fn media_jobs(
     let quota = if state.settings.storage.max_user_upload_bytes == 0 {
         "unlimited".to_owned()
     } else {
-        backups::format_bytes(state.settings.storage.max_user_upload_bytes)
+        format_bytes(state.settings.storage.max_user_upload_bytes)
     };
     let _ = write!(
         body,
         "<p>Your uploaded bytes: {}. Active account quota: {quota}.</p>",
-        backups::format_bytes(u64::try_from(used_bytes).map_err(bad)?)
+        format_bytes(u64::try_from(used_bytes).map_err(bad)?)
     );
     let images = conversion_requested(&state.settings, &state.ffmpeg, MediaKind::Image);
     let videos = conversion_requested(&state.settings, &state.ffmpeg, MediaKind::Video);

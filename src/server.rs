@@ -943,11 +943,11 @@ mod notification_routes;
 mod admin_routes;
 
 mod configuration;
-use configuration::{load_deep_settings, render_media_jobs_report};
+use configuration::load_deep_settings;
 mod backups;
 use backups::{
     admin_backup_settings_update, admin_backups, admin_create_backup, admin_download_backup,
-    admin_restore_backup, format_bytes, write_multipart_field_to_file,
+    admin_restore_backup, write_multipart_field_to_file,
 };
 
 mod drafts_routes;

@@ -4,6 +4,45 @@ use rusqlite::Connection;
 
 use super::{MediaJobFailure, MediaJobsReport, SqlitePool};
 
+pub struct StorageReport {
+    pub used_bytes: u64,
+    pub reserved: u64,
+    pub owners: Vec<(String, i64)>,
+    pub conversions: ConversionReport,
+}
+
+pub async fn storage_report(pool: &SqlitePool) -> anyhow::Result<StorageReport> {
+    pool.call(|conn| {
+        let tx = conn.transaction()?;
+        let used_bytes: i64 =
+            tx.query_row("SELECT COALESCE(SUM(byte_len), 0) FROM media", [], |row| {
+                row.get(0)
+            })?;
+        let reserved: i64 = tx.query_row(
+            "SELECT COALESCE(SUM(bytes), 0) FROM storage_reservations",
+            [],
+            |row| row.get(0),
+        )?;
+        let owners = tx
+            .prepare(
+                "SELECT COALESCE(u.username, 'Anonymous'), SUM(m.byte_len)
+                 FROM media m LEFT JOIN users u ON u.id = m.owner_user_id
+                 GROUP BY m.owner_user_id ORDER BY SUM(m.byte_len) DESC LIMIT 50",
+            )?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        let conversions = conversion_counts(&tx)?;
+        tx.commit()?;
+        Ok(StorageReport {
+            used_bytes: u64::try_from(used_bytes)?,
+            reserved: u64::try_from(reserved)?,
+            owners,
+            conversions,
+        })
+    })
+    .await
+}
+
 // Keep the public report shape stable for library callers.
 #[derive(Debug)]
 pub struct ConversionReport {
