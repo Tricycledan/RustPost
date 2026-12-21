@@ -106,6 +106,11 @@ RustPost **1.2.0** adds drafts and scheduling, image descriptions, polls, better
 
 ## Privacy and outbound connections
 
+RustPost has no feature that reports visitor IP addresses or other identifying
+connection data to government agencies, the project, or services outside the
+operator's hosting setup. This describes what the app sends, not what a hosting
+provider, reverse proxy, or administrator may collect or share.
+
 RustPost does not log visitor IP addresses or forwarded client addresses. Login, registration, and anonymous-post throttles that use client addresses keep their records only in process memory; those limits reset on restart. Normal account-based action limits do not store a client address. RustPost does not produce request access logs or log Tor visitor details, relay/circuit data, or onion addresses. An operator can still view the instance's own onion endpoint and service status.
 
 RustPost has no telemetry, analytics, crash reporting, installation heartbeat, or automatic vendor update checks. If enabled, the Tor service connects to the Tor network to operate. An administrator can explicitly request GitHub release information. For YouTube titles, the server sends the public video ID through its own connection, with RustPost's user agent, not the visitor's IP, credentials, or headers. Viewing a RustPost post doesn't load YouTube content; opening YouTube or deliberately playing an embed connects your browser to YouTube.
