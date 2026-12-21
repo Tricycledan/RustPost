@@ -85,7 +85,7 @@ pub const RESELECT_MEDIA: &str = "Select your attachments again before submittin
 /// optional and can fail, so this must not promise that metadata is removed.
 pub fn attachment_help(id: &str) -> String {
     format!(
-        r#"<p class="field-help" id="{id}">Attach images, videos or Markdown (.md) files. Readers may receive your original file, including hidden details such as location. Remove private details before attaching.</p><details><summary>What happens to original files</summary><p>Your original is used as soon as you publish. It stays in use while conversion is waiting, and if conversion is off or fails. After a successful conversion the post shows the converted copy, and this site may delete or keep the original. Conversion is not guaranteed to remove hidden details.</p><p><strong>Download video</strong> saves the version the post is showing. <strong>Download original</strong> on a Markdown file saves exactly what you uploaded.</p></details>"#
+        r#"<p class="field-help" id="{id}">Attach images, videos or Markdown (.md) files. Readers may receive your original file, including hidden details such as location. Remove private details before attaching.</p><details><summary>What happens to original files</summary><p>The post usually shows your original when you publish. If a converted copy is already available, as it may be for a saved draft or a file uploaded before, the post shows that copy instead. Your original stays in use while conversion is waiting, and if conversion is off or fails. After a successful conversion the post shows the converted copy, and this site may delete or keep the original. Conversion is not guaranteed to remove hidden details.</p><p><strong>Download video</strong> saves the version the post is showing. <strong>Download original</strong> on a Markdown file saves exactly what you uploaded.</p></details>"#
     )
 }
 
@@ -98,6 +98,8 @@ pub struct ComposerValues<'a> {
     pub poll_multiple: bool,
     pub poll_closes_at: &'a str,
     pub alt_lines: &'a str,
+    /// The key of a rejected submission, so correcting it stays one request.
+    pub post_key: &'a str,
     pub nsfw: bool,
     pub reselect_media: bool,
     pub error: Option<(Option<crate::errors::ComposerField>, &'a str)>,
@@ -111,7 +113,11 @@ pub fn composer_with_values(
 ) -> String {
     use html_escape::{encode_double_quoted_attribute as attr, encode_text as text};
 
-    let request_key = uuid::Uuid::new_v4().to_string();
+    let request_key = if crate::social::valid_request_key(values.post_key) {
+        values.post_key.to_owned()
+    } else {
+        uuid::Uuid::new_v4().to_string()
+    };
     let parent_input = parent.map_or_else(String::new, |id| {
         format!(r#"<input type="hidden" name="parent_post_id" value="{id}">"#)
     });

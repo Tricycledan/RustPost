@@ -258,10 +258,13 @@ pub async fn publish(
                     tx.execute("UPDATE drafts SET scheduled_at=unixepoch()+?,revision=revision+1,error='Waiting for the posting rate limit.' WHERE id=?",params![scope.window_secs(),id])?;
                     tx.commit()?;return Err(error)
                 }
-                let message = error.downcast_ref::<DisabledAction>().map_or(
-                    "Publication failed. Check account status, attachment limits, reply target and poll close time.",
-                    |disabled| disabled.0
-                );
+                let message = if let Some(disabled) = error.downcast_ref::<DisabledAction>() {
+                    disabled.0
+                } else if error.is::<Rejection>() || error.is::<polls::PollInputError>() {
+                    "Publication failed. Check account status, attachment limits, reply target and poll close time."
+                } else {
+                    "Publication failed because of a problem on this site. Your draft is still saved. Try publishing it again later."
+                };
                 tx.execute("UPDATE drafts SET status='failed',revision=revision+1,error=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",params![message,id])?;
                 tx.commit()?; Err(error)
             }

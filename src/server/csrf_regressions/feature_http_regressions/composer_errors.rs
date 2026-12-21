@@ -353,6 +353,9 @@ async fn rejected_draft_edits_show_the_unsaved_values_without_saving() -> anyhow
             // Leaving out retain_media means the author unchecked it.
             (&description, None, b"Unsaved caption"),
             ("media", Some(name), bytes),
+            ("alt_0", None, b"New \"first\"\r\ncaption"),
+            ("alt_1", None, b"Second caption"),
+            ("nsfw", None, b"1"),
             ("poll_options", None, b"Unsaved one\nUnsaved two"),
             ("intent", None, b"draft"),
         ])
@@ -366,6 +369,10 @@ async fn rejected_draft_edits_show_the_unsaved_values_without_saving() -> anyhow
         "Unsaved &lt;edit&gt;",
         "Unsaved caption",
         "Unsaved one\nUnsaved two",
+        r#"name="nsfw" value="1" checked>"#,
+        // One line per file without JavaScript, exact text for the script.
+        "name=\"alt_lines\">\nNew &quot;first&quot; caption\nSecond caption</textarea>",
+        r#"data-captions="{&quot;0&quot;:&quot;New \&quot;first\&quot;\r\ncaption&quot;,&quot;1&quot;:&quot;Second caption&quot;}""#,
         &format!(r#"name="retain_media" value="{}">"#, draft.media[0].id),
     ] {
         assert!(page.contains(shown), "{shown}: {page}");
@@ -412,5 +419,91 @@ async fn rejected_draft_edits_show_the_unsaved_values_without_saving() -> anyhow
     let saved = &social::drafts::list(&f.state.pool, f.user_id).await?[0];
     assert_eq!(saved.text, "Saved edit");
     assert_eq!(hidden_value(&page, "revision")?, saved.revision.to_string());
+    assert!(page.contains(r#"name="nsfw" value="1">"#));
+    assert!(!page.contains("data-captions"));
+    Ok(())
+}
+
+/// Resubmit what the returned editor holds, with the image selected again.
+#[tokio::test]
+async fn a_corrected_draft_publishes_the_restored_nsfw_flag_and_caption() -> anyhow::Result<()> {
+    // Without JavaScript the caption travels as a line, otherwise by index.
+    for field in ["alt_lines", "alt_0"] {
+        let f = Fixture::with_settings(small_limits()).await?;
+        let (body, kind) = submission(&f, "draft", &[("intent", "draft")], None);
+        assert_eq!(f.request("POST", "/posts", &body, kind).await?.0, 303);
+        let image = png()?;
+        let edit = |revision: &str, caption: &str, intent: &str| {
+            super::super::multipart(&[
+                ("csrf", None, f.session.csrf_token.as_bytes()),
+                ("revision", None, revision.as_bytes()),
+                ("text", None, b"With an image"),
+                ("media", Some("photo.png"), &image),
+                (field, None, caption.as_bytes()),
+                ("nsfw", None, b"1"),
+                ("intent", None, intent.as_bytes()),
+            ])
+        };
+        let (_, page) = f.request("GET", "/drafts/1", &[], "").await?;
+        let revision = hidden_value(&page, "revision")?;
+        let (body, _) = edit(&revision, "Kept caption", "schedule");
+        let (status, page) = f.request("POST", "/drafts/1", &body, kind).await?;
+        assert_eq!(status, 400, "{page}");
+        assert!(page.contains("Choose a publication time in UTC."));
+        assert!(page.contains(r#"name="nsfw" value="1" checked>"#));
+        let caption = page
+            .split_once("name=\"alt_lines\">\n")
+            .and_then(|(_, rest)| rest.split_once("</textarea>"))
+            .context("restored caption")?
+            .0;
+        assert_eq!(caption, "Kept caption");
+        assert!(page.contains(r#"data-captions="{&quot;0&quot;:&quot;Kept caption&quot;}""#));
+
+        let revision = hidden_value(&page, "revision")?;
+        let (body, _) = edit(&revision, caption, "publish");
+        let (status, response) = f.request("POST", "/drafts/1", &body, kind).await?;
+        assert_eq!(status, 303, "{response}");
+        let saved = f
+            .state
+            .pool
+            .call(|conn| {
+                Ok(conn.query_row(
+                    "SELECT m.is_nsfw,m.alt_text FROM post_media p JOIN media m ON m.id=p.media_id",
+                    [],
+                    |row| Ok((row.get::<_, bool>(0)?, row.get::<_, String>(1)?)),
+                )?)
+            })
+            .await?;
+        assert_eq!(saved, (true, "Kept caption".to_owned()));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_draft_publication_does_not_blame_the_author_for_a_database_error()
+-> anyhow::Result<()> {
+    let f = Fixture::with_settings(small_limits()).await?;
+    let (body, kind) = submission(&f, "draft", &[("intent", "draft")], None);
+    assert_eq!(f.request("POST", "/posts", &body, kind).await?.0, 303);
+    let revision = social::drafts::list(&f.state.pool, f.user_id).await?[0].revision;
+    sql(
+        &f,
+        "CREATE TEMP TRIGGER fail_write BEFORE INSERT ON posts
+         BEGIN SELECT RAISE(ABORT, 'synthetic-diagnostic'); END;",
+    )
+    .await?;
+    let revision = revision.to_string();
+    let (body, kind) = super::super::multipart(&[
+        ("csrf", None, f.session.csrf_token.as_bytes()),
+        ("revision", None, revision.as_bytes()),
+        ("text", None, b"Publish me"),
+        ("intent", None, b"publish"),
+    ]);
+    assert_private(&f, &f.request("POST", "/drafts/1", &body, kind).await?);
+    let saved = &social::drafts::list(&f.state.pool, f.user_id).await?[0];
+    assert_eq!(saved.status, "failed");
+    assert!(saved.error.contains("a problem on this site"));
+    assert!(!saved.error.contains("Check"));
+    assert!(!saved.error.contains(MARKER));
     Ok(())
 }

@@ -58,16 +58,14 @@ pub(super) async fn create_post(
             }
             Err(err) => return Err(err),
         };
-    let outcome = if let Some(error) = form.media_rejection.take() {
-        Err(error)
-    } else if matches!(form.intent.as_str(), "draft" | "schedule") {
-        drafts_routes::save_new(&state, &headers, user.as_ref(), &form)
+    let outcome = if matches!(form.intent.as_str(), "draft" | "schedule") {
+        drafts_routes::save_new(&state, &headers, user.as_ref(), &mut form)
             .await
             .map(Submission::Draft)
     } else if !form.retained_media.is_empty() || !matches!(form.intent.as_str(), "" | "publish") {
         Err(AppError::BadRequest("invalid posting action".to_owned()))
     } else {
-        finish_post_create(&state, &headers, addr, user.as_ref(), &form).await
+        finish_post_create(&state, &headers, addr, user.as_ref(), &mut form).await
     };
     if outcome.is_err() {
         cleanup_post_uploads(&state, &form.media_ids).await;
@@ -134,12 +132,6 @@ async fn rejected_composer(
     } else {
         None
     };
-    // Descriptions can outnumber the saved files when an attachment is rejected.
-    let described = form.descriptions.keys().next_back().map_or(0, |i| i + 1);
-    let alt_lines = (0..described)
-        .map(|index| form.descriptions.get(&index).map_or("", String::as_str))
-        .collect::<Vec<_>>()
-        .join("\n");
     let csrf = user.map(|_| form.csrf_token.as_str());
     let body = render::composer_with_values(
         csrf,
@@ -152,7 +144,8 @@ async fn rejected_composer(
             poll_options: &form.poll_options,
             poll_multiple: form.poll_multiple,
             poll_closes_at: &form.poll_closes_at,
-            alt_lines: &alt_lines,
+            alt_lines: &form.alt_lines(),
+            post_key: &form.post_key,
             nsfw: form.is_nsfw,
             reselect_media: form.media_submitted,
             error: Some((field, message)),
@@ -171,7 +164,7 @@ async fn finish_post_create(
     headers: &HeaderMap,
     addr: SocketAddr,
     user: Option<&CurrentUser>,
-    form: &ParsedPostCreate,
+    form: &mut ParsedPostCreate,
 ) -> AppResult<Submission> {
     let viewer_id = user.map(|u| u.id);
     if user.is_some() {
@@ -192,6 +185,11 @@ async fn finish_post_create(
             post_id,
             native_redirect: format!("/posts/{post_id}"),
         });
+    }
+    // Checked after the lookup: a repeated file can be refused, for example by
+    // the quota its first copy used, although the post is already published.
+    if let Some(error) = form.media_rejection.take() {
+        return Err(error);
     }
     if let Some(parent) = form.parent_post_id {
         ensure_parent_post_exists(&state.pool, parent).await?;
@@ -480,6 +478,23 @@ pub(super) async fn fill_post_create_form(
 }
 
 impl ParsedPostCreate {
+    /// New descriptions in the one-per-line form used without JavaScript.
+    /// They can outnumber the saved files when an attachment is rejected.
+    pub(super) fn alt_lines(&self) -> String {
+        let described = self.descriptions.keys().next_back().map_or(0, |i| i + 1);
+        (0..described)
+            .map(|index| {
+                // A line break inside one description would shift the others.
+                self.descriptions
+                    .get(&index)
+                    .map_or_else(String::new, |text| {
+                        text.lines().collect::<Vec<_>>().join(" ")
+                    })
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     /// Remember a correctable problem and let parsing continue. Internal
     /// failures stop the request at once.
     fn reject_media(&mut self, error: anyhow::Error) -> AppResult<()> {

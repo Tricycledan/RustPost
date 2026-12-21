@@ -28,12 +28,12 @@ The reader accepts up to 128 KiB of UTF-8 text. If the document is larger, empty
 
 Readers may receive the original file you attach. Remove details you want to keep private, such as a photo's location, before you upload it.
 
-- The post uses your original as soon as you publish. It keeps using it while conversion is waiting, and if conversion is off, unavailable or fails.
+- The post usually shows your original when you publish. If a converted copy is already available, as it may be for a saved draft or a file uploaded before, the post shows that copy instead. The original stays in use while conversion is waiting, and if conversion is off, unavailable or fails.
 - After a successful conversion, the post shows the converted copy. The site owner's `media.keep_original_uploads` setting decides whether the original is deleted or kept. Anyone who can see the post can still open a kept original if they have its link.
 - RustPost does not promise that conversion removes descriptive details. It can also keep technical details needed for playback, such as duration and color information.
 - **Download video** saves the version the post is showing. For a Markdown attachment, **Download original** saves the exact file you uploaded.
 
-If a file is rejected, the form explains whether to choose another file or try again later. Without JavaScript, select your files again before resubmitting, because browsers do not refill file pickers.
+If a file is rejected, the form explains whether to choose another file or try again later. Without JavaScript, select your files again before resubmitting, because browsers do not refill file pickers. This also applies when a draft edit is rejected. Select the files in the same order so each new description returns to its image.
 
 ## Set up your profile
 

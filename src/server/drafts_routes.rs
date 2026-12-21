@@ -86,7 +86,7 @@ pub(super) async fn save_new(
     state: &AppState,
     headers: &HeaderMap,
     user: Option<&CurrentUser>,
-    form: &ParsedPostCreate,
+    form: &mut ParsedPostCreate,
 ) -> AppResult<Response> {
     let user = user.ok_or(AppError::Unauthorized)?;
     validate_csrf(&state.pool, headers, &form.csrf_token).await?;
@@ -97,6 +97,10 @@ pub(super) async fn save_new(
     {
         cleanup_unattached(state, &form.media_ids).await;
         return Ok(draft_saved(headers, id));
+    }
+    // As for posts, a repeated submission is recognized before its files.
+    if let Some(error) = form.media_rejection.take() {
+        return Err(error);
     }
     if !form.retained_media.is_empty() || !form.existing_descriptions.is_empty() {
         return Err(bad("new drafts cannot retain existing attachments"));
@@ -203,9 +207,8 @@ pub(super) async fn edit(
 #[derive(Default)]
 struct Notice<'a> {
     message: &'a str,
-    /// Attachment checkboxes from an unsaved edit. `None` keeps every file.
-    kept: Option<&'a [i64]>,
-    reselect_media: bool,
+    /// The rejected edit. `None` when the draft is shown as saved.
+    unsaved: Option<&'a ParsedPostCreate>,
 }
 
 async fn editor_page(
@@ -228,7 +231,10 @@ async fn editor_page(
         } else {
             ""
         };
-        let keep = if shown.kept.is_none_or(|kept| kept.contains(&item.id)) {
+        let keep = if shown
+            .unsaved
+            .is_none_or(|form| form.retained_media.contains(&item.id))
+        {
             " checked"
         } else {
             ""
@@ -274,6 +280,22 @@ async fn editor_page(
     });
     let checked = if draft.poll_multiple { " checked" } else { "" };
     let csrf_attr = esc(csrf);
+    let nsfw = if shown.unsaved.is_some_and(|form| form.is_nsfw) {
+        " checked"
+    } else {
+        ""
+    };
+    let alt_lines = shown
+        .unsaved
+        .map_or_else(String::new, |form| esc(&form.alt_lines()));
+    // The script restores these beside each image once it is selected again.
+    let captions = shown
+        .unsaved
+        .filter(|form| !form.descriptions.is_empty())
+        .map_or_else(String::new, |form| {
+            let json = serde_json::json!(form.descriptions).to_string();
+            format!(r#" data-captions="{}""#, esc(&json))
+        });
     let media_help = render::attachment_help("draft-media-help");
     let accept = render::MEDIA_ACCEPT;
     let editor = if let Err(disabled) = policy {
@@ -284,7 +306,8 @@ async fn editor_page(
         )
     } else {
         format!(
-            r#"<form method="post" action="/drafts/{id}" enctype="multipart/form-data"><input type="hidden" name="csrf" value="{csrf_attr}"><input type="hidden" name="revision" value="{}">{parent}<label>Post text<textarea id="draft-text" name="text" rows="5" data-character-limit="{}">{}</textarea></label>{attachments}<label>Attach more media<input name="media" type="file" multiple accept="{accept}" aria-describedby="draft-media-help" data-composer-media></label>{media_help}<div data-image-descriptions></div><label><input type="checkbox" data-alt-reminder> Remind me if an image has no description</label><noscript><label>New attachment descriptions, one per line in selection order<textarea name="alt_lines"></textarea></label></noscript><label><input type="checkbox" name="nsfw" value="1"> Mark new media as NSFW</label><label>Publish at (UTC)<input type="datetime-local" name="scheduled_at" value="{}"></label><label>Poll choices (2–6, one per line)<textarea name="poll_options" rows="3" maxlength="606">{}</textarea></label><label><input type="checkbox" name="poll_multiple" value="1"{checked}> Allow multiple choices</label><label>Poll closes at (UTC)<input type="datetime-local" name="poll_closes_at" value="{}"></label><button type="submit" name="intent" value="draft">Save draft</button> <button type="submit" name="intent" value="schedule">Schedule</button> <button type="submit" name="intent" value="publish">Publish now</button></form>"#,
+            r#"<form method="post" action="/drafts/{id}" enctype="multipart/form-data"><input type="hidden" name="csrf" value="{csrf_attr}"><input type="hidden" name="revision" value="{}">{parent}<label>Post text<textarea id="draft-text" name="text" rows="5" data-character-limit="{}">{}</textarea></label>{attachments}<label>Attach more media<input name="media" type="file" multiple accept="{accept}" aria-describedby="draft-media-help" data-composer-media></label>{media_help}<div data-image-descriptions{captions}></div><label><input type="checkbox" data-alt-reminder> Remind me if an image has no description</label><noscript><label>New attachment descriptions, one per line in selection order<textarea name="alt_lines">
+{alt_lines}</textarea></label></noscript><label><input type="checkbox" name="nsfw" value="1"{nsfw}> Mark new media as NSFW</label><label>Publish at (UTC)<input type="datetime-local" name="scheduled_at" value="{}"></label><label>Poll choices (2–6, one per line)<textarea name="poll_options" rows="3" maxlength="606">{}</textarea></label><label><input type="checkbox" name="poll_multiple" value="1"{checked}> Allow multiple choices</label><label>Poll closes at (UTC)<input type="datetime-local" name="poll_closes_at" value="{}"></label><button type="submit" name="intent" value="draft">Save draft</button> <button type="submit" name="intent" value="schedule">Schedule</button> <button type="submit" name="intent" value="publish">Publish now</button></form>"#,
             draft.revision,
             state.settings.posts.max_text_chars,
             esc(&draft.text),
@@ -297,7 +320,7 @@ async fn editor_page(
     if !shown.message.is_empty() {
         notice.push_str(&render::notice("error", shown.message));
     }
-    if shown.reselect_media {
+    if shown.unsaved.is_some_and(|form| form.media_submitted) {
         notice.push_str(&render::notice("error", render::RESELECT_MEDIA));
     }
     let body = format!(
@@ -334,8 +357,7 @@ pub(super) async fn update(
         };
         let shown = Notice {
             message,
-            kept: Some(&form.retained_media),
-            reselect_media: form.media_submitted,
+            unsaved: Some(&form),
         };
         let draft = submitted_draft(previous, &form);
         let page = editor_page(&state, &user, &form.csrf_token, &draft, &shown).await;

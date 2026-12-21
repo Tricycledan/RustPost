@@ -617,6 +617,8 @@ function updateComposerMedia(input) {
   if (descriptions) {
     descriptions.querySelectorAll("img[data-preview-url]").forEach(img => URL.revokeObjectURL(img.dataset.previewUrl));
     descriptions.replaceChildren();
+    // Captions from a rejected draft edit, keyed by selection order.
+    const captions = JSON.parse(descriptions.dataset.captions || "{}");
     Array.from(input.files || []).forEach((file, index) => {
       if (!mayBeImage(file)) return;
       const field = document.createElement("fieldset");
@@ -632,6 +634,7 @@ function updateComposerMedia(input) {
       label.textContent = "Describe this image for people using screen readers";
       const text = document.createElement("textarea");
       text.name = `alt_${index}`;
+      text.value = captions[index] || "";
       text.maxLength = 1000;
       text.rows = 2;
       label.append(text);

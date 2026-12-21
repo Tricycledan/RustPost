@@ -65,6 +65,12 @@ pub async fn create_post_with_options(
     .await
 }
 
+pub fn valid_request_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 64
+        && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
 /// Request keys are scoped to the authenticated account (or an anonymous random form key).
 pub async fn post_for_request(
     pool: &SqlitePool,
@@ -72,9 +78,7 @@ pub async fn post_for_request(
     key: &str,
 ) -> anyhow::Result<Option<i64>> {
     anyhow::ensure!(
-        !key.is_empty()
-            && key.len() <= 64
-            && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'),
+        valid_request_key(key),
         Rejection::Invalid("invalid posting request key")
     );
     let actor = actor.to_owned();
@@ -132,9 +136,7 @@ pub(super) fn insert_post_tx(
     }
     if let Some((actor, key)) = request {
         anyhow::ensure!(
-            key.len() <= 64
-                && !key.is_empty()
-                && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'),
+            valid_request_key(key),
             Rejection::Invalid("invalid posting request key")
         );
         if let Some(id) = tx
