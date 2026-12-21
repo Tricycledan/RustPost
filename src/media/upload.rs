@@ -2,6 +2,43 @@
 
 use super::*;
 
+/// A file field that is hashed as it is read, so a rejected upload can still be
+/// recognized when the same bytes are submitted again.
+pub struct UploadField<'a> {
+    field: Field<'a>,
+    hasher: Sha256,
+}
+
+impl<'a> UploadField<'a> {
+    pub fn new(field: Field<'a>) -> Self {
+        Self {
+            field,
+            hasher: Sha256::new(),
+        }
+    }
+
+    pub fn file_name(&self) -> Option<&str> {
+        self.field.file_name()
+    }
+
+    async fn chunk(
+        &mut self,
+    ) -> Result<Option<axum::body::Bytes>, axum::extract::multipart::MultipartError> {
+        let chunk = self.field.chunk().await?;
+        if let Some(chunk) = &chunk {
+            self.hasher.update(chunk);
+        }
+        Ok(chunk)
+    }
+
+    /// Read whatever a rejection left behind without storing it. `None` means
+    /// the file did not arrive completely.
+    pub async fn finish(mut self) -> Option<String> {
+        while self.chunk().await.ok()?.is_some() {}
+        Some(hex_lower(self.hasher.finalize().as_ref()))
+    }
+}
+
 static UPLOADS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16);
 
 pub async fn save_upload(
@@ -10,7 +47,7 @@ pub async fn save_upload(
     paths: &RuntimePaths,
     ffmpeg: &FfmpegStatus,
     owner_user_id: Option<i64>,
-    field: Field<'_>,
+    field: &mut UploadField<'_>,
 ) -> anyhow::Result<i64> {
     Ok(
         save_upload_inner(pool, settings, paths, ffmpeg, owner_user_id, field, None)
@@ -25,7 +62,7 @@ pub(super) async fn save_upload_inner(
     paths: &RuntimePaths,
     ffmpeg: &FfmpegStatus,
     owner_user_id: Option<i64>,
-    field: Field<'_>,
+    field: &mut UploadField<'_>,
     required_image_label: Option<&'static str>,
 ) -> anyhow::Result<PendingMedia> {
     let _temp_operation = crate::runtime::begin_temp_operation();
@@ -62,7 +99,7 @@ impl PostUpload {
         settings: &Settings,
         paths: &RuntimePaths,
         owner_user_id: Option<i64>,
-        field: Field<'_>,
+        field: &mut UploadField<'_>,
     ) -> anyhow::Result<Self> {
         let operation = crate::runtime::begin_temp_operation();
         let _permit = upload_permit().await?;
@@ -99,7 +136,7 @@ async fn stage_upload(
     settings: &Settings,
     paths: &RuntimePaths,
     owner_user_id: Option<i64>,
-    mut field: Field<'_>,
+    field: &mut UploadField<'_>,
 ) -> anyhow::Result<StagedUpload> {
     let original_filename = field.file_name().unwrap_or("upload").to_owned();
     reject_path_tricks(&original_filename)?;
@@ -117,8 +154,7 @@ async fn stage_upload(
     .await??;
     let reservation =
         crate::storage_limits::Reservation::new(pool, settings, paths, owner_user_id).await?;
-    let bytes =
-        write_upload_to_staging(settings, &mut staging, &mut field, file, &reservation).await?;
+    let bytes = write_upload_to_staging(settings, &mut staging, field, file, &reservation).await?;
     Ok(StagedUpload {
         reservation,
         owner_user_id,
@@ -362,7 +398,7 @@ pub(super) fn record_media_job_in_tx(
 pub(super) async fn write_upload_to_staging(
     settings: &Settings,
     staging: &mut StagedUploadGuard,
-    field: &mut Field<'_>,
+    field: &mut UploadField<'_>,
     file: std::fs::File,
     reservation: &crate::storage_limits::Reservation,
 ) -> anyhow::Result<u64> {
@@ -381,7 +417,7 @@ pub(super) async fn write_upload_to_staging(
 pub(super) async fn write_upload_to_staging_inner(
     settings: &Settings,
     file: std::fs::File,
-    field: &mut Field<'_>,
+    field: &mut UploadField<'_>,
     reservation: &crate::storage_limits::Reservation,
 ) -> anyhow::Result<u64> {
     let mut file = tokio::fs::File::from_std(file);

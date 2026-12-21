@@ -144,7 +144,7 @@ async fn rejected_composer(
             poll_options: &form.poll_options,
             poll_multiple: form.poll_multiple,
             poll_closes_at: &form.poll_closes_at,
-            alt_lines: &form.alt_lines(),
+            saved_descriptions: &form.recovered_descriptions(&state.settings),
             post_key: &form.post_key,
             nsfw: form.is_nsfw,
             reselect_media: form.media_submitted,
@@ -271,6 +271,8 @@ pub(super) async fn parse_post_create(
         poll_multiple: false,
         poll_closes_at: String::new(),
         descriptions: std::collections::BTreeMap::new(),
+        files: Vec::new(),
+        saved_descriptions: std::collections::BTreeMap::new(),
         retained_media: Vec::new(),
         existing_descriptions: std::collections::BTreeMap::new(),
         revision: None,
@@ -294,6 +296,9 @@ pub(super) async fn fill_post_create_form(
     let mut csrf_seen = false;
     let actions = state.settings.posts.actions();
     let mut staged = Vec::new();
+    let mut keys = std::collections::BTreeMap::new();
+    let max_media = state.settings.posts.max_media_per_post;
+    let recoverable = recovery_limit(&state.settings);
     loop {
         let field = match multipart.next_field().await {
             Ok(Some(field)) => field,
@@ -368,27 +373,56 @@ pub(super) async fn fill_post_create_form(
                 );
             }
             "alt_lines" => {
-                for (i, line) in read_form_text(field).await?.lines().enumerate() {
-                    if i < state.settings.posts.max_media_per_post {
+                let limit = if form.media_rejection.is_some() {
+                    recoverable
+                } else {
+                    max_media
+                };
+                let lines = read_form_text(field).await?;
+                for (i, line) in lines.lines().enumerate().take(limit) {
+                    // A blank line leaves a saved description in place.
+                    if !line.trim().is_empty() {
                         form.descriptions.insert(i, line.to_owned());
                     }
                 }
             }
             name if let Some(index) = name.strip_prefix("alt_") => {
-                let index: usize = index
-                    .parse()
-                    .map_err(|_| AppError::BadRequest("invalid description index".to_owned()))?;
+                let index = field_index(index)?;
                 let text = read_form_text(field).await?;
-                // The description of an extra file must not hide why it was rejected.
-                if form.media_rejection.is_some()
-                    && index >= state.settings.posts.max_media_per_post
-                {
+                // The description of an extra file must not hide why it was
+                // rejected. Keep it, because that file may be selected again.
+                if form.media_rejection.is_some() && index >= max_media {
+                    if index < recoverable {
+                        form.descriptions.insert(index, text);
+                    }
                     continue;
                 }
-                if index >= state.settings.posts.max_media_per_post || text.chars().count() > 1000 {
+                if index >= max_media || text.chars().count() > 1000 {
                     return Err(AppError::BadRequest("invalid image description".to_owned()));
                 }
                 form.descriptions.insert(index, text);
+            }
+            name if let Some(index) = name.strip_prefix("media_key_") => {
+                let index = field_index(index)?;
+                let key = read_form_text(field).await?;
+                if index < recoverable {
+                    keys.insert(index, key);
+                }
+            }
+            name if let Some(index) = name.strip_prefix("saved_alt_") => {
+                let index = field_index(index)?;
+                let text = read_form_text(field).await?;
+                if index < recoverable {
+                    form.saved_descriptions.entry(index).or_default().text = text;
+                }
+            }
+            name if let Some(index) = name.strip_prefix("saved_file_") => {
+                let index = field_index(index)?;
+                let file = serde_json::from_str(&read_form_text(field).await?)
+                    .map_err(|_| AppError::BadRequest("invalid saved description".to_owned()))?;
+                if index < recoverable {
+                    form.saved_descriptions.entry(index).or_default().file = file;
+                }
             }
             name if let Some(id) = name.strip_prefix("existing_alt_") => {
                 let id: i64 = id.parse().map_err(|_| {
@@ -412,13 +446,18 @@ pub(super) async fn fill_post_create_form(
                     .is_some_and(|name| !name.trim().is_empty()) =>
             {
                 form.media_submitted = true;
-                if form.media_rejection.is_some() {
-                    continue;
-                }
-                if form.media_ids.len() + staged.len() >= state.settings.posts.max_media_per_post {
+                let mut upload = media::UploadField::new(field);
+                let name = upload.file_name().unwrap_or_default().to_owned();
+                if form.media_rejection.is_none()
+                    && form.media_ids.len() + staged.len() >= max_media
+                {
                     form.media_rejection = Some(AppError::BadRequest(
                         "too many media attachments".to_owned(),
                     ));
+                }
+                if form.media_rejection.is_some() {
+                    let sha256 = upload.finish().await;
+                    form.remember_file(name, sha256, recoverable);
                     continue;
                 }
                 if user_id.is_some() {
@@ -430,13 +469,15 @@ pub(super) async fn fill_post_create_form(
                         &state.settings,
                         &state.paths,
                         user_id,
-                        field,
+                        &mut upload,
                     )
                     .await
                     {
                         Ok(upload) => staged.push(upload),
                         Err(error) => form.reject_media(error)?,
                     }
+                    let sha256 = upload.finish().await;
+                    form.remember_file(name, sha256, recoverable);
                     continue;
                 }
                 match media::save_upload(
@@ -445,7 +486,7 @@ pub(super) async fn fill_post_create_form(
                     &state.paths,
                     &state.ffmpeg,
                     user_id,
-                    field,
+                    &mut upload,
                 )
                 .await
                 {
@@ -455,6 +496,8 @@ pub(super) async fn fill_post_create_form(
                     }
                     Err(error) => form.reject_media(error)?,
                 }
+                let sha256 = upload.finish().await;
+                form.remember_file(name, sha256, recoverable);
             }
             _ => {}
         }
@@ -474,25 +517,86 @@ pub(super) async fn fill_post_create_form(
             Err(error) => form.reject_media(error)?,
         }
     }
+    for (index, key) in keys {
+        if let Some(file) = form.files.get_mut(index) {
+            file.key = key;
+        }
+    }
+    form.reuse_saved_descriptions();
     Ok(())
 }
 
+/// Room for a full selection as well as unused text from an earlier one.
+const fn recovery_limit(settings: &Settings) -> usize {
+    settings.posts.max_media_per_post.saturating_mul(2)
+}
+
+fn same_file(saved: &render::FileIdentity, file: &render::FileIdentity) -> bool {
+    saved.sha256.is_some() && saved.sha256 == file.sha256 && saved.name == file.name
+}
+
+fn field_index(value: &str) -> AppResult<usize> {
+    value
+        .parse()
+        .map_err(|_| AppError::BadRequest("invalid description index".to_owned()))
+}
+
 impl ParsedPostCreate {
-    /// New descriptions in the one-per-line form used without JavaScript.
-    /// They can outnumber the saved files when an attachment is rejected.
-    pub(super) fn alt_lines(&self) -> String {
-        let described = self.descriptions.keys().next_back().map_or(0, |i| i + 1);
-        (0..described)
-            .map(|index| {
-                // A line break inside one description would shift the others.
-                self.descriptions
-                    .get(&index)
-                    .map_or_else(String::new, |text| {
-                        text.lines().collect::<Vec<_>>().join(" ")
-                    })
+    /// Tie saved descriptions back to their files by content. A description
+    /// entered for this selection wins, even if the script sent it empty.
+    fn reuse_saved_descriptions(&mut self) {
+        for (index, file) in self.files.iter().enumerate() {
+            if self.descriptions.contains_key(&index) {
+                continue;
+            }
+            let found = self
+                .saved_descriptions
+                .iter()
+                .find(|(_, saved)| same_file(&saved.file, file))
+                .map(|(id, _)| *id);
+            if let Some(saved) = found.and_then(|id| self.saved_descriptions.remove(&id)) {
+                self.descriptions.insert(index, saved.text);
+            }
+        }
+        // What is left was not used. Forget only text this selection replaced.
+        self.saved_descriptions.retain(|_, saved| {
+            !saved.text.trim().is_empty()
+                && !self.files.iter().enumerate().any(|(index, file)| {
+                    let described = self
+                        .descriptions
+                        .get(&index)
+                        .is_some_and(|text| !text.trim().is_empty());
+                    (!file.key.is_empty() && file.key == saved.file.key)
+                        || (described && same_file(&saved.file, file))
+                })
+        });
+    }
+
+    /// Every description to offer again after a rejection, with its file.
+    pub(super) fn recovered_descriptions(
+        &self,
+        settings: &Settings,
+    ) -> Vec<render::SavedDescription> {
+        self.descriptions
+            .iter()
+            .filter(|(_, text)| !text.trim().is_empty())
+            .map(|(index, text)| render::SavedDescription {
+                file: self.files.get(*index).cloned().unwrap_or_default(),
+                text: text.clone(),
             })
-            .collect::<Vec<_>>()
-            .join("\n")
+            .chain(self.saved_descriptions.values().cloned())
+            .take(recovery_limit(settings))
+            .collect()
+    }
+
+    fn remember_file(&mut self, name: String, sha256: Option<String>, limit: usize) {
+        if self.files.len() < limit {
+            self.files.push(render::FileIdentity {
+                name,
+                sha256,
+                key: String::new(),
+            });
+        }
     }
 
     /// Remember a correctable problem and let parsing continue. Internal

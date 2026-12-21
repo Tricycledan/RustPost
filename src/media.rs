@@ -225,7 +225,7 @@ const MEDIA_SNIFF_PREFIX_BYTES: usize = 64 * 1024;
 pub(crate) mod markdown;
 mod upload;
 pub(crate) use upload::PostUpload;
-pub use upload::save_upload;
+pub use upload::{UploadField, save_upload};
 use upload::{remove_staged_upload, save_upload_inner};
 mod probe;
 use probe::{image_dimensions, sniff_and_hash};

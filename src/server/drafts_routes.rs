@@ -285,17 +285,9 @@ async fn editor_page(
     } else {
         ""
     };
-    let alt_lines = shown
-        .unsaved
-        .map_or_else(String::new, |form| esc(&form.alt_lines()));
-    // The script restores these beside each image once it is selected again.
-    let captions = shown
-        .unsaved
-        .filter(|form| !form.descriptions.is_empty())
-        .map_or_else(String::new, |form| {
-            let json = serde_json::json!(form.descriptions).to_string();
-            format!(r#" data-captions="{}""#, esc(&json))
-        });
+    let saved = shown.unsaved.map_or_else(String::new, |form| {
+        render::saved_descriptions(&form.recovered_descriptions(&state.settings))
+    });
     let media_help = render::attachment_help("draft-media-help");
     let accept = render::MEDIA_ACCEPT;
     let editor = if let Err(disabled) = policy {
@@ -306,8 +298,7 @@ async fn editor_page(
         )
     } else {
         format!(
-            r#"<form method="post" action="/drafts/{id}" enctype="multipart/form-data"><input type="hidden" name="csrf" value="{csrf_attr}"><input type="hidden" name="revision" value="{}">{parent}<label>Post text<textarea id="draft-text" name="text" rows="5" data-character-limit="{}">{}</textarea></label>{attachments}<label>Attach more media<input name="media" type="file" multiple accept="{accept}" aria-describedby="draft-media-help" data-composer-media></label>{media_help}<div data-image-descriptions{captions}></div><label><input type="checkbox" data-alt-reminder> Remind me if an image has no description</label><noscript><label>New attachment descriptions, one per line in selection order<textarea name="alt_lines">
-{alt_lines}</textarea></label></noscript><label><input type="checkbox" name="nsfw" value="1"{nsfw}> Mark new media as NSFW</label><label>Publish at (UTC)<input type="datetime-local" name="scheduled_at" value="{}"></label><label>Poll choices (2–6, one per line)<textarea name="poll_options" rows="3" maxlength="606">{}</textarea></label><label><input type="checkbox" name="poll_multiple" value="1"{checked}> Allow multiple choices</label><label>Poll closes at (UTC)<input type="datetime-local" name="poll_closes_at" value="{}"></label><button type="submit" name="intent" value="draft">Save draft</button> <button type="submit" name="intent" value="schedule">Schedule</button> <button type="submit" name="intent" value="publish">Publish now</button></form>"#,
+            r#"<form method="post" action="/drafts/{id}" enctype="multipart/form-data"><input type="hidden" name="csrf" value="{csrf_attr}"><input type="hidden" name="revision" value="{}">{parent}<label>Post text<textarea id="draft-text" name="text" rows="5" data-character-limit="{}">{}</textarea></label>{attachments}<label>Attach more media<input name="media" type="file" multiple accept="{accept}" aria-describedby="draft-media-help" data-composer-media></label>{media_help}{saved}<div data-image-descriptions></div><label><input type="checkbox" data-alt-reminder> Remind me if an image has no description</label><noscript><label>New attachment descriptions, one per line in selection order<textarea name="alt_lines"></textarea></label></noscript><label><input type="checkbox" name="nsfw" value="1"{nsfw}> Mark new media as NSFW</label><label>Publish at (UTC)<input type="datetime-local" name="scheduled_at" value="{}"></label><label>Poll choices (2–6, one per line)<textarea name="poll_options" rows="3" maxlength="606">{}</textarea></label><label><input type="checkbox" name="poll_multiple" value="1"{checked}> Allow multiple choices</label><label>Poll closes at (UTC)<input type="datetime-local" name="poll_closes_at" value="{}"></label><button type="submit" name="intent" value="draft">Save draft</button> <button type="submit" name="intent" value="schedule">Schedule</button> <button type="submit" name="intent" value="publish">Publish now</button></form>"#,
             draft.revision,
             state.settings.posts.max_text_chars,
             esc(&draft.text),

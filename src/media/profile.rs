@@ -16,7 +16,7 @@ pub async fn save_banner_upload(
         paths,
         ffmpeg,
         Some(owner_user_id),
-        field,
+        &mut UploadField::new(field),
         Some("profile banner"),
     )
     .await?
@@ -37,7 +37,7 @@ pub async fn save_profile_picture_upload(
         paths,
         ffmpeg,
         Some(owner_user_id),
-        field,
+        &mut UploadField::new(field),
         Some("profile picture"),
     )
     .await?;

@@ -33,7 +33,7 @@ Readers may receive the original file you attach. Remove details you want to kee
 - RustPost does not promise that conversion removes descriptive details. It can also keep technical details needed for playback, such as duration and color information.
 - **Download video** saves the version the post is showing. For a Markdown attachment, **Download original** saves the exact file you uploaded.
 
-If a file is rejected, the form explains whether to choose another file or try again later. Without JavaScript, select your files again before resubmitting, because browsers do not refill file pickers. This also applies when a draft edit is rejected. Select the files in the same order so each new description returns to its image.
+If a file is rejected, the form explains whether to choose another file or try again later. Without JavaScript, select your files again before resubmitting, because browsers do not refill file pickers. This also applies when a draft edit is rejected. The form keeps the descriptions you wrote for new files and shows which file each one belongs to. A description is used again only when you select exactly the same file, in any order. For a different, edited or renamed file, copy the text you want into that file's description.
 
 ## Set up your profile
 

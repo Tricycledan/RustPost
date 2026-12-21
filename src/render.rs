@@ -313,7 +313,8 @@ use layout::plural;
 pub use layout::{layout, layout_with_context, layout_with_csrf};
 mod forms;
 pub(crate) use forms::{
-    ComposerValues, MEDIA_ACCEPT, RESELECT_MEDIA, attachment_help, composer_with_values,
+    ComposerValues, FileIdentity, MEDIA_ACCEPT, RESELECT_MEDIA, SavedDescription, attachment_help,
+    composer_with_values, saved_descriptions,
 };
 pub use forms::{
     account_links, account_links_with_empty_state, accounts, client_boot_script, client_script,

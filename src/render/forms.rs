@@ -89,6 +89,54 @@ pub fn attachment_help(id: &str) -> String {
     )
 }
 
+/// What identifies a selected file when it is submitted again. Browsers do not
+/// refill file pickers, and neither a position nor a name proves it is the same.
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct FileIdentity {
+    pub name: String,
+    pub sha256: Option<String>,
+    /// The browser script's name, size and modification time.
+    pub key: String,
+}
+
+#[derive(Clone, Default)]
+pub struct SavedDescription {
+    pub file: FileIdentity,
+    pub text: String,
+}
+
+/// Show descriptions from a rejected form next to the file each was written
+/// for. They are used again only for that file, never by position.
+pub fn saved_descriptions(saved: &[SavedDescription]) -> String {
+    use html_escape::{encode_double_quoted_attribute as attr, encode_text as text};
+
+    if saved.is_empty() {
+        return String::new();
+    }
+    let mut html = String::from(
+        r#"<section data-saved-descriptions aria-label="Saved descriptions"><p class="field-help">Your descriptions are saved below. Each one is used again only if you select exactly the same file. For a different or edited file, copy the text you want into that file's description. Text you enter there replaces the saved one.</p>"#,
+    );
+    for (index, item) in saved.iter().enumerate() {
+        let name = if item.file.name.is_empty() {
+            format!("attachment {}", index + 1)
+        } else {
+            item.file.name.clone()
+        };
+        let file = serde_json::json!(item.file).to_string();
+        let _ = write!(
+            html,
+            r#"<fieldset data-saved-description data-key="{}"><label>Saved description for {}<textarea name="saved_alt_{index}" rows="2">
+{}</textarea></label><input type="hidden" name="saved_file_{index}" value="{}"></fieldset>"#,
+            attr(&item.file.key),
+            text(&name),
+            text(&item.text),
+            attr(&file),
+        );
+    }
+    html.push_str("</section>");
+    html
+}
+
 #[derive(Default)]
 pub struct ComposerValues<'a> {
     pub target: Option<&'a PostView>,
@@ -97,7 +145,7 @@ pub struct ComposerValues<'a> {
     pub poll_options: &'a str,
     pub poll_multiple: bool,
     pub poll_closes_at: &'a str,
-    pub alt_lines: &'a str,
+    pub saved_descriptions: &'a [SavedDescription],
     /// The key of a rejected submission, so correcting it stays one request.
     pub post_key: &'a str,
     pub nsfw: bool,
@@ -200,8 +248,7 @@ pub fn composer_with_values(
 </div>
 {media_help}
 {text_error}
-<div data-image-descriptions></div><noscript><label>Attachment descriptions, one per line in selection order (leave a blank line for videos and Markdown files)<textarea name="alt_lines" rows="3">
-{alt_lines}</textarea></label></noscript>
+{saved}<div data-image-descriptions></div><noscript><label>Attachment descriptions, one per line in selection order (leave a blank line for videos and Markdown files)<textarea name="alt_lines" rows="3"></textarea></label></noscript>
 <label class="check-row"><input type="checkbox" data-alt-reminder> Remind me if an image has no description</label>
 <details{open}><summary>Drafts, scheduling and polls</summary><p><a href="/drafts">Your saved drafts and scheduled posts</a> (account required)</p>
 <label>Publish at (UTC)<input type="datetime-local" name="scheduled_at" value="{scheduled_at}"{schedule_attrs}></label>{schedule_error}
@@ -216,7 +263,7 @@ pub fn composer_with_values(
         post_text = text(values.text),
         media_help = attachment_help(&format!("{media_id}-help")),
         text_error = field_error("text"),
-        alt_lines = text(values.alt_lines),
+        saved = saved_descriptions(values.saved_descriptions),
         attachment_icon = icon_svg("paperclip"),
         scheduled_at = attr(values.scheduled_at),
         poll_options = text(values.poll_options),

@@ -595,6 +595,11 @@ function mayBeImage(file) {
   return !/\.md$/i.test(file.name) && (!file.type || file.type.startsWith("image/"));
 }
 
+// Tells whether the same file was selected again after a rejected form.
+function mediaKey(file) {
+  return `${file.size}:${file.lastModified}:${file.name}`;
+}
+
 function updateComposerMedia(input) {
   const form = input.closest("form");
   if (!form) {
@@ -617,9 +622,13 @@ function updateComposerMedia(input) {
   if (descriptions) {
     descriptions.querySelectorAll("img[data-preview-url]").forEach(img => URL.revokeObjectURL(img.dataset.previewUrl));
     descriptions.replaceChildren();
-    // Captions from a rejected draft edit, keyed by selection order.
-    const captions = JSON.parse(descriptions.dataset.captions || "{}");
-    Array.from(input.files || []).forEach((file, index) => {
+    // Saved descriptions return only to the file they were written for. Any
+    // others stay visible so the author can copy them.
+    const saved = Array.from(form.querySelectorAll("[data-saved-description]"));
+    saved.forEach(item => { item.hidden = false; });
+    const files = Array.from(input.files || []);
+    const keys = files.map(mediaKey);
+    files.forEach((file, index) => {
       if (!mayBeImage(file)) return;
       const field = document.createElement("fieldset");
       const legend = document.createElement("legend");
@@ -634,13 +643,28 @@ function updateComposerMedia(input) {
       label.textContent = "Describe this image for people using screen readers";
       const text = document.createElement("textarea");
       text.name = `alt_${index}`;
-      text.value = captions[index] || "";
       text.maxLength = 1000;
       text.rows = 2;
       label.append(text);
       field.append(legend, image, label);
+      if (keys.filter(key => key === keys[index]).length === 1) {
+        const key = document.createElement("input");
+        key.type = "hidden";
+        key.name = `media_key_${index}`;
+        key.value = keys[index];
+        field.append(key);
+        const matches = saved.filter(item => item.dataset.key === keys[index]);
+        if (matches.length === 1) {
+          text.value = matches[0].querySelector("textarea").value;
+          matches[0].hidden = true;
+        }
+      }
       descriptions.append(field);
     });
+    const savedList = form.querySelector("[data-saved-descriptions]");
+    if (savedList) {
+      savedList.hidden = saved.every(item => item.hidden);
+    }
   }
 
 }
@@ -894,6 +918,7 @@ function showPublishedPost(form, data) {
     }
   }
   form.reset();
+  form.querySelector("[data-saved-descriptions]")?.remove();
   const key = form.elements.namedItem("post_key");
   key.value = Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, "0")).join("");
   form.querySelectorAll("textarea[data-character-limit]").forEach(updateComposerCount);
