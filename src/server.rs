@@ -16,7 +16,6 @@ use rusqlite::{OptionalExtension as _, params};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tower_http::services::ServeDir;
-use tower_http::trace::TraceLayer;
 use uuid::Uuid;
 
 use crate::auth::{self, CurrentUser};
@@ -305,7 +304,6 @@ pub fn router(state: Arc<AppState>) -> Router {
             state.clone(),
             guards::private_media_guard,
         ))
-        .layer(TraceLayer::new_for_http())
         .with_state(state)
 }
 

@@ -855,14 +855,24 @@ pub(super) fn render_youtube_previews(post: &PostView) -> String {
 pub(super) fn render_youtube_preview_card(preview: &YoutubeEmbed) -> String {
     let href = html_escape::encode_double_quoted_attribute(&preview.canonical_url);
     let display_url = html_escape::encode_text(&preview.source_url);
-    let thumbnail = html_escape::encode_double_quoted_attribute(&preview.thumbnail_url);
     let embed_src = html_escape::encode_double_quoted_attribute(&preview.embed_url);
     let title = preview.display_title();
     let title_text = html_escape::encode_text(title);
     let title_attr = html_escape::encode_double_quoted_attribute(title);
     format!(
-        r#"<div class="youtube-preview-card" data-testid="youtube-preview-card" data-youtube-preview><a class="youtube-preview-main" data-youtube-play href="{href}" data-youtube-embed-src="{embed_src}" data-youtube-title="{title_attr}" rel="noopener noreferrer" referrerpolicy="no-referrer"><span class="youtube-thumbnail-frame"><img class="youtube-thumbnail" src="{thumbnail}" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer"><span class="youtube-play" aria-hidden="true"></span><span class="sr-only">Play {title_text}</span></span><span class="youtube-preview-body"><span class="youtube-preview-source">YouTube</span><span class="youtube-preview-title">{title_text}</span><span class="youtube-preview-url">{display_url}</span></span></a><div class="youtube-preview-actions"><a class="youtube-open-link" href="{href}" rel="noopener noreferrer" referrerpolicy="no-referrer">Open on YouTube</a></div><div class="youtube-player-frame" data-youtube-player hidden></div></div>"#,
+        r#"<div class="youtube-preview-card" data-testid="youtube-preview-card" data-youtube-preview><a class="youtube-preview-main" data-youtube-play href="{href}" data-youtube-embed-src="{embed_src}" data-youtube-title="{title_attr}" rel="noopener noreferrer" referrerpolicy="no-referrer"><span class="youtube-thumbnail-frame"><span class="youtube-play" aria-hidden="true"></span><span class="sr-only">Play {title_text} on YouTube; playback connects to YouTube</span></span><span class="youtube-preview-body"><span class="youtube-preview-source">YouTube · Loads only when played</span><span class="youtube-preview-title">{title_text}</span><span class="youtube-preview-url">{display_url}</span></span></a><div class="youtube-preview-actions"><a class="youtube-open-link" href="{href}" rel="noopener noreferrer" referrerpolicy="no-referrer">Open on YouTube</a></div><div class="youtube-player-frame" data-youtube-player hidden></div></div>"#,
     )
+}
+
+#[test]
+fn youtube_card_only_loads_external_content_after_play() {
+    let embeds = crate::youtube::embeds_for_text("https://youtu.be/dQw4w9WgXcQ");
+    let card = render_youtube_preview_card(&embeds[0]);
+    assert!(card.contains("data-youtube-play"));
+    assert!(card.contains("data-youtube-embed-src=\"https://www.youtube-nocookie.com/"));
+    assert!(!card.contains("<img"));
+    assert!(!card.contains("<iframe"));
+    assert!(!card.contains("i.ytimg.com"));
 }
 
 /// Escapes post text and turns `#tags`, `@mentions`, and plain URLs into links.

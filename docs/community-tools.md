@@ -88,6 +88,6 @@ Backup capture freezes the SQLite snapshot and its referenced immutable media, t
 
 `GET /health/live` returns a minimal liveness response. `GET /health/ready` checks the database with a two-second bound and returns 503 during capture/busy/unavailable states. Both use `Cache-Control: no-store` and reveal no configuration or content. Readiness does not prove external Tor reachability, free disk capacity, or FFmpeg support.
 
-YouTube playback sends only this site's origin to the embedded YouTube player using an iframe-specific referrer policy; the page-wide `same-origin` policy and no-referrer external thumbnails/links remain. Privacy extensions, enterprise policies, proxies that rewrite headers, and Tor Browser restrictions can still prevent external embeds. Opening the external link remains available.
+YouTube link cards do not load an external image or player while a reader views a post. If someone deliberately plays an embed, their browser connects to YouTube and the iframe referrer policy shares the site's origin, not the post URL. The separate link opens YouTube with no referrer. Server-side title lookups use the public video ID and the server's own connection, not the visitor's IP address, credentials or request headers. Privacy extensions, enterprise policies, proxies that rewrite headers, and Tor Browser restrictions can still prevent external embeds.
 
 Use a canonical absolute data-directory path without `..` components. The existing safe-deletion checks reject media paths containing parent components; resolve such paths before first use.

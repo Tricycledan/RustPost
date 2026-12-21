@@ -12,7 +12,11 @@ pub async fn migrate_from(pool: &Db) -> anyhow::Result<Option<&'static str>> {
         let state = migration_state(&tx)?;
         let source = state.source_format();
         ensure_release_baseline(&tx, state)?;
+        let purged = crate::rate_limit::purge_legacy_private_history(&tx)?;
         tx.commit()?;
+        if purged != 0 {
+            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
+        }
         Ok(source)
     })
     .await

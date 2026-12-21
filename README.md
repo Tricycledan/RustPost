@@ -104,6 +104,14 @@ These screenshots use fictional accounts and locally generated sample media. You
 
 RustPost **1.2.0** adds drafts and scheduling, image descriptions, polls, better history and search, background media processing, deletion undo, and backup verification. Read [how to use these features and upgrade](docs/community-tools.md).
 
+## Privacy and outbound connections
+
+RustPost does not log visitor IP addresses or forwarded client addresses. Login, registration, and anonymous-post throttles that use client addresses keep their records only in process memory; those limits reset on restart. Normal account-based action limits do not store a client address. RustPost does not produce request access logs or log Tor visitor details, relay/circuit data, or onion addresses. An operator can still view the instance's own onion endpoint and service status.
+
+RustPost has no telemetry, analytics, crash reporting, installation heartbeat, or automatic vendor update checks. If enabled, the Tor service connects to the Tor network to operate. An administrator can explicitly request GitHub release information. For YouTube titles, the server sends the public video ID through its own connection, with RustPost's user agent, not the visitor's IP, credentials, or headers. Viewing a RustPost post doesn't load YouTube content; opening YouTube or deliberately playing an embed connects your browser to YouTube.
+
+These guarantees apply to builds from this source, not to older releases, reverse proxies, hosting systems, external sites, or browser extensions. On upgrade RustPost removes old client-address throttle records from the live database; it does not rewrite prior logs, exports, backups, or filesystem snapshots.
+
 ## Manage your site
 
 Sign in as an administrator and open **Admin**. Use **Deep server settings** to review settings before saving, **Users** to manage accounts, and **Backups** to save a copy of the site. Most configuration changes need a restart; the settings page explains when each change takes effect.

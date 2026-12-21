@@ -93,9 +93,9 @@ pub(super) fn spawn_onion_forwarding(
         };
         let started = match startup {
             Ok(status) => status,
-            Err(error) => {
+            Err(_) => {
                 tor_status.fail("Tor startup task failed");
-                warn!(target: "rustpost::cli", error = %error, "Tor onion service startup task failed");
+                warn!(target: "rustpost::cli", "Tor onion service startup task failed");
                 return;
             }
         };
@@ -108,16 +108,13 @@ pub(super) fn spawn_onion_forwarding(
         if !started.running() {
             return;
         }
-        let addr = match listener.local_addr() {
-            Ok(addr) => addr,
-            Err(error) => {
-                tor_status.fail("onion listener address unavailable");
-                warn!(target: "rustpost::cli", error = %error, "Tor onion listener address unavailable");
-                return;
-            }
-        };
-        info!(target: "rustpost::cli", %addr, "RustPost listening on loopback for Arti onion forwarding");
-        if let Err(error) = serve_until_shutdown(
+        if listener.local_addr().is_err() {
+            tor_status.fail("onion listener address unavailable");
+            warn!(target: "rustpost::cli", "Tor onion listener address unavailable");
+            return;
+        }
+        info!(target: "rustpost::cli", "RustPost listening on loopback for Arti onion forwarding");
+        if serve_until_shutdown(
             axum::serve(
                 listener,
                 app.into_make_service_with_connect_info::<SocketAddr>(),
@@ -126,9 +123,10 @@ pub(super) fn spawn_onion_forwarding(
             shutdown_rx,
         )
         .await
+        .is_err()
         {
             tor_status.fail("onion forwarding listener failed");
-            warn!(target: "rustpost::cli", error = %error, "Tor onion forwarding listener failed");
+            warn!(target: "rustpost::cli", "Tor onion forwarding listener failed");
         }
     })
 }

@@ -109,6 +109,8 @@ fn open_connection(path: &Path) -> anyhow::Result<Connection> {
     conn.busy_timeout(Duration::from_secs(5))?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
+    conn.pragma_update(None, "secure_delete", "ON")?;
+    crate::rate_limit::initialize_private_history(&conn)?;
     register_sql_helpers(&conn)?;
     Ok(conn)
 }

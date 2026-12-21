@@ -394,6 +394,9 @@ pub async fn request_guard(
         HeaderValue::from_static("nosniff"),
     );
     response
+        .headers_mut()
+        .insert("x-dns-prefetch-control", HeaderValue::from_static("off"));
+    response
 }
 
 #[tokio::test]

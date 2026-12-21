@@ -351,6 +351,9 @@ struct Capture(Logs);
 impl<S: Subscriber> Layer<S> for Capture {
     fn on_event(&self, event: &Event<'_>, _context: Context<'_, S>) {
         let meta = event.metadata();
+        if !meta.target().starts_with("rustpost::") && meta.target() != "rustpost" {
+            return;
+        }
         let mut message = SafeMessage::default();
         event.record(&mut message);
         self.0.record(format!(
@@ -375,7 +378,7 @@ pub fn init() -> Logs {
                 logs.record("[UNAVAILABLE] cannot start terminal log output".to_owned());
             }
             let filter = EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| EnvFilter::new("rustpost=info,tower_http=info"));
+                .unwrap_or_else(|_| EnvFilter::new("rustpost=info"));
             if tracing_subscriber::registry()
                 .with(filter)
                 .with(Capture(logs.clone()))
@@ -399,12 +402,14 @@ mod tests {
         tracing::subscriber::with_default(subscriber, || {
             for _ in 0..250 {
                 tracing::warn!(
+                    target: "rustpost::privacy_test",
                     password = "secret-token-ABC",
-                    error = "https://name:secret@host/\u{202e}\x1b",
+                    error = "https://name:secret@host/\u{202e}\x1b 198.51.100.17 2001:db8::17 fixture.onion",
                     "{}",
                     "untrusted dynamic secret-token-ABC"
                 );
             }
+            tracing::warn!(target: "tor_proto::fixture", "network event should be discarded");
         });
         let snapshot = logs.snapshot();
         assert_eq!(snapshot.lines.len(), 200);
@@ -412,6 +417,9 @@ mod tests {
         for line in snapshot.lines {
             assert!(!line.contains("secret-token"));
             assert!(!line.contains("secret@host"));
+            assert!(!line.contains("198.51.100.17"));
+            assert!(!line.contains("2001:db8::17"));
+            assert!(!line.contains("fixture.onion"));
             assert!(!line.chars().any(char::is_control));
             assert!(!line.contains('\u{202e}'));
         }

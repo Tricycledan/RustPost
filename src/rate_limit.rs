@@ -6,6 +6,40 @@ use crate::db::SqlitePool;
 #[cfg(test)]
 mod tests;
 
+const PERSISTENT_HISTORY: &str = "main.rate_limit_events";
+const PRIVATE_HISTORY: &str = "temp.private_rate_limit_events";
+
+pub(crate) fn initialize_private_history(conn: &Connection) -> anyhow::Result<()> {
+    conn.pragma_update(None, "temp_store", "MEMORY")?;
+    conn.execute_batch(
+        "CREATE TEMP TABLE private_rate_limit_events (
+             scope TEXT NOT NULL, actor TEXT NOT NULL, created_at TEXT NOT NULL
+         );
+         CREATE INDEX temp.idx_private_rate_limit_history
+             ON private_rate_limit_events(scope, actor, created_at);
+         CREATE INDEX temp.idx_private_rate_limit_expiration
+             ON private_rate_limit_events(scope, created_at);",
+    )?;
+    Ok(())
+}
+
+pub(crate) fn purge_legacy_private_history(conn: &Connection) -> anyhow::Result<usize> {
+    Ok(conn.execute(
+        "DELETE FROM main.rate_limit_events
+         WHERE scope IN ('failed_login', 'registration', 'anonymous_post')
+           AND (actor GLOB 'ip:*' OR actor GLOB 'tor-login:*')",
+        [],
+    )?)
+}
+
+fn history_for(actor: &str) -> &'static str {
+    if actor.starts_with("ip:") || actor.starts_with("tor-login:") {
+        PRIVATE_HISTORY
+    } else {
+        PERSISTENT_HISTORY
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 #[error("rate limit exceeded; try again later")]
 pub struct LimitExceeded;
@@ -78,8 +112,9 @@ impl Limit {
         if self.max_events <= 0 {
             return Err(LimitExceeded.into());
         }
+        let history = history_for(&self.actor);
         let count: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM rate_limit_events WHERE scope=? AND actor=? AND created_at>=datetime(?,'unixepoch')",
+            &format!("SELECT COUNT(*) FROM {history} WHERE scope=? AND actor=? AND created_at>=datetime(?,'unixepoch')"),
             params![self.scope.as_str(), self.actor, now - window],
             |row| row.get(0),
         )?;
@@ -91,8 +126,11 @@ impl Limit {
 }
 
 fn record_at(conn: &Connection, scope: Scope, actor: &str, now: i64) -> anyhow::Result<()> {
+    let history = history_for(actor);
     let inserted = conn.execute(
-        "INSERT INTO rate_limit_events(scope,actor,created_at) VALUES(?,?,datetime(?,'unixepoch'))",
+        &format!(
+            "INSERT INTO {history}(scope,actor,created_at) VALUES(?,?,datetime(?,'unixepoch'))"
+        ),
         params![scope.as_str(), actor, now],
     )?;
     if inserted != 1 {
@@ -226,10 +264,14 @@ fn prune_at(conn: &mut Connection, now: i64, minimum_retention: i64) -> anyhow::
         let retention = scope.window_secs().max(minimum_retention);
         // The exact cutoff still counts toward admission. Unknown scopes are
         // left alone because this version cannot establish their window.
-        tx.execute(
-            "DELETE FROM rate_limit_events WHERE scope=? AND created_at < datetime(?,'unixepoch')",
-            params![scope.as_str(), now.saturating_sub(retention)],
-        )?;
+        for history in [PERSISTENT_HISTORY, PRIVATE_HISTORY] {
+            tx.execute(
+                &format!(
+                    "DELETE FROM {history} WHERE scope=? AND created_at < datetime(?,'unixepoch')"
+                ),
+                params![scope.as_str(), now.saturating_sub(retention)],
+            )?;
+        }
     }
     tx.commit()?;
     Ok(())
