@@ -63,7 +63,9 @@ pub async fn run_server(
     };
     let display =
         console::Console::start(context.clone(), options.console, options.shutdown.clone());
-    let result = serve_runtime(&context, &pool, &options.shutdown).await;
+    let service = serve_runtime(&context, &pool, &options.shutdown).await;
+    // Also reap a Tor-only forwarder if a later startup step failed.
+    let result = service.and(context.tor.stop().await);
     if result.is_err() {
         status::phase(
             &live,
@@ -140,23 +142,24 @@ async fn serve_runtime(
     );
     let http = async {
         let result = service.await;
+        if settings.tor.tor_only && result.is_err() {
+            tor_status.fail("onion forwarding listener failed");
+        }
         shutdown.send_replace(true);
         result
     };
     let stopping = async {
         wait_for_shutdown(stop).await;
+        tor_status.request_stop();
         status::phase(live, status::Phase::Stopping);
     };
     // A worker exit and a listener exit both wake the same graceful stop path.
     // Never short-circuit a join while another task still owns admitted work.
-    let (served, drained, ()) = tokio::join!(http, workers.supervise(context, shutdown), stopping);
-    let onion_result = if let Some(handle) = onion {
-        handle
-            .await
-            .map_err(|_| anyhow::anyhow!("onion listener task failed"))
-    } else {
-        Ok(())
-    };
-    tor_status.stop();
+    let (served, drained, (), onion_result) = tokio::join!(
+        http,
+        workers.supervise(context, shutdown),
+        stopping,
+        listeners::observe_onion(onion, tor_status)
+    );
     drained.and(served).and(onion_result)
 }

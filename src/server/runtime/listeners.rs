@@ -55,6 +55,20 @@ impl Drop for OnionEndpoint {
     }
 }
 
+pub(super) async fn observe_onion(
+    listener: Option<tokio::task::JoinHandle<()>>,
+    status: &tor::TorStatus,
+) -> anyhow::Result<()> {
+    if let Some(task) = listener
+        && task.await.is_err()
+    {
+        status.fail("onion listener task failed");
+        warn!(target: "rustpost::cli", "Tor onion forwarding listener failed");
+        anyhow::bail!("onion listener task failed");
+    }
+    Ok(())
+}
+
 pub(super) fn spawn_onion_forwarding(
     listener: Option<tokio::net::TcpListener>,
     app: axum::Router,
@@ -86,6 +100,11 @@ pub(super) fn spawn_onion_forwarding(
             }
         };
         tor_status.replace_with(&started);
+        // Shutdown can race publication of this optional runtime.
+        if *shutdown_rx.borrow() {
+            tor_status.request_stop();
+            return;
+        }
         if !started.running() {
             return;
         }
@@ -112,4 +131,22 @@ pub(super) fn spawn_onion_forwarding(
             warn!(target: "rustpost::cli", error = %error, "Tor onion forwarding listener failed");
         }
     })
+}
+
+#[tokio::test]
+async fn optional_listener_loss_is_visible_before_and_after_shutdown() -> anyhow::Result<()> {
+    let status = tor::TorStatus::starting();
+    let listener = tokio::spawn(std::future::pending::<()>());
+    listener.abort();
+    assert!(observe_onion(Some(listener), &status).await.is_err());
+    assert_eq!(
+        status.operational_summary(),
+        "[FAILED] onion listener task failed"
+    );
+    status.stop().await?;
+    assert_eq!(
+        status.error().as_deref(),
+        Some("onion listener task failed")
+    );
+    Ok(())
 }
