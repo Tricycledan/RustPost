@@ -81,6 +81,8 @@ pub async fn process_next(
         Ok(Some(Work{id,token,original:PathBuf::from(path),mime,kind:if kind=="image"{MediaKind::Image}else{MediaKind::Video}}))
     }).await?;
     let Some(work) = work else { return Ok(false) };
+    #[cfg(test)]
+    handoff::pause().await;
     let id = work.id;
     let token = work.token.clone();
     if let Err(error) = process_claimed(pool, settings, paths, ffmpeg, work).await {

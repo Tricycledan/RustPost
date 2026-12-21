@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use rusqlite::{Connection, OpenFlags, OptionalExtension as _};
 use tokio::sync::{Notify, watch};
 
+use crate::admin::reports;
 use crate::runtime::RuntimePaths;
 
 #[derive(Debug, Clone)]
@@ -177,7 +178,9 @@ fn collect_counts(path: &Path) -> Result<Counts, &'static str> {
     let posts = count("SELECT COUNT(*) FROM posts WHERE is_deleted = 0")?;
     let admins = count("SELECT COUNT(*) FROM users WHERE is_admin = 1 AND is_deleted = 0")?;
     let media = count("SELECT COUNT(*) FROM media")?;
-    let (pending, running, failed, succeeded) = conn.query_row("SELECT COALESCE(SUM(status IN ('pending','queued')),0), COALESCE(SUM(status='running'),0), COALESCE(SUM(status IN ('failed','error','fallback')),0), COALESCE(SUM(status IN ('succeeded','success','converted')),0) FROM media_jobs", [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))).map_err(|_| "media-job query unavailable")?;
+    let jobs = reports::conversion_counts(&conn)
+        .map_err(|_| "media-job query unavailable")?
+        .jobs;
     let due_deletions = count(
         "SELECT COUNT(*) FROM users WHERE deletion_scheduled_at IS NOT NULL AND deletion_scheduled_at <= CURRENT_TIMESTAMP",
     )?;
@@ -191,7 +194,9 @@ fn collect_counts(path: &Path) -> Result<Counts, &'static str> {
         .map_err(|_| "maintenance query unavailable")?
         .unwrap_or(false);
     // No filenames, user content or stderr are read into the terminal buffer.
-    let mut stmt = conn.prepare("SELECT id, finished_at FROM media_jobs WHERE status IN ('failed','error','fallback') ORDER BY id DESC LIMIT 5").map_err(|_| "failure query unavailable")?;
+    let mut stmt = conn
+        .prepare(reports::FAILURE_TIMES)
+        .map_err(|_| "failure query unavailable")?;
     let recent_failures = stmt
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
         .map_err(|_| "failure query unavailable")?
@@ -202,10 +207,10 @@ fn collect_counts(path: &Path) -> Result<Counts, &'static str> {
         posts,
         admins,
         media,
-        pending,
-        running,
-        failed,
-        succeeded,
+        pending: jobs.pending,
+        running: jobs.running,
+        failed: jobs.failed,
+        succeeded: jobs.succeeded,
         due_deletions,
         maintenance,
         recent_failures,

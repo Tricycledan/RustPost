@@ -6,6 +6,7 @@ use super::*;
 
 mod admission;
 mod publication;
+mod queue;
 
 const IMAGE: &str = "family-marker.jpg";
 const VIDEO: &str = "location-marker.mov";
@@ -336,6 +337,16 @@ async fn restored_links_survive_upload_and_import_reuse_and_restart() -> anyhow:
     public_upload(&f, OLD_THUMB, None).await
 }
 
+fn encoders() -> FfmpegStatus {
+    FfmpegStatus {
+        available: true,
+        version: "fixture".to_owned(),
+        supports_webp: true,
+        supports_vp9: true,
+        error: None,
+    }
+}
+
 #[cfg(unix)]
 fn converter(dir: &std::path::Path) -> anyhow::Result<(Settings, FfmpegStatus)> {
     use std::os::unix::fs::PermissionsExt as _;
@@ -359,14 +370,7 @@ esac
     settings.media.ffmpeg_path = program.to_string_lossy().into_owned();
     settings.media.keep_original_uploads = true;
     settings.storage.min_free_bytes = 0;
-    let status = FfmpegStatus {
-        available: true,
-        version: "fixture".to_owned(),
-        supports_webp: true,
-        supports_vp9: true,
-        error: None,
-    };
-    Ok((settings, status))
+    Ok((settings, encoders()))
 }
 
 #[cfg(unix)]

@@ -485,7 +485,8 @@ pub(super) fn render_deep_settings_hidden_fields(values: &admin::DeepSettingsVal
         })
 }
 
-pub(super) fn render_media_jobs_report(report: &admin::MediaJobsReport) -> String {
+pub(super) fn render_media_jobs_report(counts: &admin::reports::ConversionReport) -> String {
+    let report = &counts.jobs;
     if report.total == 0 {
         return r#"<p class="muted">No media jobs yet.</p>"#.to_owned();
     }
@@ -513,6 +514,17 @@ pub(super) fn render_media_jobs_report(report: &admin::MediaJobsReport) -> Strin
         report.succeeded,
         report.failed,
         html_escape::encode_text(&pending_age),
+    );
+
+    let _ = write!(
+        out,
+        r#"<p class="muted">Delayed retries {} · Converted {} · Original retained {} · Failures with attempts left {} · Retry limit reached {} · Unknown history {}</p>"#,
+        counts.deferred,
+        counts.converted,
+        counts.original,
+        counts.retryable,
+        counts.exhausted,
+        counts.unknown
     );
 
     if report.recent_failures.is_empty() {

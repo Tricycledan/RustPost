@@ -880,6 +880,23 @@ fn native_disk_headroom_and_upgrade_defaults_are_valid() -> anyhow::Result<()> {
     Ok(())
 }
 
+async fn check_queue(
+    f: &Fixture,
+    expected: [i64; 4],
+) -> anyhow::Result<crate::admin::reports::ConversionReport> {
+    let report = crate::admin::reports::conversion_report(&f.pool).await?;
+    let jobs = &report.jobs;
+    assert_eq!(jobs.total, expected.iter().sum::<i64>());
+    assert_eq!(
+        [jobs.pending, jobs.running, jobs.succeeded, jobs.failed],
+        expected
+    );
+    assert_eq!(jobs.oldest_pending_age_seconds.is_some(), jobs.pending > 0);
+    assert_eq!(jobs.newest_pending_age_seconds.is_some(), jobs.pending > 0);
+    assert_eq!(jobs.recent_failures.len(), usize::try_from(jobs.failed)?);
+    Ok(report)
+}
+
 #[tokio::test]
 async fn original_media_survives_processing_restart_and_failure() -> anyhow::Result<()> {
     let f = Fixture::new().await?;
@@ -887,8 +904,11 @@ async fn original_media_survives_processing_restart_and_failure() -> anyhow::Res
         .attachment(f.alice, "original.png", b"original bytes")
         .await?;
     f.pool.call(move |conn|{conn.execute("INSERT INTO media_work(media_id,status,attempts,lease_token) VALUES(?,'running',1,'interrupted')",[id])?;conn.execute("INSERT INTO media_jobs(media_id,status) VALUES(?,'processing')",[id])?;Ok(())}).await?;
+    check_queue(&f, [0, 1, 0, 0]).await?;
     media::jobs::recover(&f.pool).await?;
+    check_queue(&f, [1, 0, 0, 0]).await?;
     assert!(media::jobs::process_next(&f.pool, &f.settings, &f.paths, &unavailable()).await?);
+    assert_eq!(check_queue(&f, [0, 0, 1, 0]).await?.original, 1);
     assert_eq!(
         std::fs::read(f.paths.uploads_originals.join("original.png"))?,
         b"original bytes"
@@ -905,8 +925,18 @@ async fn original_media_survives_processing_restart_and_failure() -> anyhow::Res
             Ok(())
         })
         .await?;
-    for _ in 0..3 {
-        media::jobs::process_next(&f.pool, &f.settings, &f.paths, &unavailable()).await?;
+    for attempt in 1..=3 {
+        assert!(media::jobs::process_next(&f.pool, &f.settings, &f.paths, &unavailable()).await?);
+        if attempt < 3 {
+            assert_eq!(check_queue(&f, [1, 0, 1, 0]).await?.deferred, 1);
+            assert!(
+                !media::jobs::process_next(&f.pool, &f.settings, &f.paths, &unavailable()).await?
+            );
+        } else {
+            let report = check_queue(&f, [0, 0, 1, 1]).await?;
+            assert_eq!((report.retryable, report.exhausted), (1, 0));
+            assert_eq!(report.jobs.recent_failures[0].media_id, Some(missing));
+        }
         f.pool
             .call(move |conn| {
                 conn.execute(
@@ -928,6 +958,7 @@ async fn original_media_survives_processing_restart_and_failure() -> anyhow::Res
             .is_err()
     );
     media::jobs::retry(&f.pool, &f.settings, &available(), f.alice, missing).await?;
+    assert_eq!(check_queue(&f, [1, 0, 1, 0]).await?.deferred, 0);
     assert_eq!(
         std::fs::read(f.paths.uploads_originals.join("original.png"))?,
         b"original bytes"
@@ -1129,7 +1160,9 @@ async fn canonical_deletion_transfers_pending_media_work_without_losing_original
         conn.execute("INSERT INTO media_work(media_id,status,attempts,lease_token) VALUES(?,'running',1,'old-claim')",[original])?;
         conn.execute("INSERT INTO media_jobs(media_id,status) VALUES(?,'processing')",[original])?;Ok(duplicate)
     }).await?;
+    check_queue(&f, [0, 1, 0, 0]).await?;
     media::delete_media(&f.pool, &f.paths, original).await?;
+    check_queue(&f, [1, 0, 0, 0]).await?;
     f.pool
         .call(move |conn| {
             assert_eq!(
@@ -1146,6 +1179,7 @@ async fn canonical_deletion_transfers_pending_media_work_without_losing_original
         })
         .await?;
     media::jobs::process_next(&f.pool, &f.settings, &f.paths, &unavailable()).await?;
+    assert_eq!(check_queue(&f, [0, 0, 1, 0]).await?.original, 1);
     assert_eq!(
         std::fs::read(f.paths.uploads_originals.join("shared.png"))?,
         b"shared bytes"
@@ -1249,7 +1283,10 @@ async fn interrupted_final_media_attempt_stays_bounded() -> anyhow::Result<()> {
         conn.execute("INSERT INTO media_work(media_id,status,attempts,lease_token) VALUES(?,'running',9,'interrupted')",[id])?;
         Ok(())
     }).await?;
+    check_queue(&f, [0, 1, 0, 0]).await?;
     media::jobs::recover(&f.pool).await?;
+    let report = check_queue(&f, [0, 0, 0, 1]).await?;
+    assert_eq!((report.retryable, report.exhausted), (0, 1));
     assert!(!media::jobs::process_next(&f.pool, &f.settings, &f.paths, &unavailable()).await?);
     assert!(
         media::jobs::retry(&f.pool, &f.settings, &available(), f.alice, id)
@@ -1277,12 +1314,14 @@ async fn shared_media_retry_uses_owned_alias_without_exposing_other_uploads() ->
         conn.execute("INSERT INTO media_work(media_id,status,attempts) VALUES(?,'failed',3)",[original])?;
         Ok(alias)
     }).await?;
+    assert_eq!(check_queue(&f, [0, 0, 0, 1]).await?.retryable, 1);
     assert!(
         media::jobs::retry(&f.pool, &f.settings, &available(), f.bob, original)
             .await
             .is_err()
     );
     media::jobs::retry(&f.pool, &f.settings, &available(), f.bob, alias).await?;
+    check_queue(&f, [1, 0, 0, 0]).await?;
     let state = f.pool.call(move |conn| Ok(conn.query_row("SELECT w.status,m.conversion_state FROM media_work w JOIN media m ON m.canonical_media_id=w.media_id WHERE m.id=?",[alias],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?)).await?;
     assert_eq!(state, ("queued".to_owned(), "queued".to_owned()));
     Ok(())
