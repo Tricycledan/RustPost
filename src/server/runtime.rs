@@ -92,8 +92,7 @@ async fn serve_runtime(
     let settings = &context.settings;
     let live = &context.live;
     let tor_status = &context.tor;
-    let operations = &context.operations;
-    let mut stop = shutdown.subscribe();
+    let stop = shutdown.subscribe();
     let ffmpeg = startup::initialize_media(context, &stop).await?;
     let mut onion_listener = listeners::bind_onion_listener(&settings.tor).await?;
     let onion_target = listeners::onion_listener_target(onion_listener.as_ref());
@@ -114,6 +113,7 @@ async fn serve_runtime(
     ));
     let listener = listeners::bind_primary(context, &mut onion_listener).await?;
     let workers = services::Workers::start(context, pool, ffmpeg, &stop).await?;
+    status::phase(live, status::Phase::Listening);
     let onion = if settings.tor.enabled && !settings.tor.tor_only {
         Some(listeners::spawn_onion_forwarding(
             onion_listener,
@@ -138,17 +138,25 @@ async fn serve_runtime(
         .with_graceful_shutdown(wait_for_shutdown(stop.clone())),
         stop.clone(),
     );
-    tokio::pin!(service);
-    let result = tokio::select! {
-        result = &mut service => result,
-        _ = stop.changed() => {
-            status::phase(live, status::Phase::Stopping);
-            service.await
-        }
+    let http = async {
+        let result = service.await;
+        shutdown.send_replace(true);
+        result
     };
-    status::phase(live, status::Phase::Stopping);
-    shutdown.send_replace(true);
-    let drained = workers.drain(onion, operations).await;
+    let stopping = async {
+        wait_for_shutdown(stop).await;
+        status::phase(live, status::Phase::Stopping);
+    };
+    // A worker exit and a listener exit both wake the same graceful stop path.
+    // Never short-circuit a join while another task still owns admitted work.
+    let (served, drained, ()) = tokio::join!(http, workers.supervise(context, shutdown), stopping);
+    let onion_result = if let Some(handle) = onion {
+        handle
+            .await
+            .map_err(|_| anyhow::anyhow!("onion listener task failed"))
+    } else {
+        Ok(())
+    };
     tor_status.stop();
-    result.and(drained)
+    drained.and(served).and(onion_result)
 }

@@ -898,6 +898,51 @@ async fn check_queue(
 }
 
 #[tokio::test]
+async fn retryable_conversion_failure_does_not_end_the_media_worker() -> anyhow::Result<()> {
+    let f = Fixture::new().await?;
+    let bad = f.attachment(f.alice, "absent.png", b"first").await?;
+    let good = f.attachment(f.alice, "present.png", b"second").await?;
+    std::fs::remove_file(f.paths.uploads_originals.join("absent.png"))?;
+    f.pool
+        .call(move |conn| {
+            conn.execute(
+                "INSERT INTO media_work(media_id,status) VALUES(?,'queued'),(?,'queued')",
+                params![bad, good],
+            )?;
+            Ok(())
+        })
+        .await?;
+    let (stop, rx) = tokio::sync::watch::channel(false);
+    let worker = tokio::spawn(crate::background::media_loop(
+        f.pool.clone(),
+        f.settings.clone(),
+        f.paths.clone(),
+        unavailable(),
+        rx,
+    ));
+    let processed = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let report = crate::admin::reports::conversion_report(&f.pool).await?;
+            if report.jobs.succeeded == 1 {
+                return anyhow::Ok(report);
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    let running = !worker.is_finished();
+    stop.send_replace(true);
+    worker.await?;
+    let report = processed??;
+    assert!(running);
+    assert_eq!(
+        (report.deferred, report.original, report.jobs.failed),
+        (1, 1, 0)
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn original_media_survives_processing_restart_and_failure() -> anyhow::Result<()> {
     let f = Fixture::new().await?;
     let id = f

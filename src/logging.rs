@@ -47,6 +47,11 @@ pub struct LogSnapshot {
 }
 
 impl Logs {
+    #[cfg(test)]
+    pub(crate) fn test_subscriber(&self) -> impl Subscriber + Send + Sync + 'static + use<> {
+        tracing_subscriber::registry().with(Capture(self.clone()))
+    }
+
     pub fn snapshot(&self) -> LogSnapshot {
         self.inner.lock().map_or_else(
             |_| LogSnapshot {
@@ -252,6 +257,10 @@ struct SafeMessage {
 }
 fn safe_diagnostic(value: &str) -> Option<&'static str> {
     match value {
+        "automatic backup scheduler" => Some("automatic backup scheduler"),
+        "account maintenance worker" => Some("account maintenance worker"),
+        "scheduled publishing worker" => Some("scheduled publishing worker"),
+        "media conversion worker" => Some("media conversion worker"),
         "permission denied" => Some("permission denied"),
         "required file/directory missing" => Some("required file/directory missing"),
         "storage full" => Some("storage full"),
@@ -288,6 +297,7 @@ impl Visit for SafeMessage {
             "RustPost command failed" => Some("RustPost command failed"),
             "terminal console worker failed" => Some("terminal console worker failed"),
             "console metrics worker failed" => Some("console metrics worker failed"),
+            "required service worker exited" => Some("required service worker exited"),
             "pending media deletion recovery failed" => {
                 Some("pending media deletion recovery failed")
             }

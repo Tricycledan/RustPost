@@ -46,7 +46,10 @@ impl Default for ServiceStatus {
 pub type Live = Arc<Mutex<ServiceStatus>>;
 
 pub fn phase(live: &Live, phase: Phase) {
-    if let Ok(mut state) = live.lock() {
+    // A specific failure must survive shutdown and the final generic error.
+    if let Ok(mut state) = live.lock()
+        && !matches!(state.phase, Phase::Failed(_))
+    {
         state.phase = phase;
     }
 }
