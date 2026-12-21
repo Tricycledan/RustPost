@@ -5,6 +5,7 @@ use std::fs;
 use super::*;
 
 mod admission;
+mod publication;
 
 const IMAGE: &str = "family-marker.jpg";
 const VIDEO: &str = "location-marker.mov";
@@ -31,10 +32,13 @@ fn opaque(path: &str, directory: &str, extension: &str) -> anyhow::Result<Uuid> 
 }
 
 struct Attachment {
+    id: i64,
     owner: i64,
     kind: String,
     mime: String,
     state: String,
+    source_hash: String,
+    stored_hash: Option<String>,
     public: String,
     original: Option<String>,
     thumbnail: Option<String>,
@@ -50,7 +54,7 @@ async fn attachment(f: &Fixture, name: &'static str) -> anyhow::Result<Attachmen
         let mut query = conn.prepare(
             "SELECT owner_user_id, public_path, original_public_path, thumbnail_public_path,
                     canonical_media_id, alt_text, is_nsfw, byte_len, stored_path, original_path, thumbnail_path,
-                    media_kind, mime_type, conversion_state
+                    media_kind, mime_type, conversion_state, id, original_sha256, normalized_sha256
              FROM media WHERE original_filename=?",
         )?;
         let mut rows = query.query([name])?;
@@ -67,6 +71,9 @@ async fn attachment(f: &Fixture, name: &'static str) -> anyhow::Result<Attachmen
             kind: row.get(11)?,
             mime: row.get(12)?,
             state: row.get(13)?,
+            id: row.get(14)?,
+            source_hash: row.get(15)?,
+            stored_hash: row.get(16)?,
         };
         for (column, url) in [(8, Some(&item.public)), (9, item.original.as_ref()), (10, item.thumbnail.as_ref())] {
             let path = row.get::<_, Option<String>>(column)?.map(std::path::PathBuf::from);

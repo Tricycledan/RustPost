@@ -2,7 +2,7 @@
 
 use super::*;
 
-async fn assert_no_staging(f: &Fixture) -> anyhow::Result<()> {
+pub(super) async fn assert_no_staging(f: &Fixture) -> anyhow::Result<()> {
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         while f.count("storage_reservations").await? != 0 {
             tokio::task::yield_now().await;

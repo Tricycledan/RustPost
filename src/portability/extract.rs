@@ -56,27 +56,28 @@ pub async fn import_account(
         .try_fold(0_u64, u64::checked_add)
         .ok_or_else(|| anyhow::anyhow!("import size overflow"))?;
     reservation.grow(logical, true).await?;
-    // 3. Copy media bytes into the upload directories, claiming unique names.
-    let installed = install_media_files(pool, paths, settings, &staged.media).await?;
-
-    // 4. Apply every database row in one transaction. The transaction reads
-    //    the installed file paths, so the files must exist before it starts.
-    let plan = ImportPlan {
-        reservation_id: reservation.id().to_owned(),
-        cleanup: installed.cleanup,
-        archive_id: staged.manifest.archive_id,
-        archive_username: staged.manifest.username,
-        profile: staged.profile,
-        posts: staged.posts,
-        media: staged.media,
-        media_install: installed.decisions,
-        follows: staged.follows,
-        muted_words: staged.muted_words,
-    };
-    let max_username_len = settings.accounts.max_username_len;
-    let result = apply_import(pool, user_id, max_username_len, plan).await;
-    drop(staging);
-    result
+    // Keep extraction and the quota reservation alive across a bounded replan.
+    // A stale decision rolls back the whole transaction and drops its copies.
+    let staged = std::sync::Arc::new(staged);
+    for _ in 0..crate::media::REUSE_ATTEMPTS {
+        let installed = install_media_files(pool, paths, settings, &staged.media).await?;
+        #[cfg(test)]
+        crate::media::handoff::pause().await;
+        if let Some(report) = apply_import(
+            pool,
+            user_id,
+            settings.accounts.max_username_len,
+            std::sync::Arc::clone(&staged),
+            installed,
+            reservation.id().to_owned(),
+        )
+        .await?
+        {
+            drop(staging);
+            return Ok(report);
+        }
+    }
+    anyhow::bail!("media changed during import; retry the import")
 }
 
 /// Extracts the archive into `staging`, enforcing structural limits. Every

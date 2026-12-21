@@ -1,7 +1,9 @@
 //! Media for the portability subsystem.
 
 use super::*;
-use crate::media::{MediaKind, claim_media_path, public_upload_path};
+use crate::media::{
+    MediaHashKind, MediaKind, claim_media_path, find_duplicate_media, public_upload_path,
+};
 
 /// Rejects deleted and deletion-pending destination accounts.
 pub(super) async fn ensure_import_destination(
@@ -71,18 +73,15 @@ pub(super) async fn install_media_files(
 ) -> anyhow::Result<InstalledMedia> {
     let mut decisions = Vec::with_capacity(media.len());
     let mut cleanup = Vec::new();
+    let mut planned = BTreeSet::new();
     for entry in media {
-        match install_one_media(pool, paths, settings, entry).await {
-            Ok((decision, copied_path)) => {
-                if let Some(copied_path) = copied_path {
-                    cleanup.push(copied_path);
-                }
-                decisions.push(decision);
-            }
-            Err(error) => {
-                return Err(error);
-            }
+        if !planned.insert((&entry.media_kind, &entry.sha256)) {
+            decisions.push(MediaInstallDecision::Repeated);
+            continue;
         }
+        let (decision, copy) = install_one_media(pool, paths, settings, entry).await?;
+        cleanup.extend(copy);
+        decisions.push(decision);
     }
     Ok(InstalledMedia { decisions, cleanup })
 }
@@ -93,18 +92,13 @@ pub(super) async fn install_one_media(
     settings: &Settings,
     entry: &ValidatedMedia,
 ) -> anyhow::Result<(MediaInstallDecision, Option<TempOutputGuard>)> {
-    if let Some(canonical) = find_canonical_media(pool, &entry.media_kind, &entry.sha256).await? {
-        return Ok((
-            MediaInstallDecision::Canonical {
-                canonical_id: canonical.id,
-                stored_path: canonical.stored_path,
-                public_path: canonical.public_path,
-            },
-            None,
-        ));
-    }
     let (directory, kind) =
         media_install_dir(paths, settings, &entry.media_kind, &entry.mime_type)?;
+    if let Some(canonical) =
+        find_duplicate_media(pool, paths, kind, MediaHashKind::Original, &entry.sha256).await?
+    {
+        return Ok((MediaInstallDecision::Canonical(canonical), None));
+    }
     let (target, file) = claim_media_path(paths, directory, kind, &entry.mime_type)?;
     let source = entry.staged_path.clone();
     let bytes = entry.byte_len;
@@ -127,35 +121,6 @@ pub(super) async fn install_one_media(
         },
         Some(cleanup),
     ))
-}
-
-pub(super) async fn find_canonical_media(
-    pool: &SqlitePool,
-    media_kind: &str,
-    sha256: &str,
-) -> anyhow::Result<Option<CanonicalMedia>> {
-    let media_kind = media_kind.to_owned();
-    let sha256 = sha256.to_owned();
-    pool.call(move |conn| {
-        conn.query_row(
-            r"
-            SELECT id, stored_path, public_path FROM media
-            WHERE canonical_media_id IS NULL AND media_kind = ? AND original_sha256 = ?
-            ORDER BY id ASC LIMIT 1
-            ",
-            params![media_kind, sha256],
-            |row| {
-                Ok(CanonicalMedia {
-                    id: row.get(0)?,
-                    stored_path: row.get(1)?,
-                    public_path: row.get(2)?,
-                })
-            },
-        )
-        .optional()
-        .map_err(Into::into)
-    })
-    .await
 }
 
 /// Chooses the upload directory for imported bytes. Types outside the
@@ -201,20 +166,6 @@ fn copy_media_bytes(source: &Path, mut target: File, expected: u64) -> anyhow::R
         anyhow::bail!("copied media size does not match the archive entry");
     }
     Ok(())
-}
-
-pub(super) fn remove_files_best_effort(paths: &[PathBuf]) {
-    for path in paths {
-        if let Err(error) = fs::remove_file(path)
-            && error.kind() != io::ErrorKind::NotFound
-        {
-            tracing::warn!(
-                path = %path.display(),
-                error = %error,
-                "failed to remove imported media file during cleanup"
-            );
-        }
-    }
 }
 
 #[cfg(test)]

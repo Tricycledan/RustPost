@@ -28,14 +28,14 @@ pub enum ProfileMediaSlot {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum MediaHashKind {
+pub(crate) enum MediaHashKind {
     Original,
     Normalized,
 }
 
-#[derive(Debug, Clone)]
-struct StoredMedia {
-    id: i64,
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct StoredMedia {
+    pub(crate) id: i64,
     stored_path: String,
     public_path: String,
     mime_type: String,
@@ -229,6 +229,9 @@ use upload::{remove_staged_upload, save_upload_inner};
 mod probe;
 use probe::{image_dimensions, sniff_and_hash};
 mod deduplicate;
+pub(crate) use deduplicate::{
+    AliasMetadata, REUSE_ATTEMPTS, canonical_by_hash, find_duplicate_media,
+};
 use deduplicate::{try_insert_duplicate, try_insert_duplicate_after_canonical_conflict};
 mod storage;
 pub use storage::reject_path_tricks;
@@ -321,3 +324,46 @@ impl PendingMedia {
 }
 
 pub mod jobs;
+
+// Pause one selected operation without interfering with concurrent tests or
+// holding a SQLite transaction. A retry must not wait a second time.
+#[cfg(test)]
+pub(crate) mod handoff {
+    use std::cell::Cell;
+    use std::sync::Arc;
+    use tokio::sync::Barrier;
+
+    tokio::task_local! {
+        static PAUSE: Cell<Option<Arc<Barrier>>>;
+    }
+
+    pub async fn pause() {
+        if let Ok(Some(barrier)) = PAUSE.try_with(Cell::take) {
+            barrier.wait().await;
+            barrier.wait().await;
+        }
+    }
+
+    pub fn during<T: Send>(
+        operation: impl Future<Output = anyhow::Result<T>> + Send,
+        change: impl Future<Output = anyhow::Result<()>> + Send,
+    ) -> impl Future<Output = anyhow::Result<T>> + Send {
+        // A simultaneous upload and conversion can exceed the test thread's
+        // future size budget. Keep the joined future off its stack.
+        Box::pin(async move {
+            let barrier = Arc::new(Barrier::new(2));
+            let paused = PAUSE.scope(Cell::new(Some(Arc::clone(&barrier))), operation);
+            let intervene = async {
+                barrier.wait().await;
+                change.await?;
+                barrier.wait().await;
+                anyhow::Ok(())
+            };
+            let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+                tokio::try_join!(paused, intervene)
+            })
+            .await??;
+            Ok(result)
+        })
+    }
+}

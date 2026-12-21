@@ -521,40 +521,15 @@ enum MediaInstallDecision {
         stored_path: PathBuf,
         public_path: String,
     },
-    /// An existing canonical row already stores these bytes.
-    Canonical {
-        canonical_id: i64,
-        stored_path: String,
-        public_path: String,
-    },
+    /// Existing bytes and their metadata were validated outside the DB worker.
+    Canonical(crate::media::StoredMedia),
+    /// An earlier entry in this archive already planned this kind and hash.
+    Repeated,
 }
 
 struct InstalledMedia {
     decisions: Vec<MediaInstallDecision>,
     cleanup: Vec<TempOutputGuard>,
-}
-
-struct CanonicalMedia {
-    id: i64,
-    stored_path: String,
-    public_path: String,
-}
-
-// ---------------------------------------------------------------------------
-// Import: database transaction
-// ---------------------------------------------------------------------------
-
-struct ImportPlan {
-    reservation_id: String,
-    cleanup: Vec<TempOutputGuard>,
-    archive_id: String,
-    archive_username: String,
-    profile: ProfileDocument,
-    posts: Vec<ValidatedPost>,
-    media: Vec<ValidatedMedia>,
-    media_install: Vec<MediaInstallDecision>,
-    follows: Vec<FollowDocument>,
-    muted_words: Vec<MutedWordDocument>,
 }
 
 struct DestinationRow {
@@ -574,9 +549,6 @@ pub(crate) use export::export_account_with;
 mod extract;
 pub use extract::import_account;
 mod media;
-use media::{
-    archive_already_imported, ensure_import_destination, install_media_files,
-    remove_files_best_effort,
-};
+use media::{archive_already_imported, ensure_import_destination, install_media_files};
 mod apply;
 use apply::{apply_import, hex_lower};
