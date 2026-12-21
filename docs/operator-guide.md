@@ -169,7 +169,7 @@ Post attachments enter a durable background queue; the original is available imm
 
 At startup RustPost checks FFmpeg’s encoders and output formats. WebP images and avatars require `libwebp` and the WebP muxer. WebM requires `libvpx-vp9`, `libopus` for audio, and the WebM muxer. RustPost does not inspect individual uploads for audio, so a missing `libopus` leaves even silent videos in their original format. If inspection fails or a listing is truncated, RustPost keeps the originals and skips conversion.
 
-Check **Health** for missing encoders or muxers, **Media processing** for your uploads and retries, and the admin **Media jobs** page for outcomes. `media.keep_original_uploads` controls retention alongside successful conversions and is false by default. Upload limits and encoding quality are listed in the [configuration reference](admin-configuration-audit.md).
+Check **Health** for missing encoders or muxers, **Media processing** for your uploads and retries, and the admin **Media jobs** page for outcomes. `media.keep_original_uploads` controls retention alongside successful conversions and is false by default. A retained original stays available at its own URL to anyone who can see the post. RustPost asks FFmpeg to handle metadata but checks only the size and format of its output, so do not treat conversion as metadata removal. Upload limits and encoding quality are listed in the [configuration reference](admin-configuration-audit.md).
 
 ## Tor / Arti
 

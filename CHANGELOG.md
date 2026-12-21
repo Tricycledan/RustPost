@@ -4,6 +4,9 @@ For installation, start with [Getting started](docs/getting-started.md). Entries
 
 ## Unreleased
 
+- Post and draft forms now separate problems you can fix from server failures. File, quota, poll and rate-limit problems show a specific reason and keep what you typed. Storage and database failures show a general error without internal details. Oversized files now return HTTP 413, a full media queue returns 503, and internal failures return 500 instead of 400.
+- The post and draft forms explain that readers may receive the original file, including hidden details, and that conversion is not guaranteed to remove them.
+- Both attachment pickers now offer `.md` files and no longer ask for an image description for them.
 - Automatic backup retention now protects the newest configured minimum and removes only additional backups older than the configured age. Setting the age to zero keeps all automatic backups. More archives may remain on disk after this fix, so check free space.
 
 ## v1.2.0 - Community tools and reliable operations

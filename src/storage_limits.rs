@@ -3,6 +3,7 @@
 use crate::{
     config::{Settings, StorageSettings},
     db::SqlitePool,
+    rejection::Rejection,
     runtime::RuntimePaths,
 };
 use rusqlite::params;
@@ -50,7 +51,9 @@ pub fn ensure_headroom(path: &Path, minimum: u64, additional: u64) -> anyhow::Re
     }
     anyhow::ensure!(
         available_space(path)? >= minimum.saturating_add(additional),
-        "storage headroom is too low; free space or ask the administrator to review storage limits"
+        Rejection::Invalid(
+            "storage headroom is too low; free space or ask the administrator to review storage limits"
+        )
     );
     Ok(())
 }
@@ -131,13 +134,13 @@ impl Reservation {
         self.pool.call(move |conn| {
             let tx=conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let changed=tx.execute("UPDATE storage_reservations SET bytes=? WHERE id=?",params![i64::try_from(bytes)?,id])?;
-            anyhow::ensure!(changed==1,"upload reservation expired; retry the upload");
+            anyhow::ensure!(changed==1,Rejection::Busy("upload reservation expired; retry the upload"));
             let reserved=u64::try_from(tx.query_row("SELECT COALESCE(SUM(bytes),0) FROM storage_reservations",[],|r|r.get::<_,i64>(0))?)?;
             let stored=u64::try_from(tx.query_row("SELECT COALESCE(SUM(byte_len),0) FROM media",[],|r|r.get::<_,i64>(0))?)?;
-            anyhow::ensure!(settings.max_upload_bytes==0 || stored.saturating_add(reserved)<=settings.max_upload_bytes,"instance upload quota reached; ask the administrator to review storage");
+            anyhow::ensure!(settings.max_upload_bytes==0 || stored.saturating_add(reserved)<=settings.max_upload_bytes,Rejection::Invalid("instance upload quota reached; ask the administrator to review storage"));
             if let Some(owner)=owner {
                 let used=u64::try_from(tx.query_row("SELECT (SELECT COALESCE(SUM(byte_len),0) FROM media WHERE owner_user_id=?)+(SELECT COALESCE(SUM(bytes),0) FROM storage_reservations WHERE owner_user_id=?)",params![owner,owner],|r|r.get::<_,i64>(0))?)?;
-                anyhow::ensure!(settings.max_user_upload_bytes==0 || used<=settings.max_user_upload_bytes,"your upload quota is reached; remove unused media or ask the administrator");
+                anyhow::ensure!(settings.max_user_upload_bytes==0 || used<=settings.max_user_upload_bytes,Rejection::Invalid("your upload quota is reached; remove unused media or ask the administrator"));
             }
             if check_disk{ensure_headroom(&directory,settings.min_free_bytes,reserved)?;}
             tx.commit()?;Ok(())

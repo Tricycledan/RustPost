@@ -551,6 +551,11 @@ struct ParsedPostCreate {
     retained_media: Vec<i64>,
     existing_descriptions: std::collections::BTreeMap<i64, String>,
     revision: Option<i64>,
+    /// A file was submitted, so a redisplayed native form has lost it.
+    media_submitted: bool,
+    /// The first correctable attachment problem. Later fields are still read
+    /// so the author's text, schedule and poll can be shown again.
+    media_rejection: Option<AppError>,
 }
 
 struct ParsedOnboardingUpdate {

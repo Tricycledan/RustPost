@@ -1,8 +1,21 @@
 //! Shared bounded text reads for multipart forms.
 
-use axum::extract::multipart::Field;
+use axum::extract::multipart::{Field, MultipartError};
+use axum::http::StatusCode;
 
 use crate::errors::{AppError, AppResult};
+
+/// Parser diagnostics can describe the request or transport. Keep them private.
+pub(super) fn read_error(error: &MultipartError) -> AppError {
+    if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
+        AppError::PayloadTooLarge(
+            "This submission is larger than the site allows. Use fewer or smaller files."
+                .to_owned(),
+        )
+    } else {
+        AppError::BadRequest("The form could not be read. Please submit it again.".to_owned())
+    }
+}
 
 /// Bound multipart metadata independently from the much larger file-body cap.
 pub(super) async fn read_form_text(mut field: Field<'_>) -> AppResult<String> {
@@ -29,11 +42,7 @@ pub(super) async fn read_limited_text_field(
 ) -> AppResult<String> {
     let mut bytes = Vec::new();
     let mut read = 0;
-    while let Some(chunk) = field
-        .chunk()
-        .await
-        .map_err(|err| AppError::BadRequest(err.to_string()))?
-    {
+    while let Some(chunk) = field.chunk().await.map_err(|err| read_error(&err))? {
         read = field_size_after_chunk(read, chunk.len(), max_bytes).ok_or_else(|| {
             AppError::BadRequest("a multipart form field is too large".to_owned())
         })?;

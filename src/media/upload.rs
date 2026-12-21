@@ -45,7 +45,7 @@ async fn upload_permit() -> anyhow::Result<tokio::sync::SemaphorePermit<'static>
     Ok(
         tokio::time::timeout(std::time::Duration::from_secs(30), UPLOADS.acquire())
             .await
-            .map_err(|_| anyhow::anyhow!("uploads are busy; try again shortly"))??,
+            .map_err(|_| Rejection::Busy("uploads are busy; try again shortly"))??,
     )
 }
 
@@ -170,7 +170,7 @@ pub(super) async fn prepare_staged_upload(
         markdown::validate(&upload.original_filename, upload.bytes, settings, kind)?;
         (markdown::MIME.to_owned(), MediaKind::Markdown)
     } else {
-        let kind = kind.ok_or_else(|| anyhow::anyhow!("unsupported media type"))?;
+        let kind = kind.ok_or(convert::UNSUPPORTED)?;
         let mime = kind.mime_type();
         (mime.to_owned(), classify(settings, mime, upload.bytes)?)
     };
@@ -179,7 +179,9 @@ pub(super) async fn prepare_staged_upload(
     {
         let pixels = u64::from(width).saturating_mul(u64::from(height));
         if pixels > MAX_IMAGE_PIXELS {
-            anyhow::bail!("image dimensions exceed the maximum supported size");
+            anyhow::bail!(Rejection::Invalid(
+                "image dimensions exceed the maximum supported size"
+            ));
         }
     }
     Ok(PreparedUpload {
@@ -334,7 +336,7 @@ pub(super) fn record_media_job_in_tx(
         )?;
         anyhow::ensure!(
             count < jobs::QUEUE_LIMIT,
-            "media processing queue is full; try again later"
+            Rejection::Busy("media processing queue is full; try again later")
         );
         tx.execute(
             "INSERT INTO media_work(media_id,status) VALUES(?,'queued')",
@@ -369,7 +371,7 @@ pub(super) async fn write_upload_to_staging(
         write_upload_to_staging_inner(settings, file, field, reservation),
     )
     .await
-    .map_err(|_| anyhow::anyhow!("upload timed out"))?;
+    .map_err(|_| Rejection::Invalid("upload timed out; try again"))?;
     if result.is_err() {
         staging.remove().await;
     }
@@ -395,15 +397,16 @@ pub(super) async fn write_upload_to_staging_inner(
     let mut bytes = 0_u64;
     while let Some(chunk) = tokio::time::timeout(std::time::Duration::from_secs(120), field.chunk())
         .await
-        .map_err(|_| anyhow::anyhow!("upload stalled; try again"))??
+        .map_err(|_| Rejection::Invalid("upload stalled; try again"))?
+        .map_err(|error| upload_read_error(&error))?
     {
         let previous_bytes = bytes;
         bytes = bytes
             .checked_add(u64::try_from(chunk.len())?)
-            .ok_or_else(|| anyhow::anyhow!("upload size overflow"))?;
-        anyhow::ensure!(bytes <= limit, "upload exceeds maximum size");
+            .ok_or_else(|| Rejection::over_limit("This file", limit))?;
+        anyhow::ensure!(bytes <= limit, Rejection::over_limit("This file", limit));
         if document && markdown::has_binary_controls(&chunk) {
-            anyhow::bail!("Markdown attachments must be text");
+            anyhow::bail!(Rejection::Invalid(markdown::NOT_TEXT));
         }
         reservation
             .grow(
@@ -416,6 +419,17 @@ pub(super) async fn write_upload_to_staging_inner(
     }
     file.flush().await?;
     Ok(bytes)
+}
+
+fn upload_read_error(error: &axum::extract::multipart::MultipartError) -> Rejection {
+    if error.status() == axum::http::StatusCode::PAYLOAD_TOO_LARGE {
+        Rejection::TooLarge(
+            "This submission is larger than the site allows. Use fewer or smaller files."
+                .to_owned(),
+        )
+    } else {
+        Rejection::Invalid("the upload was interrupted; try again")
+    }
 }
 
 pub(super) async fn remove_staged_upload(path: &Path) -> bool {

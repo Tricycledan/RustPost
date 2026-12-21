@@ -4,6 +4,8 @@ use super::*;
 use anyhow::Context as _;
 use base64::Engine as _;
 
+mod attachment_forms;
+mod composer_errors;
 mod media_names;
 mod post_settings;
 mod rate_limits;
@@ -801,7 +803,8 @@ async fn reply_rollback_and_lost_response_keep_request_key_semantics() -> anyhow
     })
     .await?;
     let (status, rejected) = f.request("POST", "/posts", &body, &headers).await?;
-    assert_eq!(status, 400);
+    assert_eq!(status, 500);
+    assert!(!rejected.contains("fixture rollback"));
     assert!(!rejected.contains("post-created"));
     assert_eq!(f.count("posts").await?, 1);
     for table in [
@@ -1336,7 +1339,8 @@ async fn bounded_media_queue_rejects_cleanly_and_releases_upload_reservation() -
         Some(&png()?),
     );
     let result = f.request("POST", "/posts", &body, MULTIPART).await?;
-    assert_eq!(result.0, 400, "{}", result.1);
+    assert_eq!(result.0, 503, "{}", result.1);
+    assert!(result.1.contains("The server is busy"));
     for _ in 0..100 {
         let reserved = f
             .state

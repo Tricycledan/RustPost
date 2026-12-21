@@ -69,7 +69,7 @@ async fn sniffed_uploads_at_each_limit_round_trip_with_new_uploads_disabled() ->
             assert_eq!(post_attachment(&dest, name, &bytes).await?, 400, "{mime}");
         }
         bytes.push(b' ');
-        assert_eq!(post_attachment(&source, name, &bytes).await?, 400, "{mime}");
+        assert_eq!(post_attachment(&source, name, &bytes).await?, 413, "{mime}");
     }
     assert_no_staging(&dest).await?;
     assert_eq!(dest.files()?, before);

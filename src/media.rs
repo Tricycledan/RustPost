@@ -10,6 +10,7 @@ use uuid::Uuid;
 use crate::config::Settings;
 use crate::db::SqlitePool;
 use crate::ffmpeg::FfmpegStatus;
+use crate::rejection::Rejection;
 use crate::runtime::RuntimePaths;
 
 const PROFILE_PICTURE_THUMB_SIZE: u16 = 96;

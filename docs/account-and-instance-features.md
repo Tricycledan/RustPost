@@ -18,11 +18,22 @@ See [community tools](community-tools.md) for drafts, UTC scheduling, per-image 
 
 ### Read a Markdown attachment
 
-Choose **Attach media** and select a `.md` file. If your file picker filters for images and videos, switch to **All files** where available. Markdown formatting applies only to the uploaded file. The text you type in the post keeps its usual formatting.
+Choose **Attach media** and select a `.md` file. The file pickers for posts and drafts list Markdown files alongside images and videos. Markdown formatting applies only to the uploaded file. The text you type in the post keeps its usual formatting.
 
 Choose **Read** to open the document or **Download original** to save its exact bytes. The reader displays headings, lists, tables, quotes and code. On a narrow screen, scroll wide tables and code blocks sideways. The reader shows raw HTML as text, omits images and allows only HTTP and HTTPS links.
 
 The reader accepts up to 128 KiB of UTF-8 text. If the document is larger, empty, invalid or too complex, the reader offers the original download. The same access rules apply to both actions, including for private drafts and recoverable deletions.
+
+### Check files for private details
+
+Readers may receive the original file you attach. Remove details you want to keep private, such as a photo's location, before you upload it.
+
+- The post uses your original as soon as you publish. It keeps using it while conversion is waiting, and if conversion is off, unavailable or fails.
+- After a successful conversion, the post shows the converted copy. The site owner's `media.keep_original_uploads` setting decides whether the original is deleted or kept. Anyone who can see the post can still open a kept original if they have its link.
+- RustPost does not promise that conversion removes descriptive details. It can also keep technical details needed for playback, such as duration and color information.
+- **Download video** saves the version the post is showing. For a Markdown attachment, **Download original** saves the exact file you uploaded.
+
+If a file is rejected, the form explains whether to choose another file or try again later. Without JavaScript, select your files again before resubmitting, because browsers do not refill file pickers.
 
 ## Set up your profile
 

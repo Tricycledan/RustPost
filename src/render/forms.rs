@@ -76,6 +76,19 @@ pub fn composer(csrf: Option<&str>, parent: Option<i64>, max_text_chars: usize) 
     composer_with_values(csrf, parent, max_text_chars, &ComposerValues::default())
 }
 
+/// Browser hint shared by the post and draft pickers. The server checks the
+/// bytes and the configured types. Some systems only match the extension.
+pub const MEDIA_ACCEPT: &str = "image/*,video/mp4,video/webm,video/quicktime,.md,text/markdown";
+pub const RESELECT_MEDIA: &str = "Select your attachments again before submitting.";
+
+/// Say what readers may receive before anything is uploaded. Conversion is
+/// optional and can fail, so this must not promise that metadata is removed.
+pub fn attachment_help(id: &str) -> String {
+    format!(
+        r#"<p class="field-help" id="{id}">Attach images, videos or Markdown (.md) files. Readers may receive your original file, including hidden details such as location. Remove private details before attaching.</p><details><summary>What happens to original files</summary><p>Your original is used as soon as you publish. It stays in use while conversion is waiting, and if conversion is off or fails. After a successful conversion the post shows the converted copy, and this site may delete or keep the original. Conversion is not guaranteed to remove hidden details.</p><p><strong>Download video</strong> saves the version the post is showing. <strong>Download original</strong> on a Markdown file saves exactly what you uploaded.</p></details>"#
+    )
+}
+
 #[derive(Default)]
 pub struct ComposerValues<'a> {
     pub target: Option<&'a PostView>,
@@ -159,7 +172,7 @@ pub fn composer_with_values(
         String::new()
     };
     let reselect = if values.reselect_media {
-        notice("error", "Select your attachments again before submitting.")
+        notice("error", RESELECT_MEDIA)
     } else {
         String::new()
     };
@@ -176,11 +189,12 @@ pub fn composer_with_values(
 <textarea id="{input_id}" name="text" rows="4" data-character-limit="{max_text_chars}" data-mention-autocomplete aria-autocomplete="list" aria-haspopup="listbox" aria-expanded="false" aria-controls="{mention_menu_id}" placeholder="{placeholder}">
 {post_text}</textarea>
 <div id="{mention_menu_id}" class="mention-menu" role="listbox" data-mention-menu hidden></div>
-<div class="composer-footer"><label class="composer-file-control" for="{media_id}"><input class="composer-file-input" id="{media_id}" name="media" type="file" multiple accept="image/*,video/mp4,video/webm,video/quicktime" aria-label="Attach media" data-composer-media><span class="composer-file-button" aria-hidden="true">{attachment_icon}<span>Attach media</span></span></label></div>
+<div class="composer-footer"><label class="composer-file-control" for="{media_id}"><input class="composer-file-input" id="{media_id}" name="media" type="file" multiple accept="{MEDIA_ACCEPT}" aria-label="Attach media" aria-describedby="{media_id}-help" data-composer-media><span class="composer-file-button" aria-hidden="true">{attachment_icon}<span>Attach media</span></span></label></div>
 <div class="composer-media-selection" data-composer-media-selection hidden><span class="composer-media-summary" data-composer-media-summary></span><label class="check-row composer-nsfw" for="{nsfw_id}"><input id="{nsfw_id}" name="nsfw" type="checkbox" value="true" data-composer-nsfw{nsfw_checked}> Mark media as NSFW</label><button class="composer-clear-media" type="button" data-composer-clear-media>Clear</button></div>
 </div>
+{media_help}
 {text_error}
-<div data-image-descriptions></div><noscript><label>Attachment descriptions, one per line in selection order (leave a blank line for videos)<textarea name="alt_lines" rows="3">
+<div data-image-descriptions></div><noscript><label>Attachment descriptions, one per line in selection order (leave a blank line for videos and Markdown files)<textarea name="alt_lines" rows="3">
 {alt_lines}</textarea></label></noscript>
 <label class="check-row"><input type="checkbox" data-alt-reminder> Remind me if an image has no description</label>
 <details{open}><summary>Drafts, scheduling and polls</summary><p><a href="/drafts">Your saved drafts and scheduled posts</a> (account required)</p>
@@ -194,6 +208,7 @@ pub fn composer_with_values(
 </form></section>"#,
         remaining = max_text_chars.saturating_sub(values.text.chars().count()),
         post_text = text(values.text),
+        media_help = attachment_help(&format!("{media_id}-help")),
         text_error = field_error("text"),
         alt_lines = text(values.alt_lines),
         attachment_icon = icon_svg("paperclip"),

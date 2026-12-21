@@ -590,6 +590,11 @@ function mediaSummary(input) {
   return `${input.files.length} media files selected`;
 }
 
+// Browsers often report no type for .md files, so check the name first.
+function mayBeImage(file) {
+  return !/\.md$/i.test(file.name) && (!file.type || file.type.startsWith("image/"));
+}
+
 function updateComposerMedia(input) {
   const form = input.closest("form");
   if (!form) {
@@ -613,7 +618,7 @@ function updateComposerMedia(input) {
     descriptions.querySelectorAll("img[data-preview-url]").forEach(img => URL.revokeObjectURL(img.dataset.previewUrl));
     descriptions.replaceChildren();
     Array.from(input.files || []).forEach((file, index) => {
-      if (file.type && !file.type.startsWith("image/")) return;
+      if (!mayBeImage(file)) return;
       const field = document.createElement("fieldset");
       const legend = document.createElement("legend");
       legend.textContent = `Description for ${file.name}`;
@@ -948,11 +953,12 @@ document.addEventListener("submit", async (event) => {
         showFormError(form, error.message || enhancedErrorMessage(response.status));
         return;
       }
-      if (composer && response.status === 400 && response.headers.get("content-type")?.includes("application/json")) {
+      if (composer && response.headers.get("content-type")?.includes("application/json")) {
         const error = await response.json();
-        if (showComposerFieldError(form, error.field, error.message)) {
-          return;
+        if (!showComposerFieldError(form, error.field, error.message)) {
+          showFormError(form, error.message || enhancedErrorMessage(response.status));
         }
+        return;
       }
       showFormError(form, enhancedErrorMessage(response.status));
       return;
@@ -1121,7 +1127,7 @@ document.addEventListener("submit", event => {
   const reminder = form.querySelector("[data-alt-reminder]");
   const input = form.querySelector("[data-composer-media]");
   if (!reminder?.checked || !input?.files) return;
-  const missingNew = Array.from(input.files).some((file, index) => file.type.startsWith("image/") && !form.elements.namedItem(`alt_${index}`)?.value.trim());
+  const missingNew = Array.from(input.files).some((file, index) => file.type.startsWith("image/") && mayBeImage(file) && !form.elements.namedItem(`alt_${index}`)?.value.trim());
   const missingExisting = Array.from(form.querySelectorAll("[data-retained-image]")).some(field => field.querySelector('[name="retain_media"]')?.checked && !field.querySelector("textarea")?.value.trim());
   if ((missingNew || missingExisting) && !window.confirm("An image has no description. Post or schedule it anyway?")) {
     event.preventDefault();

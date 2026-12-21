@@ -1,7 +1,7 @@
 //! Posting for the server subsystem.
 
 use super::media_routes::{cleanup_post_uploads, cleanup_unattached, set_new_descriptions};
-use super::multipart::read_form_text;
+use super::multipart::{read_error, read_form_text};
 use super::poll_routes::poll_spec;
 use super::post_actions::disabled_action;
 use super::*;
@@ -50,12 +50,17 @@ pub(super) async fn create_post(
     let mut form =
         match parse_post_create(&state, &headers, user.as_ref().map(|u| u.id), multipart).await {
             Ok(form) => form,
+            Err(error) if enhanced_request(&headers) => {
+                return rejection_json(&error).ok_or(error);
+            }
             Err(AppError::BadRequest(message)) => {
                 return bad_request_page(&state, user.as_ref(), &message).await;
             }
             Err(err) => return Err(err),
         };
-    let outcome = if matches!(form.intent.as_str(), "draft" | "schedule") {
+    let outcome = if let Some(error) = form.media_rejection.take() {
+        Err(error)
+    } else if matches!(form.intent.as_str(), "draft" | "schedule") {
         drafts_routes::save_new(&state, &headers, user.as_ref(), &form)
             .await
             .map(Submission::Draft)
@@ -81,25 +86,44 @@ pub(super) async fn create_post(
                 Ok(Redirect::to(&native_redirect).into_response())
             }
         }
-        Err(AppError::InvalidComposerField(field, message)) if enhanced_request(&headers) => Ok((
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "field": field.name(), "message": message })),
-        )
-            .into_response()),
-        Err(AppError::InvalidComposerField(field, message)) => {
-            rejected_composer(&state, user.as_ref(), &form, Some(field), &message).await
+        Err(error) if enhanced_request(&headers) => rejection_json(&error).ok_or(error),
+        Err(error) => {
+            let Some((status, message)) = error.correctable() else {
+                return Err(error);
+            };
+            match rejected_composer(
+                &state,
+                user.as_ref(),
+                &form,
+                status,
+                error.composer_field(),
+                message,
+            )
+            .await
+            {
+                Ok(response) => Ok(response),
+                // The page needs the database too. Report the first problem.
+                Err(_) => Err(error),
+            }
         }
-        Err(AppError::BadRequest(message)) if !enhanced_request(&headers) => {
-            rejected_composer(&state, user.as_ref(), &form, None, &message).await
-        }
-        Err(error) => Err(error),
     }
+}
+
+/// Enhanced forms keep their input and files, so they only need the reason.
+fn rejection_json(error: &AppError) -> Option<Response> {
+    let (status, message) = error.correctable()?;
+    let body = error.composer_field().map_or_else(
+        || serde_json::json!({ "message": message }),
+        |field| serde_json::json!({ "field": field.name(), "message": message }),
+    );
+    Some((status, [(header::CACHE_CONTROL, "no-store")], Json(body)).into_response())
 }
 
 async fn rejected_composer(
     state: &AppState,
     user: Option<&CurrentUser>,
     form: &ParsedPostCreate,
+    status: StatusCode,
     field: Option<ComposerField>,
     message: &str,
 ) -> AppResult<Response> {
@@ -110,7 +134,9 @@ async fn rejected_composer(
     } else {
         None
     };
-    let alt_lines = (0..form.media_ids.len())
+    // Descriptions can outnumber the saved files when an attachment is rejected.
+    let described = form.descriptions.keys().next_back().map_or(0, |i| i + 1);
+    let alt_lines = (0..described)
         .map(|index| form.descriptions.get(&index).map_or("", String::as_str))
         .collect::<Vec<_>>()
         .join("\n");
@@ -128,12 +154,12 @@ async fn rejected_composer(
             poll_closes_at: &form.poll_closes_at,
             alt_lines: &alt_lines,
             nsfw: form.is_nsfw,
-            reselect_media: !form.media_ids.is_empty(),
+            reselect_media: form.media_submitted,
             error: Some((field, message)),
         },
     );
     Ok((
-        StatusCode::BAD_REQUEST,
+        status,
         [(header::CACHE_CONTROL, "no-store")],
         Html(page_layout(state, user, csrf, "Check the form", &body).await?),
     )
@@ -159,7 +185,7 @@ async fn finish_post_create(
     };
     if let Some(post_id) = social::post_for_request(&state.pool, &request_actor, &request_key)
         .await
-        .map_err(|e| AppError::BadRequest(e.to_string()))?
+        .map_err(AppError::composer)?
     {
         cleanup_unattached(state, &form.media_ids).await;
         return Ok(Submission::Published {
@@ -215,7 +241,7 @@ async fn finish_post_create(
         },
     )
     .await
-    .map_err(AppError::post_write)?;
+    .map_err(AppError::composer)?;
     cleanup_unattached(state, &form.media_ids).await;
     let native_redirect = form.parent_post_id.map_or_else(
         || format!("/home#post-{post_id}"),
@@ -250,6 +276,8 @@ pub(super) async fn parse_post_create(
         retained_media: Vec::new(),
         existing_descriptions: std::collections::BTreeMap::new(),
         revision: None,
+        media_submitted: false,
+        media_rejection: None,
     };
     let outcome = fill_post_create_form(state, headers, user_id, multipart, &mut form).await;
     if outcome.is_err() {
@@ -268,11 +296,14 @@ pub(super) async fn fill_post_create_form(
     let mut csrf_seen = false;
     let actions = state.settings.posts.actions();
     let mut staged = Vec::new();
-    while let Some(field) = multipart
-        .next_field()
-        .await
-        .map_err(|err| AppError::BadRequest(err.to_string()))?
-    {
+    loop {
+        let field = match multipart.next_field().await {
+            Ok(Some(field)) => field,
+            Ok(None) => break,
+            // An oversized or interrupted file already has a clearer reason.
+            Err(_) if form.media_rejection.is_some() => break,
+            Err(err) => return Err(read_error(&err)),
+        };
         let Some(name) = field.name() else {
             continue;
         };
@@ -350,6 +381,12 @@ pub(super) async fn fill_post_create_form(
                     .parse()
                     .map_err(|_| AppError::BadRequest("invalid description index".to_owned()))?;
                 let text = read_form_text(field).await?;
+                // The description of an extra file must not hide why it was rejected.
+                if form.media_rejection.is_some()
+                    && index >= state.settings.posts.max_media_per_post
+                {
+                    continue;
+                }
                 if index >= state.settings.posts.max_media_per_post || text.chars().count() > 1000 {
                     return Err(AppError::BadRequest("invalid image description".to_owned()));
                 }
@@ -376,29 +413,35 @@ pub(super) async fn fill_post_create_form(
                     .file_name()
                     .is_some_and(|name| !name.trim().is_empty()) =>
             {
+                form.media_submitted = true;
+                if form.media_rejection.is_some() {
+                    continue;
+                }
                 if form.media_ids.len() + staged.len() >= state.settings.posts.max_media_per_post {
-                    return Err(AppError::BadRequest(
+                    form.media_rejection = Some(AppError::BadRequest(
                         "too many media attachments".to_owned(),
                     ));
+                    continue;
                 }
                 if user_id.is_some() {
                     validate_csrf(&state.pool, headers, &form.csrf_token).await?;
                 }
                 if !actions.allows(PostAction::Reply) {
-                    staged.push(
-                        media::PostUpload::stage(
-                            &state.pool,
-                            &state.settings,
-                            &state.paths,
-                            user_id,
-                            field,
-                        )
-                        .await
-                        .map_err(|err| AppError::BadRequest(err.to_string()))?,
-                    );
+                    match media::PostUpload::stage(
+                        &state.pool,
+                        &state.settings,
+                        &state.paths,
+                        user_id,
+                        field,
+                    )
+                    .await
+                    {
+                        Ok(upload) => staged.push(upload),
+                        Err(error) => form.reject_media(error)?,
+                    }
                     continue;
                 }
-                let media_id = media::save_upload(
+                match media::save_upload(
                     &state.pool,
                     &state.settings,
                     &state.paths,
@@ -407,22 +450,46 @@ pub(super) async fn fill_post_create_form(
                     field,
                 )
                 .await
-                .map_err(|err| AppError::BadRequest(err.to_string()))?;
-                form.pending_uploads.track(media_id);
-                form.media_ids.push(media_id);
+                {
+                    Ok(media_id) => {
+                        form.pending_uploads.track(media_id);
+                        form.media_ids.push(media_id);
+                    }
+                    Err(error) => form.reject_media(error)?,
+                }
             }
             _ => {}
         }
     }
     for upload in staged {
-        let id = upload
+        if form.media_rejection.is_some() {
+            break;
+        }
+        match upload
             .save(&state.pool, &state.settings, &state.paths, &state.ffmpeg)
             .await
-            .map_err(|err| AppError::BadRequest(err.to_string()))?;
-        form.pending_uploads.track(id);
-        form.media_ids.push(id);
+        {
+            Ok(id) => {
+                form.pending_uploads.track(id);
+                form.media_ids.push(id);
+            }
+            Err(error) => form.reject_media(error)?,
+        }
     }
     Ok(())
+}
+
+impl ParsedPostCreate {
+    /// Remember a correctable problem and let parsing continue. Internal
+    /// failures stop the request at once.
+    fn reject_media(&mut self, error: anyhow::Error) -> AppResult<()> {
+        let error = AppError::composer(error);
+        if error.correctable().is_none() {
+            return Err(error);
+        }
+        self.media_rejection = Some(error);
+        Ok(())
+    }
 }
 
 pub(super) async fn bad_request_page(

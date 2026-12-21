@@ -101,13 +101,13 @@ pub(super) fn ensure_post_interaction_accessible_tx(
         )
         .optional()?;
     let Some(owner) = owner else {
-        anyhow::bail!("post not found");
+        anyhow::bail!(Rejection::Invalid("post not found"));
     };
     if let Some(owner) = owner
         && owner != user_id
         && blocks_exist_tx(tx, user_id, owner)?
     {
-        anyhow::bail!("post not found");
+        anyhow::bail!(Rejection::Invalid("post not found"));
     }
     Ok(owner)
 }
@@ -224,7 +224,7 @@ pub async fn set_post_media_nsfw(
             .optional()?
             .is_some();
         if !exists {
-            anyhow::bail!("post not found");
+            anyhow::bail!(Rejection::Invalid("post not found"));
         }
         Ok(conn.execute(
             "UPDATE media SET is_nsfw = ? WHERE id IN (SELECT media_id FROM post_media WHERE post_id = ?)",

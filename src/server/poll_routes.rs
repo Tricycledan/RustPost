@@ -29,20 +29,11 @@ pub(super) fn poll_close_time(form: &ParsedPostCreate) -> AppResult<Option<i64>>
 }
 
 pub(super) fn poll_spec(form: &ParsedPostCreate) -> AppResult<Option<social::polls::PollSpec>> {
-    use social::polls::{PollInputError, PollSpec};
-
-    PollSpec::parse_input(
+    Ok(social::polls::PollSpec::parse_input(
         &form.poll_options,
         form.poll_multiple,
         poll_close_time(form)?,
-    )
-    .map_err(|error| {
-        let field = match error {
-            PollInputError::Choices(_) => ComposerField::PollOptions,
-            PollInputError::CloseTime => ComposerField::PollClosesAt,
-        };
-        AppError::InvalidComposerField(field, error.to_string())
-    })
+    )?)
 }
 
 pub(super) async fn vote(

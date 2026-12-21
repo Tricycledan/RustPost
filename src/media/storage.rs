@@ -127,7 +127,9 @@ pub fn reject_path_tricks(filename: &str) -> anyhow::Result<()> {
         || filename.contains(':')
         || filename.chars().any(char::is_control)
     {
-        anyhow::bail!("unsafe upload filename");
+        anyhow::bail!(Rejection::Invalid(
+            "unsafe upload filename; rename the file and try again"
+        ));
     }
     Ok(())
 }

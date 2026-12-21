@@ -23,6 +23,7 @@ pub mod media;
 pub mod portability;
 pub mod rate_limit;
 pub mod registration_captcha;
+mod rejection;
 pub mod render;
 pub mod runtime;
 pub mod server;

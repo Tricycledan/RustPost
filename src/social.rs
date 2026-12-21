@@ -4,6 +4,7 @@ use rusqlite::{Connection, OptionalExtension as _, Row, params, params_from_iter
 
 use crate::config::Settings;
 use crate::db::SqlitePool;
+use crate::rejection::Rejection;
 use crate::validation::clean_post_text;
 use crate::youtube::YoutubeEmbed;
 

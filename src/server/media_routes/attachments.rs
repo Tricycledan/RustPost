@@ -3,11 +3,10 @@
 use rusqlite::params;
 
 use crate::db::SqlitePool;
-use crate::errors::AppResult;
+use crate::errors::{AppError, AppResult};
 use crate::media;
+use crate::rejection::Rejection;
 use crate::server::AppState;
-
-use super::bad;
 
 pub(in crate::server) async fn set_new_descriptions(
     pool: &SqlitePool,
@@ -17,12 +16,12 @@ pub(in crate::server) async fn set_new_descriptions(
     pool.call(move |conn| {
         let tx=conn.transaction()?;
         for (id,text) in descriptions {
-            anyhow::ensure!(text.chars().count()<=1000,"image descriptions are limited to 1000 characters");
+            anyhow::ensure!(text.chars().count()<=1000,Rejection::Invalid("image descriptions are limited to 1000 characters"));
             let changed=tx.execute("UPDATE media SET alt_text=? WHERE id=? AND owner_user_id IS ? AND NOT EXISTS(SELECT 1 FROM post_media WHERE media_id=?) AND NOT EXISTS(SELECT 1 FROM draft_media WHERE media_id=?)",params![text,id,owner,id,id])?;
-            anyhow::ensure!(changed==1,"new attachment not found");
+            anyhow::ensure!(changed==1,Rejection::Invalid("new attachment not found; select it again"));
         }
         tx.commit()?;Ok(())
-    }).await.map_err(bad)
+    }).await.map_err(AppError::composer)
 }
 
 pub(in crate::server) async fn cleanup_unattached(state: &AppState, ids: &[i64]) {
