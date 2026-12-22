@@ -25,7 +25,7 @@ For installation, start with [Getting started](docs/getting-started.md). Entries
 - Automatic backup retention protects the configured newest minimum and prunes only additional eligible archives older than the configured age. A zero maximum age keeps all automatic backups, so monitor free space. Stale Backups forms cannot overwrite newer retention settings saved through Deep Settings; storage limits are written to the correct settings table.
 - Improved offline restore and SQLite relocation handle interrupted moves, overlapping ownership, cross-root restores, and rollback failures without silently mixing database files. Account export protection lasts through the final download read.
 - Committed media deletion cleanup is recorded durably and checks current ownership before replay, protecting live attachments. Backup snapshot leases are released before notifying callers; disk headroom checks refresh capacity without unnecessary media scans.
-- Reorganized server startup, supervision, configuration, HTTP errors, admin routes, and rendering. Updated Arti and other Rust dependencies, strengthened Rustfmt 2024 and lint checks, and improved worker and onion-transfer shutdown handling. The Docker build no longer requires an obsolete vendored input, and CI checks the tracked build inputs.
+- Reorganized server startup, supervision, configuration, HTTP errors, admin routes, and rendering. Updated Arti and other Rust dependencies, switched Rustls TLS to its supported AWS-LC provider, strengthened Rustfmt 2024 and lint checks, and improved worker and onion-transfer shutdown handling. The Docker build no longer requires an obsolete vendored input, and CI checks the tracked build inputs.
 
 ### Upgrade notes
 
