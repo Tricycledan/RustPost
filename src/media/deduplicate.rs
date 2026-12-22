@@ -35,7 +35,9 @@ pub(super) async fn try_insert_duplicate(
             return Ok(Some(alias));
         }
     }
-    anyhow::bail!("media changed during upload; retry the upload")
+    anyhow::bail!(Rejection::Busy(
+        "media changed during upload; retry the upload"
+    ))
 }
 
 pub(super) async fn try_insert_duplicate_after_canonical_conflict(

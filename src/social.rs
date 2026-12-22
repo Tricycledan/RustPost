@@ -4,6 +4,7 @@ use rusqlite::{Connection, OptionalExtension as _, Row, params, params_from_iter
 
 use crate::config::Settings;
 use crate::db::SqlitePool;
+use crate::rejection::Rejection;
 use crate::validation::clean_post_text;
 use crate::youtube::YoutubeEmbed;
 
@@ -346,6 +347,7 @@ pub use posting::{
     PostOptions, create_post, create_post_with_options, create_quote_post, edit_post,
     post_for_request, post_thread, profile_activity_visible, profile_pinned_post,
     profile_tab_timeline, profile_timeline, quote_target_preview, repost, timeline, unrepost,
+    valid_request_key,
 };
 mod relationships;
 pub(crate) use relationships::follow_in_transaction;

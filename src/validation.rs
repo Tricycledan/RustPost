@@ -55,16 +55,20 @@ pub fn validate_password(password: &str, settings: &Settings) -> anyhow::Result<
 pub fn clean_post_text(text: &str, max_chars: usize, media_count: usize) -> anyhow::Result<String> {
     let trimmed = text.trim();
     if trimmed.chars().count() > max_chars {
-        anyhow::bail!("post is too long");
+        anyhow::bail!(crate::rejection::Rejection::Invalid("post is too long"));
     }
     if trimmed
         .chars()
         .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))
     {
-        anyhow::bail!("post contains unsupported control characters");
+        anyhow::bail!(crate::rejection::Rejection::Invalid(
+            "post contains unsupported control characters"
+        ));
     }
     if trimmed.is_empty() && media_count == 0 {
-        anyhow::bail!("post text or media is required");
+        anyhow::bail!(crate::rejection::Rejection::Invalid(
+            "post text or media is required"
+        ));
     }
     Ok(trimmed.to_owned())
 }

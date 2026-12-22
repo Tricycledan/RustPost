@@ -2,6 +2,43 @@
 
 use super::*;
 
+/// A file field that is hashed as it is read, so a rejected upload can still be
+/// recognized when the same bytes are submitted again.
+pub struct UploadField<'a> {
+    field: Field<'a>,
+    hasher: Sha256,
+}
+
+impl<'a> UploadField<'a> {
+    pub fn new(field: Field<'a>) -> Self {
+        Self {
+            field,
+            hasher: Sha256::new(),
+        }
+    }
+
+    pub fn file_name(&self) -> Option<&str> {
+        self.field.file_name()
+    }
+
+    async fn chunk(
+        &mut self,
+    ) -> Result<Option<axum::body::Bytes>, axum::extract::multipart::MultipartError> {
+        let chunk = self.field.chunk().await?;
+        if let Some(chunk) = &chunk {
+            self.hasher.update(chunk);
+        }
+        Ok(chunk)
+    }
+
+    /// Read whatever a rejection left behind without storing it. `None` means
+    /// the file did not arrive completely.
+    pub async fn finish(mut self) -> Option<String> {
+        while self.chunk().await.ok()?.is_some() {}
+        Some(hex_lower(self.hasher.finalize().as_ref()))
+    }
+}
+
 static UPLOADS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16);
 
 pub async fn save_upload(
@@ -10,7 +47,7 @@ pub async fn save_upload(
     paths: &RuntimePaths,
     ffmpeg: &FfmpegStatus,
     owner_user_id: Option<i64>,
-    field: Field<'_>,
+    field: &mut UploadField<'_>,
 ) -> anyhow::Result<i64> {
     Ok(
         save_upload_inner(pool, settings, paths, ffmpeg, owner_user_id, field, None)
@@ -25,7 +62,7 @@ pub(super) async fn save_upload_inner(
     paths: &RuntimePaths,
     ffmpeg: &FfmpegStatus,
     owner_user_id: Option<i64>,
-    field: Field<'_>,
+    field: &mut UploadField<'_>,
     required_image_label: Option<&'static str>,
 ) -> anyhow::Result<PendingMedia> {
     let _temp_operation = crate::runtime::begin_temp_operation();
@@ -45,7 +82,7 @@ async fn upload_permit() -> anyhow::Result<tokio::sync::SemaphorePermit<'static>
     Ok(
         tokio::time::timeout(std::time::Duration::from_secs(30), UPLOADS.acquire())
             .await
-            .map_err(|_| anyhow::anyhow!("uploads are busy; try again shortly"))??,
+            .map_err(|_| Rejection::Busy("uploads are busy; try again shortly"))??,
     )
 }
 
@@ -62,7 +99,7 @@ impl PostUpload {
         settings: &Settings,
         paths: &RuntimePaths,
         owner_user_id: Option<i64>,
-        field: Field<'_>,
+        field: &mut UploadField<'_>,
     ) -> anyhow::Result<Self> {
         let operation = crate::runtime::begin_temp_operation();
         let _permit = upload_permit().await?;
@@ -99,7 +136,7 @@ async fn stage_upload(
     settings: &Settings,
     paths: &RuntimePaths,
     owner_user_id: Option<i64>,
-    mut field: Field<'_>,
+    field: &mut UploadField<'_>,
 ) -> anyhow::Result<StagedUpload> {
     let original_filename = field.file_name().unwrap_or("upload").to_owned();
     reject_path_tricks(&original_filename)?;
@@ -117,8 +154,7 @@ async fn stage_upload(
     .await??;
     let reservation =
         crate::storage_limits::Reservation::new(pool, settings, paths, owner_user_id).await?;
-    let bytes =
-        write_upload_to_staging(settings, &mut staging, &mut field, file, &reservation).await?;
+    let bytes = write_upload_to_staging(settings, &mut staging, field, file, &reservation).await?;
     Ok(StagedUpload {
         reservation,
         owner_user_id,
@@ -170,7 +206,7 @@ pub(super) async fn prepare_staged_upload(
         markdown::validate(&upload.original_filename, upload.bytes, settings, kind)?;
         (markdown::MIME.to_owned(), MediaKind::Markdown)
     } else {
-        let kind = kind.ok_or_else(|| anyhow::anyhow!("unsupported media type"))?;
+        let kind = kind.ok_or(convert::UNSUPPORTED)?;
         let mime = kind.mime_type();
         (mime.to_owned(), classify(settings, mime, upload.bytes)?)
     };
@@ -179,7 +215,9 @@ pub(super) async fn prepare_staged_upload(
     {
         let pixels = u64::from(width).saturating_mul(u64::from(height));
         if pixels > MAX_IMAGE_PIXELS {
-            anyhow::bail!("image dimensions exceed the maximum supported size");
+            anyhow::bail!(Rejection::Invalid(
+                "image dimensions exceed the maximum supported size"
+            ));
         }
     }
     Ok(PreparedUpload {
@@ -334,7 +372,7 @@ pub(super) fn record_media_job_in_tx(
         )?;
         anyhow::ensure!(
             count < jobs::QUEUE_LIMIT,
-            "media processing queue is full; try again later"
+            Rejection::Busy("media processing queue is full; try again later")
         );
         tx.execute(
             "INSERT INTO media_work(media_id,status) VALUES(?,'queued')",
@@ -360,7 +398,7 @@ pub(super) fn record_media_job_in_tx(
 pub(super) async fn write_upload_to_staging(
     settings: &Settings,
     staging: &mut StagedUploadGuard,
-    field: &mut Field<'_>,
+    field: &mut UploadField<'_>,
     file: std::fs::File,
     reservation: &crate::storage_limits::Reservation,
 ) -> anyhow::Result<u64> {
@@ -369,7 +407,7 @@ pub(super) async fn write_upload_to_staging(
         write_upload_to_staging_inner(settings, file, field, reservation),
     )
     .await
-    .map_err(|_| anyhow::anyhow!("upload timed out"))?;
+    .map_err(|_| Rejection::Invalid("upload timed out; try again"))?;
     if result.is_err() {
         staging.remove().await;
     }
@@ -379,7 +417,7 @@ pub(super) async fn write_upload_to_staging(
 pub(super) async fn write_upload_to_staging_inner(
     settings: &Settings,
     file: std::fs::File,
-    field: &mut Field<'_>,
+    field: &mut UploadField<'_>,
     reservation: &crate::storage_limits::Reservation,
 ) -> anyhow::Result<u64> {
     let mut file = tokio::fs::File::from_std(file);
@@ -395,15 +433,16 @@ pub(super) async fn write_upload_to_staging_inner(
     let mut bytes = 0_u64;
     while let Some(chunk) = tokio::time::timeout(std::time::Duration::from_secs(120), field.chunk())
         .await
-        .map_err(|_| anyhow::anyhow!("upload stalled; try again"))??
+        .map_err(|_| Rejection::Invalid("upload stalled; try again"))?
+        .map_err(|error| upload_read_error(&error))?
     {
         let previous_bytes = bytes;
         bytes = bytes
             .checked_add(u64::try_from(chunk.len())?)
-            .ok_or_else(|| anyhow::anyhow!("upload size overflow"))?;
-        anyhow::ensure!(bytes <= limit, "upload exceeds maximum size");
+            .ok_or_else(|| Rejection::over_limit("This file", limit))?;
+        anyhow::ensure!(bytes <= limit, Rejection::over_limit("This file", limit));
         if document && markdown::has_binary_controls(&chunk) {
-            anyhow::bail!("Markdown attachments must be text");
+            anyhow::bail!(Rejection::Invalid(markdown::NOT_TEXT));
         }
         reservation
             .grow(
@@ -416,6 +455,17 @@ pub(super) async fn write_upload_to_staging_inner(
     }
     file.flush().await?;
     Ok(bytes)
+}
+
+fn upload_read_error(error: &axum::extract::multipart::MultipartError) -> Rejection {
+    if error.status() == axum::http::StatusCode::PAYLOAD_TOO_LARGE {
+        Rejection::TooLarge(
+            "This submission is larger than the site allows. Use fewer or smaller files."
+                .to_owned(),
+        )
+    } else {
+        Rejection::Invalid("the upload was interrupted; try again")
+    }
 }
 
 pub(super) async fn remove_staged_upload(path: &Path) -> bool {

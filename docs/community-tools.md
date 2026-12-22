@@ -54,6 +54,8 @@ For example, `garden from:alice after:2026-11-01 has:image`. Search uses the exi
 
 Accepted post attachments become usable in their original format before optional FFmpeg conversion. **Media processing** shows your uploads' state and allows retries after failures. A single worker accepts at most 128 pending/running conversions, makes up to three automatic attempts with backoff, and stops after nine total attempts including explicit retries. Restart recovers interrupted work without discarding originals. Conversion publication is atomic with the media record, and deleting an upload cannot leave a worker publishing a stale result.
 
+See [Check files for private details](account-and-instance-features.md#check-files-for-private-details) before attaching something sensitive.
+
 FFmpeg remains optional. Missing encoders or conversion failure leave an allowed original available; browser codec support varies. Profile images/banners still use the existing bounded upload-time conversion. Successful conversions follow `media.keep_original_uploads`. Identical files can share a conversion while retaining each upload's description and visibility rules.
 
 ## Undo your own deletion

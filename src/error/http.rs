@@ -1,7 +1,41 @@
 use axum::http::StatusCode;
 use axum::response::{Html, IntoResponse, Response};
 
-use super::AppError;
+use super::{AppError, ComposerField};
+
+const BUSY: &str = "The server is busy. Please retry shortly.";
+
+impl AppError {
+    pub(crate) const fn composer_field(&self) -> Option<ComposerField> {
+        if let Self::InvalidComposerField(field, _) = self {
+            Some(*field)
+        } else {
+            None
+        }
+    }
+
+    /// The status and public message of an error the author can correct or
+    /// retry from the composer. Access and internal failures return `None`.
+    pub(crate) fn correctable(&self) -> Option<(StatusCode, &str)> {
+        match self {
+            Self::BadRequest(message) | Self::InvalidComposerField(_, message) => {
+                Some((StatusCode::BAD_REQUEST, message))
+            }
+            Self::PayloadTooLarge(message) => Some((StatusCode::PAYLOAD_TOO_LARGE, message)),
+            Self::RateLimited(message) => Some((StatusCode::TOO_MANY_REQUESTS, message)),
+            Self::Busy => Some((StatusCode::SERVICE_UNAVAILABLE, BUSY)),
+            Self::Unauthorized
+            | Self::Forbidden
+            | Self::PostActionDisabled { .. }
+            | Self::Csrf
+            | Self::Origin
+            | Self::NotFound
+            | Self::Io(_)
+            | Self::Sqlite(_)
+            | Self::Anyhow(_) => None,
+        }
+    }
+}
 
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
@@ -14,7 +48,7 @@ impl IntoResponse for AppError {
             ),
             Self::Forbidden => (StatusCode::FORBIDDEN, "forbidden".to_owned()),
             Self::PostActionDisabled { message, .. } => (StatusCode::FORBIDDEN, message.to_owned()),
-            Self::Busy => (StatusCode::SERVICE_UNAVAILABLE, "The server is busy. Please retry shortly.".to_owned()),
+            Self::Busy => (StatusCode::SERVICE_UNAVAILABLE, BUSY.to_owned()),
             Self::Origin => (StatusCode::FORBIDDEN, "This request could not be verified. Open RustPost directly and submit the form again.".to_owned()),
             Self::Csrf => (StatusCode::FORBIDDEN, "This form has expired or belongs to a different sign-in. Your changes were not saved. Save any unsaved text, reload the page, and try again.".to_owned()),
             Self::PayloadTooLarge(message) => (StatusCode::PAYLOAD_TOO_LARGE, message),

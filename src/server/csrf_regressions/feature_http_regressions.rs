@@ -4,6 +4,8 @@ use super::*;
 use anyhow::Context as _;
 use base64::Engine as _;
 
+mod attachment_forms;
+mod composer_errors;
 mod media_names;
 mod post_settings;
 mod rate_limits;
@@ -801,7 +803,8 @@ async fn reply_rollback_and_lost_response_keep_request_key_semantics() -> anyhow
     })
     .await?;
     let (status, rejected) = f.request("POST", "/posts", &body, &headers).await?;
-    assert_eq!(status, 400);
+    assert_eq!(status, 500);
+    assert!(!rejected.contains("fixture rollback"));
     assert!(!rejected.contains("post-created"));
     assert_eq!(f.count("posts").await?, 1);
     for table in [
@@ -851,6 +854,108 @@ async fn reply_rollback_and_lost_response_keep_request_key_semantics() -> anyhow
     ] {
         assert_eq!(f.count(table).await?, 1, "{table}");
     }
+    quota_refusal_keeps_the_request_key().await
+}
+
+/// The first copy of a file can use the quota that its own retry needs.
+async fn quota_refusal_keeps_the_request_key() -> anyhow::Result<()> {
+    let image = png()?;
+    let mut settings = Settings::default();
+    settings.storage.min_free_bytes = 0;
+    settings.storage.max_user_upload_bytes = 100;
+    let f = Fixture::with_settings(settings).await?;
+    let fields = |key: &str| {
+        vec![
+            ("csrf", f.session.csrf_token.clone()),
+            ("text", "publish once".to_owned()),
+            ("post_key", key.to_owned()),
+        ]
+    };
+    let body = multipart(&fields("quota-retry"), Some(&image));
+    let enhanced = format!("{MULTIPART}X-RustPost-Enhance: 1\r\n");
+    assert_eq!(f.request("POST", "/posts", &body, MULTIPART).await?.0, 303);
+    let files = f.files()?;
+    let (status, native) = f.request("POST", "/posts", &body, MULTIPART).await?;
+    assert_eq!(status, 303, "{native}");
+    assert!(native.contains("location: /posts/1\r\n"), "{native}");
+    let (status, replay) = f.request("POST", "/posts", &body, &enhanced).await?;
+    assert_eq!(status, 200, "{replay}");
+    assert!(replay.contains(r#""post_id":1"#));
+
+    // The committed post must not be revealed to a forged retry.
+    let forged = multipart(
+        &[
+            ("csrf", "forged".into()),
+            ("post_key", "quota-retry".into()),
+        ],
+        Some(&image),
+    );
+    assert_eq!(
+        f.request("POST", "/posts", &forged, MULTIPART).await?.0,
+        403
+    );
+
+    // An uncommitted request keeps its key, and correcting it commits once.
+    let refused = multipart(&fields("quota-new"), Some(&image));
+    let (status, page) = f.request("POST", "/posts", &refused, MULTIPART).await?;
+    assert_eq!(status, 400, "{page}");
+    assert!(page.contains("your upload quota is reached"));
+    assert_eq!(hidden_value(&page, "post_key")?, "quota-new");
+    let (_, page) = f
+        .request(
+            "POST",
+            "/posts",
+            &multipart(&fields("\"><b>"), None),
+            MULTIPART,
+        )
+        .await?;
+    assert!(uuid::Uuid::parse_str(&hidden_value(&page, "post_key")?).is_ok());
+
+    for table in ["posts", "post_requests", "rate_limit_events", "post_media"] {
+        assert_eq!(f.count(table).await?, 1, "{table}");
+    }
+    let corrected = multipart(&fields("quota-new"), None);
+    for _ in 0..2 {
+        assert_eq!(
+            f.request("POST", "/posts", &corrected, MULTIPART).await?.0,
+            303
+        );
+    }
+    for table in ["posts", "post_requests", "rate_limit_events"] {
+        assert_eq!(f.count(table).await?, 2, "{table}");
+    }
+    assert_eq!(f.count("post_media").await?, 1);
+    for _ in 0..200 {
+        if f.count("media").await? == 1 && f.files()? == files {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(f.count("media").await?, 1);
+    assert_eq!(f.files()?, files);
+    assert_eq!(std::fs::read(&files[0])?, image);
+
+    // Saving a new draft follows the same rule.
+    let mut settings = Settings::default();
+    settings.storage.min_free_bytes = 0;
+    settings.storage.max_user_upload_bytes = 100;
+    let f = Fixture::with_settings(settings).await?;
+    let body = multipart(
+        &[
+            ("csrf", f.session.csrf_token.clone()),
+            ("text", "save once".into()),
+            ("post_key", "quota-draft".into()),
+            ("intent", "draft".into()),
+        ],
+        Some(&image),
+    );
+    for _ in 0..2 {
+        let (status, saved) = f.request("POST", "/posts", &body, MULTIPART).await?;
+        assert_eq!(status, 303, "{saved}");
+        assert!(saved.contains("location: /drafts/1\r\n"), "{saved}");
+    }
+    assert_eq!(f.count("drafts").await?, 1);
+    assert_eq!(f.count("draft_media").await?, 1);
     Ok(())
 }
 
@@ -1336,7 +1441,8 @@ async fn bounded_media_queue_rejects_cleanly_and_releases_upload_reservation() -
         Some(&png()?),
     );
     let result = f.request("POST", "/posts", &body, MULTIPART).await?;
-    assert_eq!(result.0, 400, "{}", result.1);
+    assert_eq!(result.0, 503, "{}", result.1);
+    assert!(result.1.contains("The server is busy"));
     for _ in 0..100 {
         let reserved = f
             .state

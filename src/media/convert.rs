@@ -28,20 +28,24 @@ pub async fn set_media_nsfw(
     .await
 }
 
+pub(super) const UNSUPPORTED: Rejection =
+    Rejection::Invalid("unsupported media type; choose an image, video or .md file");
+
 pub(super) fn classify(settings: &Settings, mime: &str, bytes: u64) -> anyhow::Result<MediaKind> {
     let media = &settings.media;
-    let kind =
-        MediaKind::sniffable(mime).ok_or_else(|| anyhow::anyhow!("unsupported media type"))?;
+    let kind = MediaKind::sniffable(mime).ok_or(UNSUPPORTED)?;
     let (allowed, limit) = match kind {
         MediaKind::Image => (&media.allowed_image_mime_types, media.max_image_size),
         MediaKind::Video => (&media.allowed_video_mime_types, media.max_video_size),
-        MediaKind::Markdown => anyhow::bail!("unsupported media type"),
+        MediaKind::Markdown => anyhow::bail!(UNSUPPORTED),
     };
-    anyhow::ensure!(
-        allowed.iter().any(|entry| entry == mime),
-        "unsupported media type"
-    );
-    anyhow::ensure!(bytes <= limit, "{} exceeds maximum size", kind.as_str());
+    anyhow::ensure!(allowed.iter().any(|entry| entry == mime), UNSUPPORTED);
+    let subject = if kind == MediaKind::Image {
+        "This image"
+    } else {
+        "This video"
+    };
+    anyhow::ensure!(bytes <= limit, Rejection::over_limit(subject, limit));
     Ok(kind)
 }
 

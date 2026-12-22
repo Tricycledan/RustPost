@@ -1,7 +1,7 @@
 //! Posting for the server subsystem.
 
 use super::media_routes::{cleanup_post_uploads, cleanup_unattached, set_new_descriptions};
-use super::multipart::read_form_text;
+use super::multipart::{read_error, read_form_text};
 use super::poll_routes::poll_spec;
 use super::post_actions::disabled_action;
 use super::*;
@@ -50,19 +50,22 @@ pub(super) async fn create_post(
     let mut form =
         match parse_post_create(&state, &headers, user.as_ref().map(|u| u.id), multipart).await {
             Ok(form) => form,
+            Err(error) if enhanced_request(&headers) => {
+                return rejection_json(&error).ok_or(error);
+            }
             Err(AppError::BadRequest(message)) => {
                 return bad_request_page(&state, user.as_ref(), &message).await;
             }
             Err(err) => return Err(err),
         };
     let outcome = if matches!(form.intent.as_str(), "draft" | "schedule") {
-        drafts_routes::save_new(&state, &headers, user.as_ref(), &form)
+        drafts_routes::save_new(&state, &headers, user.as_ref(), &mut form)
             .await
             .map(Submission::Draft)
     } else if !form.retained_media.is_empty() || !matches!(form.intent.as_str(), "" | "publish") {
         Err(AppError::BadRequest("invalid posting action".to_owned()))
     } else {
-        finish_post_create(&state, &headers, addr, user.as_ref(), &form).await
+        finish_post_create(&state, &headers, addr, user.as_ref(), &mut form).await
     };
     if outcome.is_err() {
         cleanup_post_uploads(&state, &form.media_ids).await;
@@ -81,25 +84,44 @@ pub(super) async fn create_post(
                 Ok(Redirect::to(&native_redirect).into_response())
             }
         }
-        Err(AppError::InvalidComposerField(field, message)) if enhanced_request(&headers) => Ok((
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "field": field.name(), "message": message })),
-        )
-            .into_response()),
-        Err(AppError::InvalidComposerField(field, message)) => {
-            rejected_composer(&state, user.as_ref(), &form, Some(field), &message).await
+        Err(error) if enhanced_request(&headers) => rejection_json(&error).ok_or(error),
+        Err(error) => {
+            let Some((status, message)) = error.correctable() else {
+                return Err(error);
+            };
+            match rejected_composer(
+                &state,
+                user.as_ref(),
+                &form,
+                status,
+                error.composer_field(),
+                message,
+            )
+            .await
+            {
+                Ok(response) => Ok(response),
+                // The page needs the database too. Report the first problem.
+                Err(_) => Err(error),
+            }
         }
-        Err(AppError::BadRequest(message)) if !enhanced_request(&headers) => {
-            rejected_composer(&state, user.as_ref(), &form, None, &message).await
-        }
-        Err(error) => Err(error),
     }
+}
+
+/// Enhanced forms keep their input and files, so they only need the reason.
+fn rejection_json(error: &AppError) -> Option<Response> {
+    let (status, message) = error.correctable()?;
+    let body = error.composer_field().map_or_else(
+        || serde_json::json!({ "message": message }),
+        |field| serde_json::json!({ "field": field.name(), "message": message }),
+    );
+    Some((status, [(header::CACHE_CONTROL, "no-store")], Json(body)).into_response())
 }
 
 async fn rejected_composer(
     state: &AppState,
     user: Option<&CurrentUser>,
     form: &ParsedPostCreate,
+    status: StatusCode,
     field: Option<ComposerField>,
     message: &str,
 ) -> AppResult<Response> {
@@ -110,10 +132,6 @@ async fn rejected_composer(
     } else {
         None
     };
-    let alt_lines = (0..form.media_ids.len())
-        .map(|index| form.descriptions.get(&index).map_or("", String::as_str))
-        .collect::<Vec<_>>()
-        .join("\n");
     let csrf = user.map(|_| form.csrf_token.as_str());
     let body = render::composer_with_values(
         csrf,
@@ -126,14 +144,15 @@ async fn rejected_composer(
             poll_options: &form.poll_options,
             poll_multiple: form.poll_multiple,
             poll_closes_at: &form.poll_closes_at,
-            alt_lines: &alt_lines,
+            saved_descriptions: &form.recovered_descriptions(&state.settings),
+            post_key: &form.post_key,
             nsfw: form.is_nsfw,
-            reselect_media: !form.media_ids.is_empty(),
+            reselect_media: form.media_submitted,
             error: Some((field, message)),
         },
     );
     Ok((
-        StatusCode::BAD_REQUEST,
+        status,
         [(header::CACHE_CONTROL, "no-store")],
         Html(page_layout(state, user, csrf, "Check the form", &body).await?),
     )
@@ -145,7 +164,7 @@ async fn finish_post_create(
     headers: &HeaderMap,
     addr: SocketAddr,
     user: Option<&CurrentUser>,
-    form: &ParsedPostCreate,
+    form: &mut ParsedPostCreate,
 ) -> AppResult<Submission> {
     let viewer_id = user.map(|u| u.id);
     if user.is_some() {
@@ -159,13 +178,18 @@ async fn finish_post_create(
     };
     if let Some(post_id) = social::post_for_request(&state.pool, &request_actor, &request_key)
         .await
-        .map_err(|e| AppError::BadRequest(e.to_string()))?
+        .map_err(AppError::composer)?
     {
         cleanup_unattached(state, &form.media_ids).await;
         return Ok(Submission::Published {
             post_id,
             native_redirect: format!("/posts/{post_id}"),
         });
+    }
+    // Checked after the lookup: a repeated file can be refused, for example by
+    // the quota its first copy used, although the post is already published.
+    if let Some(error) = form.media_rejection.take() {
+        return Err(error);
     }
     if let Some(parent) = form.parent_post_id {
         ensure_parent_post_exists(&state.pool, parent).await?;
@@ -215,7 +239,7 @@ async fn finish_post_create(
         },
     )
     .await
-    .map_err(AppError::post_write)?;
+    .map_err(AppError::composer)?;
     cleanup_unattached(state, &form.media_ids).await;
     let native_redirect = form.parent_post_id.map_or_else(
         || format!("/home#post-{post_id}"),
@@ -247,9 +271,13 @@ pub(super) async fn parse_post_create(
         poll_multiple: false,
         poll_closes_at: String::new(),
         descriptions: std::collections::BTreeMap::new(),
+        files: Vec::new(),
+        saved_descriptions: std::collections::BTreeMap::new(),
         retained_media: Vec::new(),
         existing_descriptions: std::collections::BTreeMap::new(),
         revision: None,
+        media_submitted: false,
+        media_rejection: None,
     };
     let outcome = fill_post_create_form(state, headers, user_id, multipart, &mut form).await;
     if outcome.is_err() {
@@ -268,11 +296,16 @@ pub(super) async fn fill_post_create_form(
     let mut csrf_seen = false;
     let actions = state.settings.posts.actions();
     let mut staged = Vec::new();
-    while let Some(field) = multipart
-        .next_field()
-        .await
-        .map_err(|err| AppError::BadRequest(err.to_string()))?
-    {
+    let max_media = state.settings.posts.max_media_per_post;
+    let recoverable = recovery_limit(&state.settings);
+    loop {
+        let field = match multipart.next_field().await {
+            Ok(Some(field)) => field,
+            Ok(None) => break,
+            // An oversized or interrupted file already has a clearer reason.
+            Err(_) if form.media_rejection.is_some() => break,
+            Err(err) => return Err(read_error(&err)),
+        };
         let Some(name) = field.name() else {
             continue;
         };
@@ -339,21 +372,49 @@ pub(super) async fn fill_post_create_form(
                 );
             }
             "alt_lines" => {
-                for (i, line) in read_form_text(field).await?.lines().enumerate() {
-                    if i < state.settings.posts.max_media_per_post {
+                let limit = if form.media_rejection.is_some() {
+                    recoverable
+                } else {
+                    max_media
+                };
+                let lines = read_form_text(field).await?;
+                for (i, line) in lines.lines().enumerate().take(limit) {
+                    // A blank line leaves a saved description in place.
+                    if !line.trim().is_empty() {
                         form.descriptions.insert(i, line.to_owned());
                     }
                 }
             }
             name if let Some(index) = name.strip_prefix("alt_") => {
-                let index: usize = index
-                    .parse()
-                    .map_err(|_| AppError::BadRequest("invalid description index".to_owned()))?;
+                let index = field_index(index)?;
                 let text = read_form_text(field).await?;
-                if index >= state.settings.posts.max_media_per_post || text.chars().count() > 1000 {
+                // The description of an extra file must not hide why it was
+                // rejected. Keep it, because that file may be selected again.
+                if form.media_rejection.is_some() && index >= max_media {
+                    if index < recoverable {
+                        form.descriptions.insert(index, text);
+                    }
+                    continue;
+                }
+                if index >= max_media || text.chars().count() > 1000 {
                     return Err(AppError::BadRequest("invalid image description".to_owned()));
                 }
                 form.descriptions.insert(index, text);
+            }
+            name if let Some(index) = name.strip_prefix("saved_alt_") => {
+                let index = field_index(index)?;
+                let text = read_form_text(field).await?;
+                if index < recoverable {
+                    form.saved_descriptions.entry(index).or_default().text = text;
+                }
+            }
+            name if let Some(index) = name.strip_prefix("saved_file_") => {
+                let index = field_index(index)?;
+                let file = serde_json::from_str(&read_form_text(field).await?)
+                    .map_err(|_| AppError::BadRequest("invalid saved description".to_owned()))?;
+                if index < recoverable {
+                    form.saved_descriptions.entry(index).or_default().file = file;
+                }
             }
             name if let Some(id) = name.strip_prefix("existing_alt_") => {
                 let id: i64 = id.parse().map_err(|_| {
@@ -376,53 +437,149 @@ pub(super) async fn fill_post_create_form(
                     .file_name()
                     .is_some_and(|name| !name.trim().is_empty()) =>
             {
-                if form.media_ids.len() + staged.len() >= state.settings.posts.max_media_per_post {
-                    return Err(AppError::BadRequest(
+                form.media_submitted = true;
+                let mut upload = media::UploadField::new(field);
+                let name = upload.file_name().unwrap_or_default().to_owned();
+                if form.media_rejection.is_none()
+                    && form.media_ids.len() + staged.len() >= max_media
+                {
+                    form.media_rejection = Some(AppError::BadRequest(
                         "too many media attachments".to_owned(),
                     ));
+                }
+                if form.media_rejection.is_some() {
+                    let sha256 = upload.finish().await;
+                    form.remember_file(name, sha256, recoverable);
+                    continue;
                 }
                 if user_id.is_some() {
                     validate_csrf(&state.pool, headers, &form.csrf_token).await?;
                 }
                 if !actions.allows(PostAction::Reply) {
-                    staged.push(
-                        media::PostUpload::stage(
-                            &state.pool,
-                            &state.settings,
-                            &state.paths,
-                            user_id,
-                            field,
-                        )
-                        .await
-                        .map_err(|err| AppError::BadRequest(err.to_string()))?,
-                    );
+                    match media::PostUpload::stage(
+                        &state.pool,
+                        &state.settings,
+                        &state.paths,
+                        user_id,
+                        &mut upload,
+                    )
+                    .await
+                    {
+                        Ok(upload) => staged.push(upload),
+                        Err(error) => form.reject_media(error)?,
+                    }
+                    let sha256 = upload.finish().await;
+                    form.remember_file(name, sha256, recoverable);
                     continue;
                 }
-                let media_id = media::save_upload(
+                match media::save_upload(
                     &state.pool,
                     &state.settings,
                     &state.paths,
                     &state.ffmpeg,
                     user_id,
-                    field,
+                    &mut upload,
                 )
                 .await
-                .map_err(|err| AppError::BadRequest(err.to_string()))?;
-                form.pending_uploads.track(media_id);
-                form.media_ids.push(media_id);
+                {
+                    Ok(media_id) => {
+                        form.pending_uploads.track(media_id);
+                        form.media_ids.push(media_id);
+                    }
+                    Err(error) => form.reject_media(error)?,
+                }
+                let sha256 = upload.finish().await;
+                form.remember_file(name, sha256, recoverable);
             }
             _ => {}
         }
     }
     for upload in staged {
-        let id = upload
+        if form.media_rejection.is_some() {
+            break;
+        }
+        match upload
             .save(&state.pool, &state.settings, &state.paths, &state.ffmpeg)
             .await
-            .map_err(|err| AppError::BadRequest(err.to_string()))?;
-        form.pending_uploads.track(id);
-        form.media_ids.push(id);
+        {
+            Ok(id) => {
+                form.pending_uploads.track(id);
+                form.media_ids.push(id);
+            }
+            Err(error) => form.reject_media(error)?,
+        }
     }
+    form.reuse_saved_descriptions();
     Ok(())
+}
+
+/// Room for a full selection as well as unused text from an earlier one.
+const fn recovery_limit(settings: &Settings) -> usize {
+    settings.posts.max_media_per_post.saturating_mul(2)
+}
+
+fn same_file(saved: &render::FileIdentity, file: &render::FileIdentity) -> bool {
+    saved.sha256.is_some() && saved.sha256 == file.sha256 && saved.name == file.name
+}
+
+fn field_index(value: &str) -> AppResult<usize> {
+    value
+        .parse()
+        .map_err(|_| AppError::BadRequest("invalid description index".to_owned()))
+}
+
+impl ParsedPostCreate {
+    /// Tie saved descriptions back to their files by content. A description
+    /// entered for this selection wins, even if the script sent it empty.
+    fn reuse_saved_descriptions(&mut self) {
+        for (index, file) in self.files.iter().enumerate() {
+            let found = self
+                .saved_descriptions
+                .iter()
+                .find(|(_, saved)| same_file(&saved.file, file))
+                .map(|(id, _)| *id);
+            if let Some(saved) = found.and_then(|id| self.saved_descriptions.remove(&id)) {
+                self.descriptions.entry(index).or_insert(saved.text);
+            }
+        }
+        // What is left belongs to files that were not selected this time.
+        self.saved_descriptions
+            .retain(|_, saved| !saved.text.trim().is_empty());
+    }
+
+    /// Every description to offer again after a rejection, with its file.
+    pub(super) fn recovered_descriptions(
+        &self,
+        settings: &Settings,
+    ) -> Vec<render::SavedDescription> {
+        self.descriptions
+            .iter()
+            .filter(|(_, text)| !text.trim().is_empty())
+            .map(|(index, text)| render::SavedDescription {
+                file: self.files.get(*index).cloned().unwrap_or_default(),
+                text: text.clone(),
+            })
+            .chain(self.saved_descriptions.values().cloned())
+            .take(recovery_limit(settings))
+            .collect()
+    }
+
+    fn remember_file(&mut self, name: String, sha256: Option<String>, limit: usize) {
+        if self.files.len() < limit {
+            self.files.push(render::FileIdentity { name, sha256 });
+        }
+    }
+
+    /// Remember a correctable problem and let parsing continue. Internal
+    /// failures stop the request at once.
+    fn reject_media(&mut self, error: anyhow::Error) -> AppResult<()> {
+        let error = AppError::composer(error);
+        if error.correctable().is_none() {
+            return Err(error);
+        }
+        self.media_rejection = Some(error);
+        Ok(())
+    }
 }
 
 pub(super) async fn bad_request_page(

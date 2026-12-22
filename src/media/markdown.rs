@@ -1,9 +1,11 @@
 //! Uploaded documents are never converted or interpreted as post text.
 
 use crate::config::Settings;
+use crate::rejection::Rejection;
 use std::path::Path;
 
 pub const MIME: &str = "text/markdown";
+pub const NOT_TEXT: &str = "Markdown attachments must be text";
 
 pub fn is_markdown_name(name: &str) -> bool {
     Path::new(name)
@@ -29,18 +31,18 @@ pub fn validate(
     super::reject_path_tricks(name)?;
     anyhow::ensure!(
         is_markdown_name(name) && name.chars().count() <= 255,
-        "invalid Markdown filename"
+        Rejection::Invalid("invalid Markdown filename; rename the file and try again")
     );
     anyhow::ensure!(
         bytes <= upload_limit(settings),
-        "Markdown attachment exceeds maximum size"
+        Rejection::over_limit("This Markdown file", upload_limit(settings))
     );
     anyhow::ensure!(
         signature.is_none_or(|kind| matches!(
             kind.mime_type(),
             "text/html" | "text/xml" | "application/xml"
         )),
-        "Markdown attachments must be text"
+        Rejection::Invalid(NOT_TEXT)
     );
     Ok(())
 }

@@ -547,10 +547,20 @@ struct ParsedPostCreate {
     poll_options: String,
     poll_multiple: bool,
     poll_closes_at: String,
+    /// Descriptions by position in this submission's file selection.
     descriptions: std::collections::BTreeMap<usize, String>,
+    /// Every selected file, including rejected ones, in selection order.
+    files: Vec<render::FileIdentity>,
+    /// Descriptions from an earlier rejected submission, not tied to a position.
+    saved_descriptions: std::collections::BTreeMap<usize, render::SavedDescription>,
     retained_media: Vec<i64>,
     existing_descriptions: std::collections::BTreeMap<i64, String>,
     revision: Option<i64>,
+    /// A file was submitted, so a redisplayed native form has lost it.
+    media_submitted: bool,
+    /// The first correctable attachment problem. Later fields are still read
+    /// so the author's text, schedule and poll can be shown again.
+    media_rejection: Option<AppError>,
 }
 
 struct ParsedOnboardingUpdate {
