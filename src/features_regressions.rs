@@ -97,7 +97,7 @@ fn available() -> FfmpegStatus {
 
 #[tokio::test]
 async fn upgrades_old_releases_and_alpha_without_losing_content() -> anyhow::Result<()> {
-    for version in [1, 2, 3, 4, 5, 13] {
+    for version in [1, 2, 3, 4, 5, 6, 13] {
         let directory = tempfile::tempdir()?;
         let paths = RuntimePaths::from_data_dir(directory.path().join("data"));
         paths.ensure()?;
@@ -108,8 +108,11 @@ async fn upgrades_old_releases_and_alpha_without_losing_content() -> anyhow::Res
             "INSERT INTO posts(user_id,text) VALUES(1,'legacy post survives')",
             [],
         )?;
-        if version == 5 {
+        if version == 5 || version == 6 {
             conn.execute_batch(include_str!("db/schema/release-v5.sql"))?;
+        }
+        if version == 6 {
+            conn.execute_batch(include_str!("db/schema/release-v6.sql"))?;
         }
         if version < 4 || version == 13 {
             for table in [
@@ -145,11 +148,22 @@ async fn upgrades_old_releases_and_alpha_without_losing_content() -> anyhow::Res
         }
         conn.execute("UPDATE schema_migrations SET version=?", [version])?;
         drop(conn);
+        assert!(
+            db::adoptable_schema_summary_from_path(&paths.database_path)?.is_some(),
+            "version {version}"
+        );
         let pool = db::connect(&paths.database_path).await?;
         db::migrate(&pool).await?;
         db::migrate(&pool).await?;
         pool.call(|conn| {
             db::validate_schema(conn)?;
+            assert_eq!(db::schema_version_from_connection(conn)?, 7);
+            // Upgraded accounts are not enrolled until their owner opts in.
+            assert_eq!(
+                conn.query_row("SELECT COUNT(*) FROM recovery_phrases", [], |r| r
+                    .get::<_, i64>(0))?,
+                0
+            );
             assert_eq!(
                 conn.query_row("SELECT text FROM posts WHERE id=1", [], |r| r
                     .get::<_, String>(0))?,

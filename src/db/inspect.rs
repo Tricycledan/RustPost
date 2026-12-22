@@ -21,17 +21,26 @@ pub fn adoptable_schema_summary_from_path(path: &Path) -> anyhow::Result<Option<
     };
 
     // The current migration creates these objects without IF NOT EXISTS.
-    if user_schema_objects(&conn)?.iter().any(|object| {
-        schema::V6_ADDITIONS.contains(&object.as_str())
-            || (!matches!(state, MigrationState::ReleaseVersion5)
-                && schema::V5_ADDITIONS.contains(&object.as_str()))
-    }) || !inspect_migration_candidate(&conn, &state)?.is_empty()
+    if user_schema_objects(&conn)?
+        .iter()
+        .any(|object| added_since_v4(&state, object))
+        || !inspect_migration_candidate(&conn, &state)?.is_empty()
     {
         return Ok(None);
     }
     Ok(Some(format!(
         "{source} detected. Startup will attempt migration to RustPost {CURRENT_RELEASE}."
     )))
+}
+
+/// Whether a migration from this format to the current one creates the named
+/// version 5, 6 or 7 object. Those migrations expect the name to be unused.
+fn added_since_v4(state: &MigrationState, name: &str) -> bool {
+    let has_v6 = matches!(state, MigrationState::ReleaseVersion6);
+    let has_v5 = has_v6 || matches!(state, MigrationState::ReleaseVersion5);
+    schema::V7_ADDITIONS.contains(&name)
+        || (!has_v6 && schema::V6_ADDITIONS.contains(&name))
+        || (!has_v5 && schema::V5_ADDITIONS.contains(&name))
 }
 
 pub fn validate_schema(conn: &Connection) -> anyhow::Result<()> {
@@ -81,6 +90,10 @@ pub(super) fn validate_or_normalize_restorable_schema(
     }
     match state {
         MigrationState::Baseline => validate_schema(conn),
+        MigrationState::ReleaseVersion6 => {
+            migrate_release_v6_to_current(conn)?;
+            validate_schema(conn)
+        }
         MigrationState::ReleaseVersion5 => {
             migrate_release_v5_to_current(conn)?;
             validate_schema(conn)
@@ -203,9 +216,7 @@ fn inspect_migration_candidate(
                 .strip_prefix("missing table ")
                 .or_else(|| issue.strip_prefix("missing index "))
                 .is_some_and(|name| {
-                    schema::V6_ADDITIONS.contains(&name)
-                        || (!matches!(state, MigrationState::ReleaseVersion5)
-                            && schema::V5_ADDITIONS.contains(&name))
+                    added_since_v4(state, name)
                         || (add_embeds && schema::V2_ADDITIONS.contains(&name))
                         || (add_release_indexes && schema::V3_ADDITIONS.contains(&name))
                         || (add_account_lifecycle && schema::V4_ADDITIONS.contains(&name))
