@@ -4,7 +4,7 @@ CREATE TABLE schema_migrations (
     applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
-INSERT INTO schema_migrations (version) VALUES (6);
+INSERT INTO schema_migrations (version) VALUES (7);
 
 CREATE TABLE users (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -426,4 +426,11 @@ CREATE TABLE pending_media_cleanup (
     fingerprint TEXT NOT NULL,
     attempts INTEGER NOT NULL DEFAULT 0 CHECK(attempts >= 0),
     last_error TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE recovery_phrases (
+    user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    issue_id TEXT NOT NULL,
+    verifier TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );

@@ -244,10 +244,15 @@ mod tests {
     fn cleanup_archive(paths: &RuntimePaths, version: i64) -> anyhow::Result<PathBuf> {
         let database = paths.tmp_dir.join("snapshot.sqlite3");
         let conn = Connection::open(&database)?;
-        if version == 5 {
+        if version < db::CURRENT_SCHEMA_VERSION {
             conn.execute_batch(include_str!("../../tests/fixtures/schema-v4.sql"))?;
-            conn.execute_batch(include_str!("../db/schema/release-v5.sql"))?;
-            conn.execute("UPDATE schema_migrations SET version=5", [])?;
+            if version >= 5 {
+                conn.execute_batch(include_str!("../db/schema/release-v5.sql"))?;
+            }
+            if version >= 6 {
+                conn.execute_batch(include_str!("../db/schema/release-v6.sql"))?;
+            }
+            conn.execute("UPDATE schema_migrations SET version=?1", [version])?;
         } else {
             conn.execute_batch(include_str!("../db/schema/baseline.sql"))?;
             conn.execute(
@@ -306,7 +311,7 @@ mod tests {
 
     #[tokio::test]
     async fn restore_revokes_archived_cleanup_and_pre_restore_journals() -> anyhow::Result<()> {
-        for version in [5, db::CURRENT_SCHEMA_VERSION] {
+        for version in [4, 5, 6, db::CURRENT_SCHEMA_VERSION] {
             let dir = tempfile::tempdir()?;
             let paths = RuntimePaths::from_data_dir(dir.path().join("data"));
             paths.ensure()?;

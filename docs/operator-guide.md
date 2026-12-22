@@ -89,6 +89,12 @@ Replace `USERNAME` with the administrator's username. On Windows, use `.\rustpos
 
 For someone else's ordinary account, the **Users** page can require a password change or revoke their active sessions. See [account controls](account-reference.md#admin-forced-password-reset-31) for what those actions allow and restrict.
 
+### Users who forget their password
+
+Users can set up an optional [recovery phrase](account-and-instance-features.md#recover-a-forgotten-password) and reset their own password with it. A required password change does not help someone who forgot their password, because it asks for the current one. Without the phrase, there is no self-service recovery, and RustPost has no command to reset an ordinary user's password. You cannot look up a phrase or create one for someone else. Never ask a user to send you theirs.
+
+The administrator commands above are separate. They neither need nor change a recovery phrase.
+
 ### Password input for automation
 
 Version 1.1.0 supports `create-admin USERNAME --password-stdin` and `reset-admin-password USERNAME --password-stdin`. They read one UTF-8 line, up to 4096 bytes, from redirected input. Supply it from a protected file or secret-management tool; avoid literal passwords in commands or shell history. Legacy positional passwords still work but can appear in process listings.
@@ -130,6 +136,8 @@ Restoring replaces site data with the archive's contents. First preserve a separ
    ```
 
 3. If restore and validation succeed, start it again with the usual `serve` command. Verify accounts, posts, and media in the browser.
+
+A restore also brings back the passwords and recovery phrases from the time of the backup. A phrase used or replaced since then works again, so ask affected users to replace theirs.
 
 Replace the archive path with your file. On Windows, use `.\rustpost-cli.exe` and a quoted Windows path if needed. Use the [Docker restore procedure](docker.md#backing-up-and-restoring) for a container.
 

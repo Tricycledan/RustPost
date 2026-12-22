@@ -35,6 +35,7 @@ RustPost uses SQLite and server-rendered HTML, CSS, and JavaScript. There is no 
 | Database and migrations | `src/db/` |
 | Posts, follows, and notifications | `src/social/` |
 | Accounts and portability | `src/account.rs`, `src/portability/` |
+| Account recovery phrases | `src/recovery.rs`, `src/server/recovery_routes.rs`, `src/render/recovery.rs` |
 | Media | `src/media/`, `src/ffmpeg.rs` |
 | Backups | `src/backup/` |
 | Tor and release discovery | `src/tor.rs`, `src/updates.rs` |

@@ -73,9 +73,43 @@ An account export is **not a full-site backup**. Administrators should use [Back
 
 Change your password in **Settings** using your current password and a new one. An administrator can require you to change it at your next authenticated visit, or sign all of your sessions out. A forced logout does not itself prevent you from logging in again.
 
+If you might forget your password, [set up a recovery phrase](#recover-a-forgotten-password) while you can still log in.
+
 To delete your account, use the deletion flow in Settings and confirm your password. By default, you have **30 days to cancel**. The page shows the deadline; the owner can configure another grace period, including immediate deletion.
 
-While deletion is pending, you can log in, read, export your data, change your password, log out, or cancel deletion. Publishing and social actions are restricted. After final deletion, the account's content and relationships are removed; shared media still referenced by another account is retained. Old usernames can be registered again, with a notice identifying the new holder as a different account. See [Deletion rules](account-reference.md#account-deletion-grace-period-33).
+While deletion is pending, you can log in, read, export your data, change your password, reset a forgotten password, log out, or cancel deletion. Resetting a password does not cancel the deletion. Publishing and social actions are restricted. After final deletion, the account's content and relationships are removed; shared media still referenced by another account is retained. Old usernames can be registered again, with a notice identifying the new holder as a different account. See [Deletion rules](account-reference.md#account-deletion-grace-period-33).
+
+## Recover a forgotten password
+
+RustPost does not ask for an email address or phone number, so it cannot send you a reset link. Instead, you can create a **recovery phrase**: 12 random words that let you choose a new password. It is optional and off until you turn it on.
+
+> **There is no fallback.** If you lose both your password and your phrase, you cannot recover the account yourself. A phrase cannot be shown again, and one cannot be created without your current password.
+
+### Set up a phrase
+
+1. Open **Settings → Recovery phrase**. New accounts are also offered this after signup and can skip it.
+2. Enter your current password and create the phrase. Your password does not change.
+3. Save the phrase before you leave the page. It is shown only once.
+
+Write the words down in order, keep them in a password manager, or use **Download recovery phrase (.txt)**. The file is plain text, so anyone who opens it can read the phrase. Keep it somewhere private and do not share it. The download button needs JavaScript; without it, copy the words from the page.
+
+Anyone with your username and phrase can take over your account, so treat the phrase like a password. It is not a cryptocurrency wallet seed. Never enter a wallet seed into RustPost.
+
+### Use it to choose a new password
+
+1. On the login page, choose **Forgot your password?**
+2. Enter your username, then paste the phrase or choose the `.txt` file you saved. Your browser reads the file and fills in the text box; the file itself is not uploaded. Without JavaScript, type or paste the words.
+3. Enter the new password twice.
+
+You are then signed out everywhere and log in with the new password. The phrase works once, so create a replacement in Settings. You cannot log in with a phrase.
+
+If the reset is refused, the page does not say whether the username or the phrase was wrong. Repeated attempts are limited for 15 minutes.
+
+### Replace it or turn it off
+
+Both are in **Settings → Recovery phrase** and need your current password. The old phrase stops working immediately. Changing your password in Settings leaves the phrase working, and the confirmation reminds you of that. Replace the phrase as well if someone may have seen it, or turn it off if you did not create it.
+
+See the [recovery phrase rules](account-reference.md#recovery-phrases-81) for the details.
 
 ## Community announcements and maintenance
 

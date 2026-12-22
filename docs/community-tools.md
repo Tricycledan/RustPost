@@ -68,7 +68,7 @@ After expiry, cleanup runs in the background. Operator downtime can delay physic
 
 Back up the complete site before upgrading. Startup migrates supported older databases to the current format in one transaction, preserving existing posts and media. RustPost v1.0.0 and v1.1.0 share a database format, so migration messages name both releases. Supported pre-release databases use a legacy label. Existing settings receive safe defaults for new fields.
 
-The internal migration ledger uses schema 4 for the shared v1.0.0/v1.1.0 format and schema 5 for the original v1.2.0 release. Schema 6 adds a queue for [committed media cleanup](runtime-data.md#media-deletion-records-and-rollback). Downgrading requires the matching older binary and a pre-upgrade full-site backup. Backup format **1** and account archive format **1** are unchanged.
+The internal migration ledger uses schema 4 for the shared v1.0.0/v1.1.0 format and schema 5 for the original v1.2.0 release. Schema 6 adds a queue for [committed media cleanup](runtime-data.md#media-deletion-records-and-rollback). Schema 7, the current version, adds verifiers for optional [account recovery phrases](account-reference.md#recovery-phrases-81); no account is enrolled by the upgrade. Downgrading requires the matching older binary and a pre-upgrade full-site backup. Backup format **1** and account archive format **1** are unchanged.
 
 Full-site backups include drafts, schedules, polls/votes, media work, and recovery state. Account export/import remains a selected-content format: it does **not** transfer drafts, schedules, poll definitions/votes, or deletion recovery. Exported poll post text/media can transfer without its poll. Use a full-site backup to preserve these features.
 

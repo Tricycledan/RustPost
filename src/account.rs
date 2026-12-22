@@ -351,6 +351,7 @@ fn scrub_account_rows_in_tx(
             )?;
     let media_ids = account_media_in_tx(tx, user_id)?;
     tx.execute("DELETE FROM sessions WHERE user_id = ?", [user_id])?;
+    tx.execute("DELETE FROM recovery_phrases WHERE user_id = ?", [user_id])?;
     tx.execute("DELETE FROM muted_words WHERE user_id = ?", [user_id])?;
     tx.execute(
         "DELETE FROM rate_limit_events WHERE actor = ?",

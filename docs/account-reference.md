@@ -8,7 +8,7 @@ Account state is stored in SQLite and persists across restarts. Account archives
 
 ## Feature origins
 
-The behavior below originated in issues [#26](https://github.com/csd113/RustPost/issues/26) (follow approval), [#27](https://github.com/csd113/RustPost/issues/27) (announcements), [#28](https://github.com/csd113/RustPost/issues/28) (maintenance), [#29](https://github.com/csd113/RustPost/issues/29) (account archives), [#31](https://github.com/csd113/RustPost/issues/31) (password reset), [#32](https://github.com/csd113/RustPost/issues/32) (logout), [#33](https://github.com/csd113/RustPost/issues/33) (deletion), and [#34](https://github.com/csd113/RustPost/issues/34) (username history).
+The behavior below originated in issues [#26](https://github.com/csd113/RustPost/issues/26) (follow approval), [#27](https://github.com/csd113/RustPost/issues/27) (announcements), [#28](https://github.com/csd113/RustPost/issues/28) (maintenance), [#29](https://github.com/csd113/RustPost/issues/29) (account archives), [#31](https://github.com/csd113/RustPost/issues/31) (password reset), [#32](https://github.com/csd113/RustPost/issues/32) (logout), [#33](https://github.com/csd113/RustPost/issues/33) (deletion), [#34](https://github.com/csd113/RustPost/issues/34) (username history), and [#81](https://github.com/csd113/RustPost/issues/81) (recovery phrases).
 
 ## Protected accounts (#26)
 
@@ -117,7 +117,7 @@ bytes; unrecognized or mismatched media content is rejected.
 
 ### Never included
 
-Password hashes, sessions, CSRF tokens, delete-intent tokens, other secrets,
+Password hashes, recovery phrases and their verifiers, sessions, CSRF tokens, delete-intent tokens, other secrets,
 administrator flags, suspension/deletion state, forced password-reset state,
 instance configuration, other accounts' posts/media, notifications, likes,
 bookmarks, reposts, and account-import records for the exported account.
@@ -191,7 +191,9 @@ RustPost is non-federated and does not invent remote accounts.
 - After that, every authenticated request (including existing sessions) is
   redirected to `/settings/password?required=1` until the password changes.
   The only reachable flows are the password change, logout, account deletion,
-  and account export, plus static assets. If the account state cannot be read,
+  account export, and the [recovery phrase reset](#recovery-phrases-81), plus
+  static assets. A phrase reset does not lift the requirement. If the account
+  state cannot be read,
   the request fails closed instead of continuing.
 - The password page renders only the password form and a logout button while
   the restriction is active.
@@ -228,8 +230,9 @@ RustPost is non-federated and does not invent remote accounts.
   button on the settings page, plus a site-wide banner while the deletion is
   pending.
 - Access policy while a deletion is pending: the account can still log in,
-  read, export its archive, change its password, log out, and cancel the
-  deletion. Publishing (posts, replies, quotes, reposts), imports, profile
+  read, export its archive, change its password, reset it with a recovery
+  phrase, log out, and cancel the deletion. Creating, replacing or turning off a
+  phrase is refused, and a reset does not cancel the deletion. Publishing (posts, replies, quotes, reposts), imports, profile
   edits, and social actions are refused with a clear message until the
   deletion is cancelled.
 - Permanent removal uses persisted timestamps and runs from the periodic
@@ -239,7 +242,7 @@ RustPost is non-federated and does not invent remote accounts.
   wins safely.
 - Finalization runs the same scrubbing logic as password-confirmed deletion:
   posts, reposts, likes, bookmarks, follows, blocks, mutes, follow requests,
-  notifications, reports, sessions, rate-limit rows, uploaded media owned by
+  notifications, reports, sessions, recovery phrases, rate-limit rows, uploaded media owned by
   the account, and shared media references are handled exactly as before.
   Media still referenced by other accounts is preserved.
 - Username reservations are released on permanent deletion: `username_history`
@@ -284,3 +287,45 @@ RustPost is non-federated and does not invent remote accounts.
   "released handle" page while the handle is unclaimed, and a profile that
   claims a released handle is explicitly marked as a different account, so an
   old link can never appear to be the deleted account.
+
+## Recovery phrases (#81)
+
+- Optional and off by default. A signed-in user creates, replaces or turns off a
+  phrase under `/settings/recovery-phrase`. Each action needs the current
+  password and a CSRF token, and leaves the password unchanged.
+- A phrase is 12 words drawn independently from the 2048-word BIP-39 English
+  list using the operating system's random generator (132 bits). It has no
+  wallet checksum and is not derived from the account or its password.
+- The database stores the user id, an issue id, the creation time and an Argon2id
+  verifier with its own salt, in `recovery_phrases`. The phrase itself appears
+  only in the response that creates it. No route returns it later. The browser
+  builds `recovery-phrase.txt` from the words on the page.
+- The forms that create, replace or turn off a phrase apply only to the phrase that
+  was current when they were opened. A repeated or outdated submission gets HTTP
+  409 and changes nothing, so an old tab cannot replace or turn off a newer phrase.
+- `/reset-password` takes the username, phrase, new password and confirmation.
+  Letter case, extra spaces, line breaks and a byte order mark are ignored.
+  Input over 1024 bytes, any other number of words, and words outside the list
+  are rejected. File attachments are not accepted: the page reads a chosen file
+  in the browser, applies the same checks, and leaves the text box alone if the
+  file is unusable.
+- A correct phrase is consumed, the password replaced, and every session revoked
+  in one transaction. Of several simultaneous submissions, at most one succeeds.
+  The user then logs in normally. A phrase is never accepted at login.
+- The same message, status and Argon2 work are used for a wrong phrase and for an
+  account that is unknown, deleted, suspended, not enrolled, or already reset.
+  Text that is not a 12-word phrase gets a separate message before any account is
+  looked up.
+- `failed_login_attempts_per_15m` also limits resets, with a separate count.
+  Every reset that gets as far as checking the phrase counts, including a
+  successful one. Counts are kept in memory by client IP address, or by a hash of
+  the submitted username for onion visitors.
+- Suspended accounts cannot reset a password; the phrase works again if the
+  suspension ends. A reset does not lift an administrator's required password
+  change or cancel a pending deletion.
+- Changing the password in Settings, or with the operator's
+  `reset-admin-password` commands, leaves the phrase valid. The confirmation in
+  Settings says so when a phrase is on.
+- Personal exports never contain the phrase or its verifier. Full-site backups
+  contain verifiers. Restoring one brings back the passwords and phrases that
+  were valid when it was made, including phrases since used or replaced.

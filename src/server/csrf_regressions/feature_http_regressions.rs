@@ -9,6 +9,7 @@ mod composer_errors;
 mod media_names;
 mod post_settings;
 mod rate_limits;
+mod recovery;
 
 fn png() -> anyhow::Result<Vec<u8>> {
     Ok(base64::engine::general_purpose::STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO/aY9sAAAAASUVORK5CYII=")?)
@@ -145,10 +146,16 @@ async fn export_cleans_up_after_download_or_cancelled_worker_handoff() -> anyhow
         .send(())
         .map_err(|()| anyhow::anyhow!("export worker stopped"))?;
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        while archive.try_exists()? {
+        loop {
+            match archive.try_exists() {
+                Ok(false) => return Ok(()),
+                Ok(true) => {}
+                // Windows denies access to a file whose deletion is under way.
+                Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {}
+                Err(error) => return Err(error),
+            }
             tokio::task::yield_now().await;
         }
-        Ok::<_, std::io::Error>(())
     })
     .await??;
     assert_eq!(fixture.files()?, initial);

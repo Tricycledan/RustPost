@@ -154,6 +154,74 @@ document.addEventListener("click", (event) => {
   button.setAttribute("aria-label", show ? "Hide password" : "Show password");
 });
 
+// The download is made from the phrase already on the page, so the server keeps
+// no copy. A blob URL also keeps the phrase out of the download history.
+document.querySelectorAll("[data-recovery-download]").forEach((control) => {
+  const phrase = document.getElementById("recovery-phrase");
+  control.hidden = false;
+  control.querySelector("button").addEventListener("click", () => {
+    const file = new Blob([phrase.textContent], { type: "text/plain;charset=utf-8" });
+    const link = document.createElement("a");
+    link.href = URL.createObjectURL(file);
+    link.download = "recovery-phrase.txt";
+    link.click();
+    window.setTimeout(() => URL.revokeObjectURL(link.href), 10000);
+  });
+});
+
+// Matches Phrase::parse on the server, so a file gives the same result as pasting
+// its text: Unicode white space, ASCII capitals and the size the form would send.
+// TextDecoder drops one leading byte order mark. Returns null for anything else.
+const recoveryPhraseMaxBytes = 1024;
+function readRecoveryPhrase(bytes, words) {
+  let text;
+  try {
+    text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch (_err) {
+    return null;
+  }
+  const submitted = text.replace(/\r\n?|\n/g, "\r\n");
+  if (new TextEncoder().encode(submitted).length > recoveryPhraseMaxBytes) {
+    return null;
+  }
+  const phrase = text
+    .split(/\p{White_Space}+/u)
+    .filter(Boolean)
+    .map((word) => word.replace(/[A-Z]/g, (letter) => letter.toLowerCase()));
+  return phrase.length === 12 && phrase.every((word) => words.has(word)) ? phrase.join(" ") : null;
+}
+
+document.querySelectorAll("[data-recovery-file]").forEach((control) => {
+  const input = control.querySelector("input[type=file]");
+  const status = control.querySelector("[data-recovery-file-status]");
+  const target = document.getElementById("recovery_phrase");
+  const words = new Set(control.querySelector("template").content.textContent.trim().split(/\s+/));
+  control.hidden = false;
+  input.addEventListener("change", async () => {
+    const file = input.files[0];
+    if (!file) {
+      return;
+    }
+    // Two unsuitable files in a row must both be announced.
+    status.textContent = "";
+    let phrase = null;
+    try {
+      // Three more bytes leave room for a byte order mark.
+      phrase = file.size <= recoveryPhraseMaxBytes + 3 ? readRecoveryPhrase(await file.arrayBuffer(), words) : null;
+    } catch (_err) {
+      // An unreadable file gets the same message as an unsuitable one.
+    }
+    // Clear the picker so the same file can be chosen again after a correction.
+    input.value = "";
+    if (phrase === null) {
+      status.textContent = "That file doesn't contain a 12-word RustPost recovery phrase. The box above has not changed.";
+      return;
+    }
+    target.value = phrase;
+    status.textContent = "Recovery phrase loaded into the box above.";
+  });
+});
+
 const mobileNavMore = document.querySelector(".mobile-nav-more");
 if (mobileNavMore) {
   document.addEventListener("click", (event) => {

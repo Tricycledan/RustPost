@@ -106,6 +106,7 @@ With all five ZIPs downloaded, `sha256sum -c SHA256SUMS.txt` (Linux) or `shasum 
 | Wrong architecture or missing system library | Recheck the download's operating system and processor. Linux releases use GNU/Linux targets; a minimal or older distribution may need a compatible runtime. Docker is an alternative. |
 | My site looks empty after restarting | Check the `--data-dir` path and current folder. A different path opens a different site. Stop and restart using the original folder. |
 | I forgot the administrator password | Use the [password reset command](operator-guide.md#administrator-accounts) against the original data directory. |
+| I forgot my own account's password | Use **Forgot your password?** on the login page with your [recovery phrase](account-and-instance-features.md#recover-a-forgotten-password). Without a phrase set up beforehand, there is no self-service recovery. |
 | Settings changed but the site did not | Most settings need a restart. Follow the [configuration guide](operator-guide.md#configuration). |
 | Uploads fail or videos do not play | Check upload limits and **Admin → Health / Media jobs**. The original format may not be playable in every browser. |
 

@@ -62,9 +62,13 @@ pub(super) const V5_ADDITIONS: &[&str] = &[
 pub(super) const RELEASE_V6_SCHEMA: &str = include_str!("schema/release-v6.sql");
 pub(super) const V6_ADDITIONS: &[&str] = &["pending_media_cleanup"];
 
+pub(super) const RELEASE_V7_SCHEMA: &str = include_str!("schema/release-v7.sql");
+pub(super) const V7_ADDITIONS: &[&str] = &["recovery_phrases"];
+
 pub(super) const BASELINE_SCHEMA: &str = include_str!("schema/baseline.sql");
 
 pub(super) const REQUIRED_TABLES: &[&str] = &[
+    "recovery_phrases",
     "pending_media_cleanup",
     "drafts",
     "draft_media",
@@ -316,6 +320,38 @@ pub(super) const REQUIRED_TRIGGERS: &[RequiredTrigger] = &[
 ];
 
 pub(super) const REQUIRED_COLUMNS: &[RequiredColumn] = &[
+    RequiredColumn {
+        table: "recovery_phrases",
+        name: "user_id",
+        type_name: "INTEGER",
+        not_null: false,
+        default_value: None,
+        primary_key_position: 1,
+    },
+    RequiredColumn {
+        table: "recovery_phrases",
+        name: "issue_id",
+        type_name: "TEXT",
+        not_null: true,
+        default_value: None,
+        primary_key_position: 0,
+    },
+    RequiredColumn {
+        table: "recovery_phrases",
+        name: "verifier",
+        type_name: "TEXT",
+        not_null: true,
+        default_value: None,
+        primary_key_position: 0,
+    },
+    RequiredColumn {
+        table: "recovery_phrases",
+        name: "created_at",
+        type_name: "TEXT",
+        not_null: true,
+        default_value: Some("CURRENT_TIMESTAMP"),
+        primary_key_position: 0,
+    },
     RequiredColumn {
         table: "pending_media_cleanup",
         name: "path",
