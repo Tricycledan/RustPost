@@ -146,10 +146,16 @@ async fn export_cleans_up_after_download_or_cancelled_worker_handoff() -> anyhow
         .send(())
         .map_err(|()| anyhow::anyhow!("export worker stopped"))?;
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        while archive.try_exists()? {
+        loop {
+            match archive.try_exists() {
+                Ok(false) => return Ok(()),
+                Ok(true) => {}
+                // Windows denies access to a file whose deletion is under way.
+                Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {}
+                Err(error) => return Err(error),
+            }
             tokio::task::yield_now().await;
         }
-        Ok::<_, std::io::Error>(())
     })
     .await??;
     assert_eq!(fixture.files()?, initial);
