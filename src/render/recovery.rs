@@ -12,9 +12,11 @@ const WALLET_WARNING: &str = "Never enter a cryptocurrency wallet seed here. Rus
 /// knew the old password could have created a phrase the owner never saw.
 pub const RECOVERY_STILL_ON: &str = r#"<section class="notice info" role="status" data-testid="recovery-still-on"><p>Your recovery phrase still works. Replace it if someone else may have seen it, or turn it off if you didn't create it.</p><p><a href="/settings/recovery-phrase">Replace or turn off your recovery phrase</a></p></section>"#;
 
+/// Not `required`, because accounts may have an empty password while the
+/// configured minimum length is zero. The server always checks the password.
 fn current_password_field(id: &str) -> String {
     format!(
-        r#"<label for="{id}">Current password</label><div class="password-control"><input id="{id}" name="current_password" type="password" autocomplete="current-password" required><button type="button" class="password-toggle" data-password-toggle="{id}" aria-label="Show password">Show</button></div>"#
+        r#"<label for="{id}">Current password</label><div class="password-control"><input id="{id}" name="current_password" type="password" autocomplete="current-password"><button type="button" class="password-toggle" data-password-toggle="{id}" aria-label="Show password">Show</button></div>"#
     )
 }
 
@@ -66,9 +68,10 @@ pub fn recovery_setup_page(
         },
         |enrollment| {
             format!(
-                r#"<p data-testid="recovery-status">Recovery is on. Your phrase was created {} UTC.</p><h2>Replace your phrase</h2><p>The phrase you have now stops working as soon as the new one is created.</p>{}<h2>Turn off recovery</h2><p>Your phrase stops working. You can create another at any time.</p><form method="post" action="/settings/recovery-phrase/disable" class="settings-password-form"><input type="hidden" name="csrf" value="{csrf}">{}<div class="settings-form-actions"><button class="danger" type="submit">Turn off recovery</button></div></form>"#,
+                r#"<p data-testid="recovery-status">Recovery is on. Your phrase was created {} UTC.</p><h2>Replace your phrase</h2><p>The phrase you have now stops working as soon as the new one is created.</p>{}<h2>Turn off recovery</h2><p>Your phrase stops working. You can create another at any time.</p><form method="post" action="/settings/recovery-phrase/disable" class="settings-password-form"><input type="hidden" name="csrf" value="{csrf}"><input type="hidden" name="issue_id" value="{}">{}<div class="settings-form-actions"><button class="danger" type="submit">Turn off recovery</button></div></form>"#,
                 text(&enrollment.created_at),
                 issue_form(&enrollment.issue_id, "Create replacement phrase"),
+                attr(&enrollment.issue_id),
                 current_password_field("disable_recovery_password"),
             )
         },

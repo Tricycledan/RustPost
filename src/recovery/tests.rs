@@ -42,6 +42,8 @@ fn issued_phrases_are_distinct_and_draw_from_the_whole_list() -> anyhow::Result<
     Ok(())
 }
 
+/// The browser applies these same rules to a chosen file. Keep `readRecoveryPhrase`
+/// in `assets/client.js` in step with any change here.
 #[test]
 fn input_tolerates_whitespace_and_rejects_everything_else() {
     let phrase = "abandon ability able about above absent absorb abstract absurd abuse access zoo";
@@ -52,6 +54,14 @@ fn input_tolerates_whitespace_and_rejects_everything_else() {
         format!("  \t{}  ", phrase.replace(' ', "\r\n")),
         phrase.replace(' ', "   "),
         phrase.to_uppercase(),
+        phrase.replace(' ', "\r"),
+        // Unicode white space, which JavaScript's \s defines differently.
+        phrase.replace(' ', "\u{85}"),
+        phrase.replace(' ', "\u{a0}\u{2003}"),
+        format!(
+            "\u{feff}{phrase}{}",
+            " ".repeat(MAX_INPUT_BYTES - phrase.len())
+        ),
     ] {
         assert_eq!(
             Phrase::parse(&accepted).map(|phrase| phrase.0).as_deref(),
@@ -67,6 +77,12 @@ fn input_tolerates_whitespace_and_rejects_everything_else() {
         phrase.replace("zoo", "zzz"),
         phrase.replace(' ', ","),
         phrase.replace("zoo", "zoo\0"),
+        // Only one leading byte order mark is ignored.
+        format!("\u{feff}\u{feff}{phrase}"),
+        phrase.replace(' ', "\u{feff}"),
+        // The Kelvin sign is a capital k in Unicode, but not in ASCII.
+        phrase.replace("zoo", "\u{212a}ey"),
+        format!("{phrase}{}", " ".repeat(MAX_INPUT_BYTES + 1 - phrase.len())),
         format!("{phrase}{}", " ".repeat(MAX_INPUT_BYTES)),
     ] {
         assert!(Phrase::parse(&rejected).is_none(), "{rejected:?}");

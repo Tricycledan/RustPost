@@ -169,7 +169,10 @@ document.querySelectorAll("[data-recovery-download]").forEach((control) => {
   });
 });
 
-// Applies the same rules as the server. Returns null for anything else.
+// Matches Phrase::parse on the server, so a file gives the same result as pasting
+// its text: Unicode white space, ASCII capitals and the size the form would send.
+// TextDecoder drops one leading byte order mark. Returns null for anything else.
+const recoveryPhraseMaxBytes = 1024;
 function readRecoveryPhrase(bytes, words) {
   let text;
   try {
@@ -177,7 +180,14 @@ function readRecoveryPhrase(bytes, words) {
   } catch (_err) {
     return null;
   }
-  const phrase = text.trim().split(/\s+/).map((word) => word.toLowerCase());
+  const submitted = text.replace(/\r\n?|\n/g, "\r\n");
+  if (new TextEncoder().encode(submitted).length > recoveryPhraseMaxBytes) {
+    return null;
+  }
+  const phrase = text
+    .split(/\p{White_Space}+/u)
+    .filter(Boolean)
+    .map((word) => word.replace(/[A-Z]/g, (letter) => letter.toLowerCase()));
   return phrase.length === 12 && phrase.every((word) => words.has(word)) ? phrase.join(" ") : null;
 }
 
@@ -196,7 +206,8 @@ document.querySelectorAll("[data-recovery-file]").forEach((control) => {
     status.textContent = "";
     let phrase = null;
     try {
-      phrase = file.size <= 1024 ? readRecoveryPhrase(await file.arrayBuffer(), words) : null;
+      // Three more bytes leave room for a byte order mark.
+      phrase = file.size <= recoveryPhraseMaxBytes + 3 ? readRecoveryPhrase(await file.arrayBuffer(), words) : null;
     } catch (_err) {
       // An unreadable file gets the same message as an unsuitable one.
     }

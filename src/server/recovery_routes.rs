@@ -3,11 +3,12 @@
 use super::auth_routes::credential_actor;
 use super::settings::SettingsSave;
 use super::*;
-use crate::recovery::{self, Issue, Phrase};
+use crate::recovery::{self, Disable, Issue, Phrase};
 
 /// One answer for every account state, so it cannot reveal who has an account,
 /// who enrolled, or which part of the submission was wrong.
 const REFUSED: &str = "That username and recovery phrase can't be used to reset a password. Check both and try again. A phrase stops working once it has been used, replaced or turned off.";
+const WRONG_PASSWORD: &str = "Password is incorrect. Your recovery settings have not changed.";
 /// Decided from the text alone, before any account is looked up.
 const MALFORMED: &str = "Enter the 12 words of your recovery phrase in order, separated by spaces. One or more words are missing, extra or misspelled.";
 
@@ -29,6 +30,7 @@ struct IssueForm {
 struct DisableForm {
     csrf: String,
     current_password: String,
+    issue_id: String,
 }
 
 #[derive(Deserialize)]
@@ -93,10 +95,7 @@ async fn issue(
             );
             return Ok(Html(page).into_response());
         }
-        Issue::WrongPassword => (
-            StatusCode::UNAUTHORIZED,
-            "Password is incorrect. Your recovery settings have not changed.",
-        ),
+        Issue::WrongPassword => (StatusCode::UNAUTHORIZED, WRONG_PASSWORD),
         Issue::Stale => (
             StatusCode::CONFLICT,
             "Your recovery settings changed after this form was opened, so no new phrase was created. If you did not save the latest phrase, create a replacement below.",
@@ -112,17 +111,22 @@ async fn disable(
 ) -> AppResult<Response> {
     let user = require_active_user(&state, &headers).await?;
     validate_csrf(&state.pool, &headers, &form.csrf).await?;
-    if recovery::disable(&state.pool, user.id, &form.current_password).await? {
-        return Ok(SettingsSave::RecoveryDisabled.redirect());
-    }
-    setup_response(
-        &state,
-        &user,
-        &headers,
-        StatusCode::UNAUTHORIZED,
-        Some("Password is incorrect. Your recovery settings have not changed."),
+    let (status, error) = match recovery::disable(
+        &state.pool,
+        user.id,
+        &form.current_password,
+        &form.issue_id,
     )
-    .await
+    .await?
+    {
+        Disable::Disabled => return Ok(SettingsSave::RecoveryDisabled.redirect()),
+        Disable::WrongPassword => (StatusCode::UNAUTHORIZED, WRONG_PASSWORD),
+        Disable::Stale => (
+            StatusCode::CONFLICT,
+            "Your recovery settings changed after this form was opened, so nothing was turned off. The current settings are shown below.",
+        ),
+    };
+    setup_response(&state, &user, &headers, status, Some(error)).await
 }
 
 async fn reset_form(State(state): State<Arc<AppState>>) -> AppResult<Response> {

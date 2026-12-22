@@ -53,6 +53,24 @@ impl Fixture {
         self.form("/settings/recovery-phrase", &fields, "").await
     }
 
+    /// Reads the enrollment that the setup page's forms currently act on.
+    async fn shown_issue_id(&self) -> anyhow::Result<String> {
+        let (_, page) = self
+            .request("GET", "/settings/recovery-phrase", &[], "")
+            .await?;
+        hidden_value(&page, "replaces")
+    }
+
+    async fn disable_form(&self, password: &str, issue_id: &str) -> anyhow::Result<(u16, String)> {
+        let fields = encode(&[
+            ("csrf", &self.session.csrf_token),
+            ("current_password", password),
+            ("issue_id", issue_id),
+        ]);
+        self.form("/settings/recovery-phrase/disable", &fields, "")
+            .await
+    }
+
     async fn enroll(&self, password: &str) -> anyhow::Result<String> {
         let (status, page) = self.submit_issue(password).await?;
         assert_eq!(status, 200);
@@ -134,6 +152,7 @@ async fn opt_in_rotation_and_disable_need_the_password_and_invalidate_old_phrase
                 ("csrf", csrf),
                 ("current_password", PASSWORD),
                 ("replaces", ""),
+                ("issue_id", ""),
             ]);
             assert_eq!(f.form(path, &fields, "").await?.0, 403);
         }
@@ -158,14 +177,8 @@ async fn opt_in_rotation_and_disable_need_the_password_and_invalidate_old_phrase
     assert_eq!(f.reset("csrfuser", &first, NEW_PASSWORD).await?.0, 401);
 
     for (password, status, remaining) in [("not-the-password", 401, 1), (PASSWORD, 303, 0)] {
-        let fields = encode(&[
-            ("csrf", &f.session.csrf_token),
-            ("current_password", password),
-        ]);
-        let (code, _) = f
-            .form("/settings/recovery-phrase/disable", &fields, "")
-            .await?;
-        assert_eq!(code, status);
+        let shown = f.shown_issue_id().await?;
+        assert_eq!(f.disable_form(password, &shown).await?.0, status);
         assert_eq!(f.count("recovery_phrases").await?, remaining);
     }
     assert_eq!(f.reset("csrfuser", &second, NEW_PASSWORD).await?.0, 401);
@@ -193,6 +206,82 @@ async fn a_repeated_setup_submission_cannot_silently_replace_the_shown_phrase() 
     assert_eq!(f.issue_form(PASSWORD, "").await?.0, 409);
     let phrase = shown_phrase(&shown.1)?;
     assert_eq!(f.reset("csrfuser", &phrase, NEW_PASSWORD).await?.0, 303);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_old_tab_cannot_turn_off_a_newer_phrase() -> anyhow::Result<()> {
+    let f = Fixture::with_settings(open_settings()).await?;
+    let first = f.enroll(PASSWORD).await?;
+    let old_tab = f.shown_issue_id().await?;
+    // Another tab replaces the phrase while the first one stays open.
+    let second = f.enroll(PASSWORD).await?;
+    assert_ne!(first, second);
+    let (status, response) = f.disable_form(PASSWORD, &old_tab).await?;
+    assert_eq!(status, 409);
+    assert!(response.contains("nothing was turned off"));
+    assert_eq!(f.count("recovery_phrases").await?, 1);
+
+    // The page that came back is current, so its form works.
+    let fresh = response
+        .split_once(r#"action="/settings/recovery-phrase/disable""#)
+        .map(|(_, form)| form.to_owned())
+        .context("no disable form")?;
+    let fresh = hidden_value(&fresh, "issue_id")?;
+    assert_eq!(f.disable_form(PASSWORD, &fresh).await?.0, 303);
+    assert_eq!(f.count("recovery_phrases").await?, 0);
+    assert_eq!(f.reset("csrfuser", &second, NEW_PASSWORD).await?.0, 401);
+
+    // A phrase that survived an old tab's request still resets the password.
+    let third = f.enroll(PASSWORD).await?;
+    assert_eq!(f.disable_form(PASSWORD, &old_tab).await?.0, 409);
+    assert_eq!(f.disable_form(PASSWORD, "").await?.0, 409);
+    assert_eq!(f.reset("csrfuser", &third, NEW_PASSWORD).await?.0, 303);
+    Ok(())
+}
+
+#[tokio::test]
+async fn recovery_works_for_an_empty_password_when_the_minimum_is_zero() -> anyhow::Result<()> {
+    let mut settings = open_settings();
+    settings.accounts.min_password_length = 0;
+    let f = Fixture::with_settings(settings).await?;
+    auth::change_password(
+        &f.state.pool,
+        &f.state.settings,
+        f.user_id,
+        PASSWORD,
+        "",
+        "",
+        Some(&f.session.token),
+    )
+    .await?;
+    // A browser must be willing to submit the field empty.
+    let can_be_empty = async |field: &str| {
+        let (_, page) = f
+            .request("GET", "/settings/recovery-phrase", &[], "")
+            .await?;
+        let input = page
+            .split_once(&format!(r#"<input id="{field}""#))
+            .and_then(|(_, rest)| rest.split_once('>'))
+            .context("missing password field")?
+            .0;
+        anyhow::Ok(!input.contains("required") && !input.contains("minlength"))
+    };
+    assert!(can_be_empty("recovery_password").await?);
+    assert_eq!(f.submit_issue(PASSWORD).await?.0, 401);
+    let phrase = f.enroll("").await?;
+
+    assert!(can_be_empty("disable_recovery_password").await?);
+    let shown = f.shown_issue_id().await?;
+    assert_eq!(f.disable_form(PASSWORD, &shown).await?.0, 401);
+    assert_eq!(f.count("recovery_phrases").await?, 1);
+    assert_eq!(f.disable_form("", &shown).await?.0, 303);
+    assert_eq!(f.reset("csrfuser", &phrase, "").await?.0, 401);
+
+    // The reset itself can also choose an empty password under this setting.
+    let phrase = f.enroll("").await?;
+    assert_eq!(f.reset("csrfuser", &phrase, "").await?.0, 303);
+    assert_eq!(f.login_status("csrfuser", "").await?, 303);
     Ok(())
 }
 
@@ -437,8 +526,9 @@ async fn every_refusal_waits_for_an_argon2_check() -> anyhow::Result<()> {
             .is_err()
     );
     drop(slots);
-    let (a, b, c, d) = requests.await;
-    assert_eq!([a?.0, b?.0, c?.0, d?.0], [401; 4]);
+    for response in <[_; 4]>::from(requests.await) {
+        assert_eq!(response?.0, 401);
+    }
     Ok(())
 }
 
@@ -488,8 +578,8 @@ async fn attempts_are_limited_equally_and_only_in_memory() -> anyhow::Result<()>
     // Parallel guesses cannot outrun the count.
     let headers = from(21);
     let guess = || f.reset_from("csrfuser", WRONG, NEW_PASSWORD, &headers);
-    let (a, b, c, d) = tokio::try_join!(guess(), guess(), guess(), guess())?;
-    let mut statuses = [a.0, b.0, c.0, d.0];
+    let (first, second, third, fourth) = tokio::try_join!(guess(), guess(), guess(), guess())?;
+    let mut statuses = [first.0, second.0, third.0, fourth.0];
     statuses.sort_unstable();
     assert_eq!(statuses, [401, 401, 429, 429]);
 

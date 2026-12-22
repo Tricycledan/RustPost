@@ -300,9 +300,9 @@ RustPost is non-federated and does not invent remote accounts.
   verifier with its own salt, in `recovery_phrases`. The phrase itself appears
   only in the response that creates it. No route returns it later. The browser
   builds `recovery-phrase.txt` from the words on the page.
-- A setup form is valid only for the phrase that was current when it was opened.
-  A repeated or outdated submission gets HTTP 409 and creates nothing, so it
-  cannot invalidate a phrase that is already on screen.
+- The forms that create, replace or turn off a phrase apply only to the phrase that
+  was current when they were opened. A repeated or outdated submission gets HTTP
+  409 and changes nothing, so an old tab cannot replace or turn off a newer phrase.
 - `/reset-password` takes the username, phrase, new password and confirmation.
   Letter case, extra spaces, line breaks and a byte order mark are ignored.
   Input over 1024 bytes, any other number of words, and words outside the list

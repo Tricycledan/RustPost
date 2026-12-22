@@ -5,7 +5,7 @@
 //! database keeps an Argon2id verifier, and each phrase works at most once.
 
 use anyhow::Context as _;
-use rusqlite::{OptionalExtension as _, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension as _, TransactionBehavior, params};
 use std::sync::LazyLock;
 
 use crate::auth;
@@ -50,10 +50,10 @@ impl Phrase {
     /// Accepts surrounding or repeated whitespace, line breaks, capitals and
     /// the byte order mark some editors add. Everything else is malformed.
     pub(crate) fn parse(input: &str) -> Option<Self> {
+        let input = input.strip_prefix('\u{feff}').unwrap_or(input);
         if input.len() > MAX_INPUT_BYTES {
             return None;
         }
-        let input = input.strip_prefix('\u{feff}').unwrap_or(input);
         let words = input
             .split_whitespace()
             .map(str::to_ascii_lowercase)
@@ -107,6 +107,22 @@ pub(crate) enum Issue {
     Stale,
 }
 
+/// Whether a settings form still describes the account: the phrase it was
+/// rendered for is the current one, and so is the password it was confirmed with.
+fn form_is_current(
+    conn: &Connection,
+    user_id: i64,
+    issue_id: &str,
+    password_hash: &str,
+) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT COALESCE((SELECT issue_id FROM recovery_phrases WHERE user_id = ?1), '') = ?2
+            AND EXISTS(SELECT 1 FROM users WHERE id = ?1 AND password_hash = ?3 AND is_deleted = 0 AND is_suspended = 0)",
+        params![user_id, issue_id, password_hash],
+        |row| row.get(0),
+    )
+}
+
 /// Enables or replaces an account's phrase. `replaces` is the enrollment the
 /// form was rendered for, or empty when there was none. Without that check, two
 /// overlapping submissions could store one phrase and show the other.
@@ -127,20 +143,7 @@ pub(crate) async fn issue(
     let stored = pool
         .call(move |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let current: Option<String> = tx
-                .query_row(
-                    "SELECT issue_id FROM recovery_phrases WHERE user_id = ?",
-                    [user_id],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            // The password may have changed while this request was hashing.
-            let confirmed: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM users WHERE id = ? AND password_hash = ? AND is_deleted = 0 AND is_suspended = 0)",
-                params![user_id, password_hash],
-                |row| row.get(0),
-            )?;
-            if !confirmed || current.unwrap_or_default() != replaces {
+            if !form_is_current(&tx, user_id, &replaces, &password_hash)? {
                 return Ok(false);
             }
             tx.execute(
@@ -160,18 +163,34 @@ pub(crate) async fn issue(
     })
 }
 
-/// Turns recovery off. Returns `false` when the password is wrong.
+pub(crate) enum Disable {
+    Disabled,
+    WrongPassword,
+    /// The phrase or password changed after this form was opened.
+    Stale,
+}
+
+/// Turns off the phrase the form was rendered for. An older form must not turn
+/// off a phrase that was created since.
 pub(crate) async fn disable(
     pool: &SqlitePool,
     user_id: i64,
     current_password: &str,
-) -> anyhow::Result<bool> {
-    if !auth::verify_user_password(pool, user_id, current_password).await? {
-        return Ok(false);
-    }
+    issue_id: &str,
+) -> anyhow::Result<Disable> {
+    let Some(password_hash) = auth::verified_password_hash(pool, user_id, current_password).await?
+    else {
+        return Ok(Disable::WrongPassword);
+    };
+    let issue_id = issue_id.to_owned();
     pool.call(move |conn| {
-        conn.execute("DELETE FROM recovery_phrases WHERE user_id = ?", [user_id])?;
-        Ok(true)
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !form_is_current(&tx, user_id, &issue_id, &password_hash)? {
+            return Ok(Disable::Stale);
+        }
+        tx.execute("DELETE FROM recovery_phrases WHERE user_id = ?", [user_id])?;
+        tx.commit()?;
+        Ok(Disable::Disabled)
     })
     .await
 }
