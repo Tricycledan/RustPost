@@ -660,23 +660,85 @@ async fn changed_selections_never_borrow_another_files_caption() -> anyhow::Resu
 
     // Unused text survives another rejection, and script edits replace it.
     let mut retry = Retry::new(true).await?;
-    let mut keyed = fields.to_vec();
-    keyed.extend([("media_key_0", "large"), ("media_key_1", "small")]);
-    assert_eq!(retry.submit("draft", &first, &keyed).await?, 413);
-    assert!(retry.page.contains(r#"data-key="small""#));
-    let edited = [("alt_0", "Edited B"), ("media_key_0", "small")];
-    assert_eq!(
-        retry
-            .submit("schedule", &[("b.png", &image)], &edited)
-            .await?,
-        400
-    );
-    let texts: Vec<_> = saved_fields(&retry.page)?
-        .into_iter()
-        .step_by(2)
-        .map(|(_, text)| text)
-        .collect();
-    assert_eq!(texts, ["Edited B", "Caption A"]);
+    assert_eq!(retry.submit("draft", &first, &fields).await?, 413);
+    for (edit, expected) in [
+        ("Edited B", ["Edited B", "Caption A"].as_slice()),
+        ("", &["Caption A"]),
+    ] {
+        let files = [("b.png", image.as_slice())];
+        let status = retry.submit("schedule", &files, &[("alt_0", edit)]).await?;
+        assert_eq!(status, 400);
+        let texts: Vec<_> = saved_fields(&retry.page)?
+            .into_iter()
+            .step_by(2)
+            .map(|(_, text)| text)
+            .collect();
+        assert_eq!(texts, expected);
+    }
+    Ok(())
+}
+
+/// Two pictures that differ only in their bytes, not in name or size.
+#[tokio::test]
+async fn an_equal_size_replacement_does_not_inherit_the_caption() -> anyhow::Result<()> {
+    let decode = |data| base64::engine::general_purpose::STANDARD.decode(data);
+    let red = decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAAD0lEQVR4AQEEAPv/AP8AAAMBAQCNHeWCAAAAAElFTkSuQmCC",
+    )?;
+    let blue = decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAAD0lEQVR4AQEEAPv/AAAA/wEDAQB8wnTbAAAAAElFTkSuQmCC",
+    )?;
+    assert_eq!(red.len(), blue.len());
+    assert_ne!(red, blue);
+    // Without JavaScript there is no indexed field. The script sends one after
+    // checking the file: empty for blue, or whatever the author entered.
+    let cases: [(&[u8], Fields<'_>, &str); 5] = [
+        (&blue, &[], ""),
+        (&blue, &[("alt_0", "")], ""),
+        (&blue, &[("alt_0", "Blue pixel")], "Blue pixel"),
+        (&red, &[], "Red pixel"),
+        (&red, &[("alt_0", "")], ""),
+    ];
+    for draft in [true, false] {
+        for (bytes, fields, expected) in cases {
+            let mut retry = Retry::new(draft).await?;
+            let status = retry
+                .submit(
+                    "schedule",
+                    &[("sample.png", &red)],
+                    &[("alt_0", "Red pixel")],
+                )
+                .await?;
+            assert_eq!(status, 400);
+            assert!(retry.page.contains("Red pixel</textarea>"));
+            // The script compares both of these before it fills in a field.
+            let digest = saved_fields(&retry.page)?
+                .into_iter()
+                .find(|(name, _)| name == "saved_file_0")
+                .context("saved file")?
+                .1;
+            let digest: serde_json::Value = serde_json::from_str(&digest)?;
+            let digest = digest["sha256"].as_str().context("digest")?;
+            assert!(retry.page.contains(&format!(
+                r#"data-file-name="sample.png" data-sha256="{digest}""#
+            )));
+
+            let files = [("sample.png", bytes)];
+            assert_eq!(retry.submit("publish", &files, fields).await?, 303);
+            assert_eq!(
+                published(&retry.f).await?,
+                [("sample.png".to_owned(), expected.to_owned(), true)]
+            );
+            let (_, page) = retry.f.request("GET", "/posts/1", &[], "").await?;
+            assert_eq!(page.contains("Red pixel"), expected == "Red pixel");
+            if !expected.is_empty() {
+                assert!(page.contains(&format!(r#"alt="{expected}""#)), "{page}");
+            }
+            let stored = retry.f.files()?;
+            assert_eq!(stored.len(), 1);
+            assert_eq!(std::fs::read(&stored[0])?, bytes);
+        }
+    }
     Ok(())
 }
 

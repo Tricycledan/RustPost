@@ -95,8 +95,6 @@ pub fn attachment_help(id: &str) -> String {
 pub struct FileIdentity {
     pub name: String,
     pub sha256: Option<String>,
-    /// The browser script's name, size and modification time.
-    pub key: String,
 }
 
 #[derive(Clone, Default)]
@@ -125,9 +123,10 @@ pub fn saved_descriptions(saved: &[SavedDescription]) -> String {
         let file = serde_json::json!(item.file).to_string();
         let _ = write!(
             html,
-            r#"<fieldset data-saved-description data-key="{}"><label>Saved description for {}<textarea name="saved_alt_{index}" rows="2">
+            r#"<fieldset data-saved-description data-file-name="{}" data-sha256="{}"><label>Saved description for {}<textarea name="saved_alt_{index}" rows="2">
 {}</textarea></label><input type="hidden" name="saved_file_{index}" value="{}"></fieldset>"#,
-            attr(&item.file.key),
+            attr(&item.file.name),
+            attr(item.file.sha256.as_deref().unwrap_or_default()),
             text(&name),
             text(&item.text),
             attr(&file),

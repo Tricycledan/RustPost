@@ -296,7 +296,6 @@ pub(super) async fn fill_post_create_form(
     let mut csrf_seen = false;
     let actions = state.settings.posts.actions();
     let mut staged = Vec::new();
-    let mut keys = std::collections::BTreeMap::new();
     let max_media = state.settings.posts.max_media_per_post;
     let recoverable = recovery_limit(&state.settings);
     loop {
@@ -401,13 +400,6 @@ pub(super) async fn fill_post_create_form(
                     return Err(AppError::BadRequest("invalid image description".to_owned()));
                 }
                 form.descriptions.insert(index, text);
-            }
-            name if let Some(index) = name.strip_prefix("media_key_") => {
-                let index = field_index(index)?;
-                let key = read_form_text(field).await?;
-                if index < recoverable {
-                    keys.insert(index, key);
-                }
             }
             name if let Some(index) = name.strip_prefix("saved_alt_") => {
                 let index = field_index(index)?;
@@ -517,11 +509,6 @@ pub(super) async fn fill_post_create_form(
             Err(error) => form.reject_media(error)?,
         }
     }
-    for (index, key) in keys {
-        if let Some(file) = form.files.get_mut(index) {
-            file.key = key;
-        }
-    }
     form.reuse_saved_descriptions();
     Ok(())
 }
@@ -546,30 +533,18 @@ impl ParsedPostCreate {
     /// entered for this selection wins, even if the script sent it empty.
     fn reuse_saved_descriptions(&mut self) {
         for (index, file) in self.files.iter().enumerate() {
-            if self.descriptions.contains_key(&index) {
-                continue;
-            }
             let found = self
                 .saved_descriptions
                 .iter()
                 .find(|(_, saved)| same_file(&saved.file, file))
                 .map(|(id, _)| *id);
             if let Some(saved) = found.and_then(|id| self.saved_descriptions.remove(&id)) {
-                self.descriptions.insert(index, saved.text);
+                self.descriptions.entry(index).or_insert(saved.text);
             }
         }
-        // What is left was not used. Forget only text this selection replaced.
-        self.saved_descriptions.retain(|_, saved| {
-            !saved.text.trim().is_empty()
-                && !self.files.iter().enumerate().any(|(index, file)| {
-                    let described = self
-                        .descriptions
-                        .get(&index)
-                        .is_some_and(|text| !text.trim().is_empty());
-                    (!file.key.is_empty() && file.key == saved.file.key)
-                        || (described && same_file(&saved.file, file))
-                })
-        });
+        // What is left belongs to files that were not selected this time.
+        self.saved_descriptions
+            .retain(|_, saved| !saved.text.trim().is_empty());
     }
 
     /// Every description to offer again after a rejection, with its file.
@@ -591,11 +566,7 @@ impl ParsedPostCreate {
 
     fn remember_file(&mut self, name: String, sha256: Option<String>, limit: usize) {
         if self.files.len() < limit {
-            self.files.push(render::FileIdentity {
-                name,
-                sha256,
-                key: String::new(),
-            });
+            self.files.push(render::FileIdentity { name, sha256 });
         }
     }
 
