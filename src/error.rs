@@ -2,6 +2,9 @@
 
 mod http;
 
+use crate::rejection::Rejection;
+use crate::social::{DisabledAction, polls::PollInputError};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ComposerField {
     ScheduledAt,
@@ -58,16 +61,33 @@ pub type Result<T> = std::result::Result<T, AppError>;
 pub use Result as AppResult;
 
 impl AppError {
-    /// Post writes also return correctable validation errors. Only admission
-    /// errors use the rate-limit response mapping.
-    pub(crate) fn post_write(error: anyhow::Error) -> Self {
-        if error.is::<crate::rate_limit::LimitExceeded>()
-            || error.is::<crate::rate_limit::CheckFailure>()
-        {
-            error.into()
-        } else {
-            Self::BadRequest(error.to_string())
+    /// Classify a failed post, draft or attachment write by type. Only reviewed
+    /// messages reach the author; anything unrecognized stays an internal error.
+    pub(crate) fn composer(error: anyhow::Error) -> Self {
+        if let Some(rejection) = error.downcast_ref::<Rejection>() {
+            return match rejection {
+                Rejection::Invalid(message) => Self::BadRequest((*message).to_owned()),
+                Rejection::TooLarge(message) => Self::PayloadTooLarge(message.clone()),
+                Rejection::Busy(_) => Self::Busy,
+            };
         }
+        if let Some(disabled) = error.downcast_ref::<DisabledAction>() {
+            return Self::BadRequest(disabled.0.to_owned());
+        }
+        match error.downcast::<PollInputError>() {
+            Ok(invalid) => invalid.into(),
+            Err(error) => error.into(),
+        }
+    }
+}
+
+impl From<PollInputError> for AppError {
+    fn from(error: PollInputError) -> Self {
+        let field = match error {
+            PollInputError::Choices(_) => ComposerField::PollOptions,
+            PollInputError::CloseTime => ComposerField::PollClosesAt,
+        };
+        Self::InvalidComposerField(field, error.to_string())
     }
 }
 

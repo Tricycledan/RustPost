@@ -42,6 +42,8 @@ pub struct DraftMedia {
     pub state: String,
 }
 
+/// # Errors
+/// Returns an error if the supplied date and time cannot be parsed as UTC.
 pub fn parse_utc(value: &str) -> anyhow::Result<Option<i64>> {
     let value = value.trim();
     if value.is_empty() {
@@ -54,6 +56,9 @@ pub fn parse_utc(value: &str) -> anyhow::Result<Option<i64>> {
     Ok(Some(date.and_utc().timestamp()))
 }
 
+/// # Errors
+/// Returns an error for invalid attachments or scheduling, a stale revision, an ineligible
+/// author or a failed write.
 pub async fn save(
     pool: &SqlitePool,
     settings: &Settings,
@@ -70,15 +75,15 @@ pub async fn save(
     actions.check_reply(input.parent_post_id)?;
     anyhow::ensure!(
         input.text.chars().count() <= settings.posts.max_text_chars,
-        "post text is too long"
+        Rejection::Invalid("post text is too long")
     );
     anyhow::ensure!(
         input.media_ids.len() <= settings.posts.max_media_per_post,
-        "too many media attachments"
+        Rejection::Invalid("too many media attachments")
     );
     anyhow::ensure!(
         input.poll_options.chars().count() <= 606,
-        "poll choices are too long"
+        Rejection::Invalid("poll choices are too long")
     );
     if let Some(at) = input.scheduled_at {
         let poll_spec = polls::PollSpec::parse(
@@ -89,7 +94,7 @@ pub async fn save(
         let now = chrono::Utc::now().timestamp();
         anyhow::ensure!(
             (now - 5..=now + 366 * 86_400).contains(&at),
-            "schedule must be within the next year"
+            Rejection::Invalid("schedule must be within the next year")
         );
         clean_post_text(
             &input.text,
@@ -97,14 +102,17 @@ pub async fn save(
             input.media_ids.len(),
         )?;
         if let Some(close) = poll_spec.and_then(|p| p.closes_at) {
-            anyhow::ensure!(close > at, "poll must close after publication");
+            anyhow::ensure!(
+                close > at,
+                Rejection::Invalid("poll must close after publication")
+            );
         }
     }
     let settings = settings.clone();
     pool.call(move |conn| {
         let tx=conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let active:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND is_deleted=0 AND is_suspended=0 AND deletion_requested_at IS NULL AND must_change_password=0)",[user_id],|r|r.get(0))?;
-        anyhow::ensure!(active,"account cannot save posts");
+        anyhow::ensure!(active,Rejection::Invalid("account cannot save posts"));
         // Omitting the hidden parent must not turn a disabled reply into a root post.
         if let Some(id) = input.id && !actions.allows(PostAction::Reply) {
             let parent = tx.query_row(
@@ -115,21 +123,21 @@ pub async fn save(
         }
         if let Some(parent)=input.parent_post_id {ensure_post_interaction_accessible_tx(&tx,user_id,parent)?;}
         let (images,videos)=posting::media_kind_counts_tx(&tx,Some(user_id),&input.media_ids)?;
-        anyhow::ensure!(images<=settings.posts.max_images_per_post && videos<=settings.posts.max_videos_per_post,"too many attachments of this type");
+        anyhow::ensure!(images<=settings.posts.max_images_per_post && videos<=settings.posts.max_videos_per_post,Rejection::Invalid("too many attachments of this type"));
         for id in &input.media_ids {
             let used:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM post_media WHERE media_id=? UNION ALL SELECT 1 FROM users WHERE profile_picture_media_id=? OR banner_media_id=? UNION ALL SELECT 1 FROM draft_media WHERE media_id=? AND draft_id IS NOT ?)",params![id,id,id,id,input.id],|r|r.get(0))?;
-            anyhow::ensure!(!used,"attachment is already in use");
+            anyhow::ensure!(!used,Rejection::Invalid("attachment is already in use"));
         }
         let status=if input.scheduled_at.is_some(){"scheduled"}else{"draft"};
         let id=if let Some(id)=input.id {
             let changed=tx.execute("UPDATE drafts SET text=?,parent_post_id=?,scheduled_at=?,status=?,revision=revision+1,error='',poll_options=?,poll_multiple=?,poll_closes_at=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND user_id=? AND revision=? AND status!='published'",params![input.text,input.parent_post_id,input.scheduled_at,status,input.poll_options,input.poll_multiple,input.poll_closes_at,id,user_id,input.revision])?;
-            anyhow::ensure!(changed==1,"draft changed on another device or was published; reload before editing"); id
+            anyhow::ensure!(changed==1,Rejection::Invalid("draft changed on another device or was published; reload before editing")); id
         } else {
             let key=if input.client_key.is_empty(){uuid::Uuid::new_v4().to_string()}else{input.client_key.clone()};
-            anyhow::ensure!(key.len()<=64 && key.bytes().all(|b|b.is_ascii_alphanumeric() || b==b'-'),"invalid draft request key");
+            anyhow::ensure!(key.len()<=64 && key.bytes().all(|b|b.is_ascii_alphanumeric() || b==b'-'),Rejection::Invalid("invalid draft request key"));
             if let Some(id)=tx.query_row("SELECT id FROM drafts WHERE user_id=? AND client_key=?",params![user_id,key],|r|r.get::<_,i64>(0)).optional()? {return Ok(id)}
             let count:i64=tx.query_row("SELECT COUNT(*) FROM drafts WHERE user_id=? AND status!='published'",[user_id],|r|r.get(0))?;
-            anyhow::ensure!(count<200,"draft limit reached; delete an old draft first");
+            anyhow::ensure!(count<200,Rejection::Invalid("draft limit reached; delete an old draft first"));
             tx.execute("INSERT INTO drafts(user_id,text,parent_post_id,scheduled_at,status,poll_options,poll_multiple,poll_closes_at,client_key) VALUES(?,?,?,?,?,?,?,?,?)",params![user_id,input.text,input.parent_post_id,input.scheduled_at,status,input.poll_options,input.poll_multiple,input.poll_closes_at,key])?;
             tx.last_insert_rowid()
         };
@@ -138,19 +146,21 @@ pub async fn save(
             tx.execute("INSERT INTO draft_media(draft_id,media_id,position) VALUES(?,?,?)",params![id,media_id,i64::try_from(position)?])?;
         }
         for (media_id,description) in input.descriptions {
-            anyhow::ensure!(input.media_ids.contains(&media_id) && description.chars().count()<=1000,"invalid image description");
+            anyhow::ensure!(input.media_ids.contains(&media_id) && description.chars().count()<=1000,Rejection::Invalid("invalid image description"));
             tx.execute("UPDATE media SET alt_text=? WHERE id=? AND owner_user_id=?",params![description,media_id,user_id])?;
         }
         tx.commit()?; Ok(id)
     }).await
 }
 
+/// # Errors
+/// Returns an error if the request key cannot be looked up for the author.
 pub async fn id_for_key(pool: &SqlitePool, user: i64, key: &str) -> anyhow::Result<Option<i64>> {
     anyhow::ensure!(
         !key.is_empty()
             && key.len() <= 64
             && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'),
-        "invalid draft request key"
+        Rejection::Invalid("invalid draft request key")
     );
     let key = key.to_owned();
     pool.call(move |conn| {
@@ -165,6 +175,8 @@ pub async fn id_for_key(pool: &SqlitePool, user: i64, key: &str) -> anyhow::Resu
     .await
 }
 
+/// # Errors
+/// Returns an error if the author’s drafts or their attachments cannot be loaded.
 pub async fn list(pool: &SqlitePool, user_id: i64) -> anyhow::Result<Vec<Draft>> {
     pool.call(move |conn| {
         let mut statement=conn.prepare("SELECT id,revision,text,parent_post_id,scheduled_at,status,error,poll_options,poll_multiple,poll_closes_at FROM drafts WHERE user_id=? AND status!='published' ORDER BY id DESC LIMIT 200")?;
@@ -178,6 +190,10 @@ pub async fn list(pool: &SqlitePool, user_id: i64) -> anyhow::Result<Vec<Draft>>
 }
 
 /// Cancellation and publication are serialized by SQLite; a cancelled draft cannot publish later.
+///
+/// # Errors
+/// Returns an error if the revision has changed, the draft was published or cancellation
+/// cannot be committed.
 pub async fn cancel(
     pool: &SqlitePool,
     user_id: i64,
@@ -188,7 +204,7 @@ pub async fn cancel(
     pool.call(move |conn| {
         let tx=conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let changed=tx.execute("UPDATE drafts SET status='draft',scheduled_at=NULL,error='',revision=revision+1,updated_at=CURRENT_TIMESTAMP WHERE id=? AND user_id=? AND revision=? AND status!='published'",params![id,user_id,revision])?;
-        anyhow::ensure!(changed==1,"draft changed or was already published; reload to see its current state");
+        anyhow::ensure!(changed==1,Rejection::Invalid("draft changed or was already published; reload to see its current state"));
         let mut ids=Vec::new();
         if delete {
             let mut statement=tx.prepare("SELECT media_id FROM draft_media WHERE draft_id=?")?;
@@ -200,6 +216,10 @@ pub async fn cancel(
 }
 
 /// All public rows, notifications and the idempotency marker commit together.
+///
+/// # Errors
+/// Returns an error if a due draft cannot be published, including rate limits and rejected
+/// post content.
 pub async fn publish(
     pool: &SqlitePool,
     settings: &Settings,
@@ -255,9 +275,15 @@ pub async fn publish(
                     tx.execute("UPDATE drafts SET scheduled_at=unixepoch()+?,revision=revision+1,error='Waiting for the posting rate limit.' WHERE id=?",params![scope.window_secs(),id])?;
                     tx.commit()?;return Err(error)
                 }
-                let message = error.downcast_ref::<DisabledAction>().map_or(
-                    "Publication failed. Check account status, attachment limits, reply target and poll close time.",
-                    |disabled| disabled.0
+                let message = error.downcast_ref::<DisabledAction>().map_or_else(
+                    || {
+                        if error.is::<Rejection>() || error.is::<polls::PollInputError>() {
+                            "Publication failed. Check account status, attachment limits, reply target and poll close time."
+                        } else {
+                            "Publication failed because of a problem on this site. Your draft is still saved. Try publishing it again later."
+                        }
+                    },
+                    |disabled| disabled.0,
                 );
                 tx.execute("UPDATE drafts SET status='failed',revision=revision+1,error=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",params![message,id])?;
                 tx.commit()?; Err(error)
@@ -266,6 +292,8 @@ pub async fn publish(
     }).await
 }
 
+/// # Errors
+/// Returns an error if the due drafts cannot be queried.
 pub async fn publish_due(pool: &SqlitePool, settings: &Settings) -> anyhow::Result<()> {
     let ids=pool.call(|conn| {
         let mut statement=conn.prepare("SELECT id FROM drafts WHERE status='scheduled' AND scheduled_at<=unixepoch() ORDER BY scheduled_at,id LIMIT 16")?;

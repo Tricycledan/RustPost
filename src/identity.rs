@@ -14,7 +14,7 @@ use crate::validation;
 /// `SQLite` extended result code for a `UNIQUE` constraint failure.
 const SQLITE_CONSTRAINT_UNIQUE: i32 = 2067;
 
-fn is_unique_violation(error: &rusqlite::Error) -> bool {
+const fn is_unique_violation(error: &rusqlite::Error) -> bool {
     matches!(
         error,
         rusqlite::Error::SqliteFailure(code, _) if code.extended_code == SQLITE_CONSTRAINT_UNIQUE
@@ -72,6 +72,9 @@ pub struct HistoricalUsernameHolder {
 
 /// Marks an account as requiring a password change before it can use anything
 /// other than the password-change and logout flows, and writes an audit row.
+///
+/// # Errors
+/// Returns an error if the account is missing or the reset requirement cannot be saved.
 pub async fn require_password_reset(
     pool: &SqlitePool,
     admin_user_id: i64,
@@ -99,6 +102,9 @@ pub async fn require_password_reset(
 
 /// Revokes every active session belonging to one account and writes an audit
 /// row. Returns the number of sessions revoked.
+///
+/// # Errors
+/// Returns an error if the account lookup or session revocation fails.
 pub async fn revoke_user_sessions(
     pool: &SqlitePool,
     admin_user_id: i64,
@@ -147,6 +153,9 @@ pub async fn revoke_user_sessions(
 /// The previous handle is recorded in `username_history` in the same
 /// transaction. Reclaiming a handle the same account previously held is
 /// allowed and removes the stale history row that matches the new handle.
+///
+/// # Errors
+/// Returns an error if the rename is rejected or cannot be committed with its history.
 pub async fn change_username(
     pool: &SqlitePool,
     settings: &Settings,
@@ -244,6 +253,9 @@ pub async fn change_username(
 }
 
 /// Historically held handles for one account, newest first.
+///
+/// # Errors
+/// Returns an error if the account’s username history cannot be read.
 pub async fn username_history(
     pool: &SqlitePool,
     user_id: i64,
@@ -267,6 +279,9 @@ pub async fn username_history(
 
 /// Resolves a normalized handle that no current account owns to the accounts
 /// that previously held it, newest first.
+///
+/// # Errors
+/// Returns an error if the previous owners cannot be queried.
 pub async fn historical_username_holders(
     pool: &SqlitePool,
     normalized_username: &str,
@@ -300,6 +315,9 @@ pub async fn historical_username_holders(
 /// Normalizes a candidate handle with the shared username rules.
 ///
 /// Exposed so callers can validate without duplicating the rules.
+///
+/// # Errors
+/// Returns an error if the proposed username fails the configured naming rules.
 pub fn normalize_candidate_username(
     settings: &Settings,
     candidate: &str,

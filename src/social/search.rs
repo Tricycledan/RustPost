@@ -5,6 +5,8 @@ use super::{
     SqlitePool, append_viewer_filters, base_post_query, params, query_post_rows, rows_to_posts,
 };
 
+/// # Errors
+/// Returns an error for invalid filters or cursors, conflicting directions or a failed query.
 pub async fn search_history(
     pool: &SqlitePool,
     viewer_id: Option<i64>,
@@ -113,6 +115,8 @@ pub async fn search_history(
     })
 }
 
+/// # Errors
+/// Returns an error if the search filters are invalid or the results cannot be loaded.
 pub async fn search_page(
     pool: &SqlitePool,
     viewer: Option<i64>,
@@ -131,6 +135,8 @@ pub struct SearchPage {
     pub has_newer_posts: bool,
 }
 
+/// # Errors
+/// Returns an error if the query is invalid or its results cannot be loaded.
 pub async fn search(
     pool: &SqlitePool,
     viewer: Option<i64>,
@@ -200,6 +206,8 @@ fn search_date(value: &str) -> anyhow::Result<String> {
     Ok(format!("{} 00:00:00", date.format("%Y-%m-%d")))
 }
 
+/// # Errors
+/// Returns an error if matching accounts cannot be queried.
 pub async fn mention_suggestions(
     pool: &SqlitePool,
     viewer_id: Option<i64>,

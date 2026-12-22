@@ -97,7 +97,7 @@ fn available() -> FfmpegStatus {
 
 #[tokio::test]
 async fn upgrades_old_releases_and_alpha_without_losing_content() -> anyhow::Result<()> {
-    for version in [1, 2, 3, 4, 5, 13] {
+    for version in [1, 2, 3, 4, 5, 6, 13] {
         let directory = tempfile::tempdir()?;
         let paths = RuntimePaths::from_data_dir(directory.path().join("data"));
         paths.ensure()?;
@@ -108,8 +108,11 @@ async fn upgrades_old_releases_and_alpha_without_losing_content() -> anyhow::Res
             "INSERT INTO posts(user_id,text) VALUES(1,'legacy post survives')",
             [],
         )?;
-        if version == 5 {
+        if version == 5 || version == 6 {
             conn.execute_batch(include_str!("db/schema/release-v5.sql"))?;
+        }
+        if version == 6 {
+            conn.execute_batch(include_str!("db/schema/release-v6.sql"))?;
         }
         if version < 4 || version == 13 {
             for table in [
@@ -145,11 +148,25 @@ async fn upgrades_old_releases_and_alpha_without_losing_content() -> anyhow::Res
         }
         conn.execute("UPDATE schema_migrations SET version=?", [version])?;
         drop(conn);
+        assert!(
+            db::adoptable_schema_summary_from_path(&paths.database_path)?.is_some(),
+            "version {version}"
+        );
         let pool = db::connect(&paths.database_path).await?;
         db::migrate(&pool).await?;
         db::migrate(&pool).await?;
         pool.call(|conn| {
             db::validate_schema(conn)?;
+            assert_eq!(
+                db::schema_version_from_connection(conn)?,
+                db::CURRENT_SCHEMA_VERSION
+            );
+            // Upgraded accounts are not enrolled until their owner opts in.
+            assert_eq!(
+                conn.query_row("SELECT COUNT(*) FROM recovery_phrases", [], |r| r
+                    .get::<_, i64>(0))?,
+                0
+            );
             assert_eq!(
                 conn.query_row("SELECT text FROM posts WHERE id=1", [], |r| r
                     .get::<_, String>(0))?,
@@ -1433,5 +1450,143 @@ async fn final_deletion_and_expiry_keep_references_until_cleanup_is_durable() ->
     assert_eq!(a + b, 1);
     assert_eq!(f.count("pending_media_cleanup").await?, 0);
     assert!(!file.exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn verified_site_installs_at_reopened_custom_paths() -> anyhow::Result<()> {
+    use std::fs;
+    let mut source = Fixture::new().await?;
+    let image = source
+        .attachment(source.alice, "post.png", b"picture")
+        .await?;
+    let post = social::create_post(
+        &source.pool,
+        &source.settings,
+        Some(source.alice),
+        "restored post",
+        None,
+        &[image],
+    )
+    .await?;
+    social::drafts::save(
+        &source.pool,
+        &source.settings,
+        source.bob,
+        social::drafts::DraftInput {
+            text: "private draft".into(),
+            ..Default::default()
+        },
+    )
+    .await?;
+    "private/service".clone_into(&mut source.settings.tor.data_dir);
+    "archives/site".clone_into(&mut source.settings.backup.backup_dir);
+    fs::write(
+        &source.paths.settings_path,
+        toml::to_string(&source.settings)?,
+    )?;
+    let configured = crate::config::Config::load(Some(&source.paths.data_dir), None, false)?;
+    fs::write(configured.paths.assets_dir.join("site-icon"), b"icon")?;
+    fs::write(
+        configured.paths.tor_onion_service_dir.join("placeholder"),
+        b"inert",
+    )?;
+    let archive = backup::create_backup(&configured.paths, true)?;
+    let incoming = fs::read(&archive)?;
+
+    let root = source.directory.path().join("other site");
+    let external = source.directory.path().join("external/settings.toml");
+    let load = || crate::config::Config::load(Some(&root), Some(external.clone()), false);
+    let mut local = load()?;
+    "local-archives".clone_into(&mut local.settings.backup.backup_dir);
+    "private/service".clone_into(&mut local.settings.tor.data_dir);
+    local.settings.storage.min_free_bytes = 0;
+    fs::write(&external, toml::to_string(&local.settings)?)?;
+    let paths = load()?.paths;
+    let identity = root.join("private/service/onion-service");
+    fs::create_dir_all(&identity)?;
+    fs::write(identity.join("previous"), b"old placeholder")?;
+    fs::write(
+        local.paths.tor_onion_service_dir.join("unselected"),
+        b"keep me",
+    )?;
+    rusqlite::Connection::open(&paths.database_path)?
+        .execute_batch(include_str!("db/schema/baseline.sql"))?;
+    let verified = backup::verify_backup(&paths, &archive, true)?;
+    assert!(verified.tor_keys_checked && verified.assets_checked);
+    assert_eq!(fs::read(identity.join("previous"))?, b"old placeholder");
+    let result = backup::restore_backup(&paths, &archive, true)?;
+    assert!(result.tor_keys_restored && result.assets_restored);
+    let safety = result
+        .pre_restore_backup
+        .ok_or_else(|| anyhow::anyhow!("missing safety copy"))?;
+    assert!(safety.starts_with(&paths.backups_dir));
+    backup::verify_backup(&paths, &safety, true)?;
+    let manifest = backup::read_manifest_from_archive(&safety)?;
+    assert!(
+        manifest
+            .components
+            .iter()
+            .any(|entry| entry.archive_path == "tor/onion-service/previous")
+    );
+    assert_eq!(fs::read(&archive)?, incoming);
+    assert_eq!(
+        fs::read(local.paths.tor_onion_service_dir.join("unselected"))?,
+        b"keep me"
+    );
+
+    let restarted = load()?;
+    assert_eq!(restarted.paths.settings_path, external);
+    assert!(!root.join("settings.toml").exists());
+    assert_eq!(restarted.paths.backups_dir, root.join("archives/site"));
+    assert_eq!(restarted.paths.tor_onion_service_dir, identity);
+    assert_eq!(fs::read(identity.join("placeholder"))?, b"inert");
+    assert_eq!(
+        fs::read(restarted.paths.assets_dir.join("site-icon"))?,
+        b"icon"
+    );
+    assert_installed_site(&restarted.paths, source.bob, post, image).await
+}
+
+async fn assert_installed_site(
+    paths: &RuntimePaths,
+    bob: i64,
+    post: i64,
+    image: i64,
+) -> anyhow::Result<()> {
+    let pool = db::connect(&paths.database_path).await?;
+    db::migrate(&pool).await?;
+    let view = social::history::thread_page(&pool, None, post, None, None)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("missing restored post"))?
+        .requested;
+    assert_eq!(view.username.as_deref(), Some("alice"));
+    assert_eq!(view.text, "restored post");
+    assert_eq!(view.media[0].id, image);
+    let drafts = social::drafts::list(&pool, bob).await?;
+    assert_eq!(drafts[0].text, "private draft");
+    let stored = pool
+        .call(move |conn| {
+            db::validate_schema(conn)?;
+            assert_eq!(
+                conn.query_row(
+                    "SELECT count(*) FROM users WHERE username IN ('alice','bob')",
+                    [],
+                    |row| row.get::<_, i64>(0)
+                )?,
+                2
+            );
+            Ok(
+                conn.query_row("SELECT stored_path FROM media WHERE id=?", [image], |row| {
+                    row.get::<_, String>(0)
+                })?,
+            )
+        })
+        .await?;
+    assert_eq!(
+        std::path::Path::new(&stored),
+        paths.uploads_originals.join("post.png")
+    );
+    assert_eq!(std::fs::read(stored)?, b"picture");
     Ok(())
 }

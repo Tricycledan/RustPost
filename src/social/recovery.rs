@@ -10,6 +10,9 @@ pub(crate) enum DeleteOutcome {
 }
 
 /// Returns whether this request opened an undo window.
+///
+/// # Errors
+/// Returns an error if the deletion and its recovery or cleanup records cannot be committed.
 pub async fn delete(
     pool: &SqlitePool,
     actor: i64,
@@ -65,7 +68,7 @@ fn mark_deleted(
     if deleted {
         // Explicit moderation can finalize an owner's pending deletion.
         if admin
-            && seconds == 0
+            && (owner != Some(actor) || seconds == 0)
             && tx.execute(
                 "DELETE FROM recoverable_deletions WHERE post_id = ?",
                 [post],
@@ -101,6 +104,8 @@ fn mark_deleted(
     Ok(outcome)
 }
 
+/// # Errors
+/// Returns an error if the post is no longer recoverable by this user or restoration fails.
 pub async fn restore(pool: &SqlitePool, user: i64, post: i64) -> anyhow::Result<()> {
     pool.call(move |conn| {
         let tx=conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -111,6 +116,9 @@ pub async fn restore(pool: &SqlitePool, user: i64, post: i64) -> anyhow::Result<
     }).await
 }
 
+/// # Errors
+/// Returns an error if expired posts cannot be queried. Individual media cleanup failures
+/// are logged for retry.
 pub async fn purge_due(
     pool: &SqlitePool,
     paths: &crate::runtime::RuntimePaths,

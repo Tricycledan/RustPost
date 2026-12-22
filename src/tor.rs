@@ -303,6 +303,7 @@ impl TorStatusSnapshot {
     }
 }
 
+#[must_use]
 pub fn validate_startup(settings: &TorSettings) -> TorStatus {
     if !settings.enabled {
         return TorStatus::disabled();
@@ -313,6 +314,9 @@ pub fn validate_startup(settings: &TorSettings) -> TorStatus {
     )
 }
 
+/// # Errors
+/// Returns an error if a required onion service cannot start. Optional startup failures are
+/// reported in the returned status.
 pub async fn start(
     settings: &TorSettings,
     paths: &RuntimePaths,
@@ -325,27 +329,35 @@ pub async fn start(
     let Some(onion_target) = onion_target else {
         return tor_startup_error(
             settings,
-            "internal onion target listener is unavailable".to_owned(),
+            "internal onion target listener is unavailable",
             None,
         );
     };
 
-    match start_inner(settings, paths, onion_target).await {
-        Ok(status) => Ok(status),
-        Err(error) => tor_startup_error(settings, error.to_string(), None),
-    }
+    start_inner(settings, paths, onion_target)
+        .await
+        .or_else(|_| {
+            tor_startup_error(
+                settings,
+                "onion service startup failed; check the configured Tor state and network",
+                None,
+            )
+        })
 }
 
 fn tor_startup_error(
     settings: &TorSettings,
-    message: String,
+    message: &str,
     bootstrap_status: Option<String>,
 ) -> anyhow::Result<TorStatus> {
     if settings.tor_only {
         anyhow::bail!("Tor onion service startup failed: {message}");
     }
-    warn!(error = %message, "Tor onion service startup failed; continuing clearnet service");
-    Ok(TorStatus::startup_error(message, bootstrap_status))
+    warn!("Tor onion service startup failed; continuing clearnet service");
+    Ok(TorStatus::startup_error(
+        message.to_owned(),
+        bootstrap_status,
+    ))
 }
 
 async fn start_inner(
@@ -376,7 +388,7 @@ async fn start_inner(
         )
     })?
     .context("bootstrap Arti client")?;
-    let bootstrap_status = Some(format!("{:?}", client.bootstrap_status()));
+    let bootstrap_status = Some("complete".to_owned());
 
     let nickname = HsNickname::new(settings.onion_service_name.clone())
         .context("validate Arti onion service nickname")?;
@@ -401,7 +413,7 @@ async fn start_inner(
     let inner = Arc::new(RwLock::new(TorStatusSnapshot {
         enabled: true,
         running: true,
-        onion_address: onion_address.clone(),
+        onion_address,
         state: "service active; external reachability unverified".to_owned(),
         bootstrap_status,
         error: None,
@@ -415,12 +427,9 @@ async fn start_inner(
         Duration::from_secs(30),
         move |request| forward_stream_request(request, onion_target),
         |request| async move {
-            if let Err(error) = request
+            let _ = request
                 .reject(End::new_with_reason(EndReason::RESOURCELIMIT))
-                .await
-            {
-                warn!(error = %error, "reject busy onion stream failed");
-            }
+                .await;
         },
     );
     let runtime = Arc::new(TorRuntime {
@@ -432,10 +441,7 @@ async fn start_inner(
     if let Ok(mut slot) = runtime_slot.write() {
         *slot = Some(runtime);
     }
-    info!(
-        onion = onion_address.as_deref().unwrap_or("unavailable"),
-        "Arti onion service active; external reachability unverified"
-    );
+    info!("Arti onion service active; external reachability unverified");
     Ok(TorStatus {
         inner,
         runtime: runtime_slot,
@@ -461,15 +467,12 @@ async fn forward_stream_request(
                 "onion target connect timed out",
             ))
         });
-    let mut local = match connection {
-        Ok(stream) => stream,
-        Err(error) => {
-            request
-                .reject(End::new_with_reason(EndReason::CONNECTREFUSED))
-                .await
-                .context("reject onion stream after local connect failure")?;
-            anyhow::bail!("connect to onion target {target}: {error}");
-        }
+    let Ok(mut local) = connection else {
+        request
+            .reject(End::new_with_reason(EndReason::CONNECTREFUSED))
+            .await
+            .context("reject onion stream after local connect failure")?;
+        anyhow::bail!("onion loopback connection failed");
     };
     let mut onion = ObservedIo {
         inner: request
@@ -489,10 +492,7 @@ async fn forward_stream_request(
         // rather than TCP EOF. Keep the observed traffic for reachability.
         Ok(Err(error)) if is_clean_stream_close(&error) => Ok(onion.transferred),
         Ok(Err(error)) => Err(error).context("proxy onion stream to local RustPost listener"),
-        Err(_) => {
-            tracing::debug!("onion forwarding connection lifetime expired");
-            Ok(false)
-        }
+        Err(_) => Ok(false),
     }
 }
 
@@ -520,7 +520,7 @@ fn create_private_dir(path: &Path) -> anyhow::Result<()> {
 }
 
 fn ensure_rustls_crypto_provider() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
 
 #[cfg(unix)]
@@ -564,7 +564,7 @@ mod terminal_tests {
         let mut settings = crate::config::Settings::default().tor;
         settings.enabled = true;
         settings.tor_only = false;
-        let optional = tor_startup_error(&settings, "fixture startup failed".into(), None)?;
+        let optional = tor_startup_error(&settings, "fixture startup failed", None)?;
         assert!(!optional.running());
         assert_eq!(
             optional.operational_summary(),
@@ -574,7 +574,7 @@ mod terminal_tests {
         assert_eq!(optional.error().as_deref(), Some("fixture startup failed"));
 
         settings.tor_only = true;
-        let required = tor_startup_error(&settings, "fixture startup failed".into(), None);
+        let required = tor_startup_error(&settings, "fixture startup failed", None);
         assert!(required.is_err_and(|e| e.to_string().contains("fixture startup failed")));
         Ok(())
     }

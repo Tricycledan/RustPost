@@ -267,6 +267,7 @@ fn upload_bytes(root: &Path, shutdown: &watch::Receiver<bool>) -> Result<u64, &'
     Ok(total)
 }
 
+#[must_use]
 pub fn bytes(value: u64) -> String {
     format!("{value} B")
 }

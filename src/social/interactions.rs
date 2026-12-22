@@ -19,6 +19,8 @@ pub(super) fn clean_muted_word(term: &str) -> anyhow::Result<String> {
     Ok(trimmed.to_owned())
 }
 
+/// # Errors
+/// Returns an error if the post is inaccessible or the like cannot be committed.
 pub async fn like(pool: &SqlitePool, user_id: i64, post_id: i64) -> anyhow::Result<()> {
     PostActions::ALL.like(pool, user_id, post_id).await
 }
@@ -43,6 +45,8 @@ impl PostActions {
     }
 }
 
+/// # Errors
+/// Returns an error if the database cannot remove the like.
 pub async fn unlike(pool: &SqlitePool, user_id: i64, post_id: i64) -> anyhow::Result<()> {
     pool.call(move |conn| {
         conn.execute(
@@ -54,6 +58,8 @@ pub async fn unlike(pool: &SqlitePool, user_id: i64, post_id: i64) -> anyhow::Re
     .await
 }
 
+/// # Errors
+/// Returns an error if the post is inaccessible or the bookmark cannot be saved.
 pub async fn bookmark(pool: &SqlitePool, user_id: i64, post_id: i64) -> anyhow::Result<()> {
     PostActions::ALL.bookmark(pool, user_id, post_id).await
 }
@@ -101,13 +107,13 @@ pub(super) fn ensure_post_interaction_accessible_tx(
         )
         .optional()?;
     let Some(owner) = owner else {
-        anyhow::bail!("post not found");
+        anyhow::bail!(Rejection::Invalid("post not found"));
     };
     if let Some(owner) = owner
         && owner != user_id
         && blocks_exist_tx(tx, user_id, owner)?
     {
-        anyhow::bail!("post not found");
+        anyhow::bail!(Rejection::Invalid("post not found"));
     }
     Ok(owner)
 }
@@ -132,6 +138,8 @@ pub(super) fn blocks_exist_tx(
         .is_some())
 }
 
+/// # Errors
+/// Returns an error if the database cannot remove the bookmark.
 pub async fn unbookmark(pool: &SqlitePool, user_id: i64, post_id: i64) -> anyhow::Result<()> {
     pool.call(move |conn| {
         conn.execute(
@@ -143,6 +151,8 @@ pub async fn unbookmark(pool: &SqlitePool, user_id: i64, post_id: i64) -> anyhow
     .await
 }
 
+/// # Errors
+/// Returns an error if the profile’s pinned post cannot be queried.
 pub async fn pinned_post_id(pool: &SqlitePool, user_id: i64) -> anyhow::Result<Option<i64>> {
     pool.call(move |conn| {
         conn.query_row(
@@ -157,6 +167,8 @@ pub async fn pinned_post_id(pool: &SqlitePool, user_id: i64) -> anyhow::Result<O
     .await
 }
 
+/// # Errors
+/// Returns an error if the post is missing, belongs to another author or cannot be pinned.
 pub async fn pin_post(pool: &SqlitePool, user_id: i64, post_id: i64) -> Result<(), PinPostError> {
     pool.call(move |conn| {
         let result: Result<(), PinPostError> = (|| {
@@ -187,6 +199,8 @@ pub async fn pin_post(pool: &SqlitePool, user_id: i64, post_id: i64) -> Result<(
     .map_err(|err| PinPostError::Database(err.to_string()))?
 }
 
+/// # Errors
+/// Returns an error if the pin cannot be cleared.
 pub async fn unpin_post(pool: &SqlitePool, user_id: i64, post_id: i64) -> anyhow::Result<bool> {
     pool.call(move |conn| {
         let changed = conn.execute(
@@ -198,6 +212,8 @@ pub async fn unpin_post(pool: &SqlitePool, user_id: i64, post_id: i64) -> anyhow
     .await
 }
 
+/// # Errors
+/// Returns an error if the deletion or associated cleanup cannot be committed.
 pub async fn delete_post(
     pool: &SqlitePool,
     actor_id: i64,
@@ -209,6 +225,8 @@ pub async fn delete_post(
         .map(|_| ())
 }
 
+/// # Errors
+/// Returns an error if the post is unavailable or the media flags cannot be updated.
 pub async fn set_post_media_nsfw(
     pool: &SqlitePool,
     post_id: i64,
@@ -224,7 +242,7 @@ pub async fn set_post_media_nsfw(
             .optional()?
             .is_some();
         if !exists {
-            anyhow::bail!("post not found");
+            anyhow::bail!(Rejection::Invalid("post not found"));
         }
         Ok(conn.execute(
             "UPDATE media SET is_nsfw = ? WHERE id IN (SELECT media_id FROM post_media WHERE post_id = ?)",

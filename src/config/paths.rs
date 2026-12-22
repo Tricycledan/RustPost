@@ -1,11 +1,10 @@
-//! Per-instance storage layout and existing legacy SQLite migration.
+//! Per-instance storage layout.
 
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
-use tracing::{info, warn};
 
 #[derive(Debug, Clone)]
 pub struct RuntimePaths {
@@ -27,6 +26,8 @@ pub struct RuntimePaths {
 }
 
 impl RuntimePaths {
+    /// # Errors
+    /// Returns an error if the executable or working directory cannot be determined.
     pub fn discover(configured_data_dir: Option<&Path>) -> anyhow::Result<Self> {
         let data_dir = match configured_data_dir {
             Some(path) => path.to_path_buf(),
@@ -78,6 +79,20 @@ impl RuntimePaths {
         self
     }
 
+    pub(crate) fn ensure_data_dir(&self) -> anyhow::Result<()> {
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            builder.mode(0o700);
+        }
+        builder.create(&self.data_dir)?;
+        Ok(())
+    }
+
+    /// # Errors
+    /// Returns an error if a runtime directory cannot be created or secured.
     pub fn ensure(&self) -> anyhow::Result<()> {
         for path in [
             &self.data_dir,
@@ -98,7 +113,6 @@ impl RuntimePaths {
                 format!("failed to create runtime directory {}", path.display())
             })?;
         }
-        self.migrate_legacy_database_layout()?;
         #[cfg(unix)]
         {
             restrict_dir(&self.data_dir)?;
@@ -119,91 +133,7 @@ impl RuntimePaths {
         self.tmp_uploads.join(format!("{id}.upload"))
     }
 
-    fn migrate_legacy_database_layout(&self) -> anyhow::Result<()> {
-        let legacy_database = self.legacy_database_path();
-        if legacy_database.exists() && self.database_path.exists() {
-            anyhow::bail!(
-                "database layout conflict: both legacy database {} and new database {} exist; move one aside before starting RustPost",
-                legacy_database.display(),
-                self.database_path.display()
-            );
-        }
-        if legacy_database.exists() {
-            self.ensure_no_legacy_sidecar_conflict("wal")?;
-            self.ensure_no_legacy_sidecar_conflict("shm")?;
-            fs::rename(&legacy_database, &self.database_path).with_context(|| {
-                format!(
-                    "failed to migrate database from {} to {}",
-                    legacy_database.display(),
-                    self.database_path.display()
-                )
-            })?;
-            info!(target: "rustpost::runtime",
-                from = %legacy_database.display(),
-                to = %self.database_path.display(),
-                "migrated RustPost database into db directory"
-            );
-            self.migrate_legacy_database_sidecar("wal")?;
-            self.migrate_legacy_database_sidecar("shm")?;
-        } else {
-            self.warn_about_orphaned_legacy_sidecar("wal");
-            self.warn_about_orphaned_legacy_sidecar("shm");
-        }
-        Ok(())
-    }
-
-    fn ensure_no_legacy_sidecar_conflict(&self, suffix: &str) -> anyhow::Result<()> {
-        let old = self.legacy_database_sidecar_path(suffix);
-        let new = self.database_sidecar_path(suffix);
-        if old.exists() && new.exists() {
-            anyhow::bail!(
-                "database layout conflict: both legacy SQLite sidecar {} and new SQLite sidecar {} exist; move one aside before starting RustPost",
-                old.display(),
-                new.display()
-            );
-        }
-        Ok(())
-    }
-
-    fn migrate_legacy_database_sidecar(&self, suffix: &str) -> anyhow::Result<()> {
-        let old = self.legacy_database_sidecar_path(suffix);
-        if !old.exists() {
-            return Ok(());
-        }
-        let new = self.database_sidecar_path(suffix);
-        fs::rename(&old, &new).with_context(|| {
-            format!(
-                "failed to migrate SQLite sidecar from {} to {}",
-                old.display(),
-                new.display()
-            )
-        })?;
-        info!(target: "rustpost::runtime",
-            from = %old.display(),
-            to = %new.display(),
-            "migrated RustPost SQLite sidecar into db directory"
-        );
-        Ok(())
-    }
-
-    fn warn_about_orphaned_legacy_sidecar(&self, suffix: &str) {
-        let old = self.legacy_database_sidecar_path(suffix);
-        if old.exists() {
-            warn!(target: "rustpost::runtime",
-                path = %old.display(),
-                "legacy SQLite sidecar exists without legacy database; left in place for operator review"
-            );
-        }
-    }
-
-    fn legacy_database_path(&self) -> PathBuf {
-        self.data_dir.join("app.sqlite3")
-    }
-
-    fn legacy_database_sidecar_path(&self, suffix: &str) -> PathBuf {
-        self.data_dir.join(format!("app.sqlite3-{suffix}"))
-    }
-
+    #[must_use]
     pub fn database_sidecar_path(&self, suffix: &str) -> PathBuf {
         self.db_dir.join(format!("rustpost.sqlite3-{suffix}"))
     }

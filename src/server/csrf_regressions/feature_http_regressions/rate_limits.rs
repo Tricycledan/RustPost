@@ -30,6 +30,49 @@ fn post_form(f: &Fixture) -> Vec<u8> {
 }
 
 #[tokio::test]
+async fn failed_login_throttles_a_forwarded_address_without_persisting_it() -> anyhow::Result<()> {
+    let mut settings = Settings::default();
+    settings.moderation.failed_login_attempts_per_15m = 1;
+    let mut f = Fixture::with_settings(settings).await?;
+    let login = b"username=csrfuser&password=incorrect-password";
+    let request_headers =
+        |addr| format!("{FORM}Origin: http://{addr}\r\nX-Forwarded-For: 198.51.100.17\r\n");
+    let headers = request_headers(f.address);
+    let (status, _) = raw(&f, "POST", "/login", None, login, &headers).await?;
+    assert_eq!(status, 401);
+    assert_eq!(f.count("rate_limit_events").await?, 0);
+    f.state
+        .pool
+        .call(|conn| {
+            let matched = conn.query_row(
+                "SELECT COUNT(*) FROM temp.private_rate_limit_events
+             WHERE scope='failed_login' AND actor='ip:198.51.100.17'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )?;
+            assert_eq!(matched, 1);
+            Ok(())
+        })
+        .await?;
+    let (status, body) = raw(&f, "POST", "/login", None, login, &headers).await?;
+    assert_eq!(status, 429);
+    assert!(!String::from_utf8(body)?.contains("198.51.100.17"));
+    f.restart().await?;
+    let (status, _) = raw(
+        &f,
+        "POST",
+        "/login",
+        None,
+        login,
+        &request_headers(f.address),
+    )
+    .await?;
+    assert_eq!(status, 401);
+    assert_eq!(f.count("rate_limit_events").await?, 0);
+    Ok(())
+}
+
+#[tokio::test]
 async fn exhausted_budgets_and_unavailable_checks_have_distinct_responses() -> anyhow::Result<()> {
     let f = Fixture::new(30, 1).await?;
     let pool = &f.state.pool;
@@ -73,7 +116,10 @@ async fn exhausted_budgets_and_unavailable_checks_have_distinct_responses() -> a
     assert_eq!(f.count("rate_limit_events").await?, 6);
 
     pool.call(|conn| {
-        conn.execute_batch("ALTER TABLE rate_limit_events RENAME TO unavailable_history")?;
+        conn.execute_batch(
+            "ALTER TABLE main.rate_limit_events RENAME TO unavailable_history;
+             DROP TABLE temp.private_rate_limit_events;",
+        )?;
         Ok(())
     })
     .await?;

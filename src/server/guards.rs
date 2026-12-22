@@ -53,6 +53,7 @@ pub(super) fn password_change_exempt(path: &str) -> bool {
     matches!(
         path,
         "/login"
+            | "/reset-password"
             | "/settings/password"
             | "/logout"
             | "/favicon.ico"
@@ -72,6 +73,7 @@ pub(super) fn pending_deletion_exempt(path: &str) -> bool {
     matches!(
         path,
         "/logout"
+            | "/reset-password"
             | "/settings/password"
             | "/settings/delete/cancel"
             | "/settings/delete/prepare"
@@ -79,7 +81,7 @@ pub(super) fn pending_deletion_exempt(path: &str) -> bool {
     )
 }
 
-pub(super) fn is_state_changing(method: &axum::http::Method) -> bool {
+pub(super) const fn is_state_changing(method: &axum::http::Method) -> bool {
     !matches!(
         *method,
         axum::http::Method::GET

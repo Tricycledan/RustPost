@@ -4,6 +4,7 @@ use rusqlite::{Connection, OptionalExtension as _, Row, params, params_from_iter
 
 use crate::config::Settings;
 use crate::db::SqlitePool;
+use crate::rejection::Rejection;
 use crate::validation::clean_post_text;
 use crate::youtube::YoutubeEmbed;
 
@@ -18,6 +19,10 @@ pub struct AccountView {
 }
 
 #[derive(Debug, Clone)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Viewers can like, bookmark and repost the same post independently."
+)]
 pub struct PostView {
     pub event_id: String,
     pub event_kind: TimelineEventKind,
@@ -257,6 +262,10 @@ pub struct FollowRequestView {
 /// The viewer's relationship to a profile, used to render accurate controls
 /// and profile states instead of always showing unused actions.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "The two directions of a relationship and the viewer’s mute state can overlap."
+)]
 pub struct ProfileRelationship {
     pub following: bool,
     /// The viewer has a pending follow request to this profile.
@@ -346,6 +355,7 @@ pub use posting::{
     PostOptions, create_post, create_post_with_options, create_quote_post, edit_post,
     post_for_request, post_thread, profile_activity_visible, profile_pinned_post,
     profile_tab_timeline, profile_timeline, quote_target_preview, repost, timeline, unrepost,
+    valid_request_key,
 };
 mod relationships;
 pub(crate) use relationships::follow_in_transaction;

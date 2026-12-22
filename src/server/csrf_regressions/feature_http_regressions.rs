@@ -4,9 +4,12 @@ use super::*;
 use anyhow::Context as _;
 use base64::Engine as _;
 
+mod attachment_forms;
+mod composer_errors;
 mod media_names;
 mod post_settings;
 mod rate_limits;
+mod recovery;
 
 fn png() -> anyhow::Result<Vec<u8>> {
     Ok(base64::engine::general_purpose::STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO/aY9sAAAAASUVORK5CYII=")?)
@@ -143,10 +146,16 @@ async fn export_cleans_up_after_download_or_cancelled_worker_handoff() -> anyhow
         .send(())
         .map_err(|()| anyhow::anyhow!("export worker stopped"))?;
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        while archive.try_exists()? {
+        loop {
+            match archive.try_exists() {
+                Ok(false) => return Ok(()),
+                Ok(true) => {}
+                // Windows denies access to a file whose deletion is under way.
+                Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {}
+                Err(error) => return Err(error),
+            }
             tokio::task::yield_now().await;
         }
-        Ok::<_, std::io::Error>(())
     })
     .await??;
     assert_eq!(fixture.files()?, initial);
@@ -317,7 +326,7 @@ async fn disconnected_settings_save_keeps_both_locks_through_the_write() -> anyh
         configuration::write_settings(&state, guard, user, "update_backup_settings", move |path| {
             started
                 .send(())
-                .map_err(|_| anyhow::anyhow!("test stopped"))?;
+                .map_err(|()| anyhow::anyhow!("test stopped"))?;
             resume.blocking_recv()?;
             admin::write_backup_settings(path, &settings)
         })
@@ -330,7 +339,7 @@ async fn disconnected_settings_save_keeps_both_locks_through_the_write() -> anyh
     assert!(crate::runtime::snapshot_lease(&f.state.paths, true).is_err());
     finish
         .send(())
-        .map_err(|_| anyhow::anyhow!("save worker stopped"))?;
+        .map_err(|()| anyhow::anyhow!("save worker stopped"))?;
     let _guard = timeout(
         Duration::from_secs(10),
         f.state.configuration_write_lock.lock(),
@@ -343,6 +352,29 @@ async fn disconnected_settings_save_keeps_both_locks_through_the_write() -> anyh
         17
     );
     assert_eq!(f.count("admin_audit_log").await?, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn maintenance_allows_only_admins_to_open_and_submit_imports() -> anyhow::Result<()> {
+    let f = Fixture::new(30, 10).await?;
+    let archive = f.archive().await?;
+    let (body, headers) = super::multipart(&[
+        ("csrf", None, f.session.csrf_token.as_bytes()),
+        ("archive", Some("account.tar.gz"), &archive),
+    ]);
+    instance::save_maintenance(&f.state.pool, true, "Paused").await?;
+    let path = "/settings/import";
+    let (_, page) = f.request("GET", path, &[], "").await?;
+    assert!(page.contains("Paused"));
+    assert!(!page.contains("import-account-panel"));
+    assert_eq!(f.request("POST", path, &body, headers).await?.0, 503);
+    f.grant_admin().await?;
+    let (_, page) = f.request("GET", path, &[], "").await?;
+    assert!(page.contains("import-account-panel"));
+    let (code, report) = f.request("POST", path, &body, headers).await?;
+    assert_eq!(code, 200);
+    assert!(report.contains("Import complete"));
     Ok(())
 }
 
@@ -377,6 +409,9 @@ async fn backup_settings_save_requires_admin_and_preserves_other_settings() -> a
     assert_eq!(f.form(path, &form, "").await?.0, 403);
     assert_eq!(std::fs::read(&f.state.paths.settings_path)?, original);
     f.grant_admin().await?;
+    let (_, panel) = f.request("GET", "/admin/backups", &[], "").await?;
+    let revision = hidden_value(&panel, "revision")?;
+    let form = format!("{form}&revision={revision}");
     let invalid = form.replace("retention_keep_last=4", "retention_keep_last=0");
     let (_, rejected) = f.form(path, &invalid, "").await?;
     assert!(!rejected.contains("Backup settings saved."));
@@ -388,7 +423,45 @@ async fn backup_settings_save_requires_admin_and_preserves_other_settings() -> a
     assert_eq!(updated.backup.retention_keep_last, 4);
     assert_eq!(updated.backup.retention_max_age_days, 8);
     assert_eq!(updated.moderation.posts_per_minute, 10);
-    assert_eq!(f.count("admin_audit_log").await?, 1);
+    let revision = hidden_value(&saved, "revision")?;
+    let stale = format!(
+        "csrf={}&revision={revision}&enabled=true&automatic_enabled=true&automatic_interval_minutes=5&retention_keep_last=4&retention_max_age_days=8",
+        f.session.csrf_token
+    );
+    let deep = "/admin/deep-settings";
+    let (_, editor) = f.request("GET", deep, &[], "").await?;
+    let mut values = admin::DeepSettingsValues::from_settings(&updated);
+    values.retention_keep_last = 3;
+    values.retention_max_age_days = 0;
+    let (_, preview) = f
+        .form(deep, &settings_preview_form(&editor, &values)?, "")
+        .await?;
+    let (_, confirmed) = f
+        .form(deep, &settings_confirmation_form(&preview)?, "")
+        .await?;
+    assert!(confirmed.contains("Settings saved successfully"));
+    let newer = std::fs::read(&f.state.paths.settings_path)?;
+    let (_, conflict) = f.form(path, &stale, "").await?;
+    assert!(conflict.contains("Settings changed since this form was opened"));
+    assert_eq!(std::fs::read(&f.state.paths.settings_path)?, newer);
+    assert_eq!(f.count("admin_audit_log").await?, 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn guest_register_link_tracks_active_registration_policy() -> anyhow::Result<()> {
+    for enabled in [false, true] {
+        let mut settings = Settings::default();
+        settings.accounts.registration_enabled = enabled;
+        let f = Fixture::with_settings(settings).await?;
+        let (code, page) = raw(&f, "GET", "/home", None, &[], "").await?;
+        assert_eq!(code, 200);
+        let html = String::from_utf8(page)?;
+        assert_eq!(html.contains(r#"href="/register""#), enabled);
+        assert!(html.contains(r#"href="/login""#));
+        let (code, _) = raw(&f, "GET", "/register", None, &[], "").await?;
+        assert_eq!(code, if enabled { 200 } else { 403 });
+    }
     Ok(())
 }
 
@@ -801,7 +874,8 @@ async fn reply_rollback_and_lost_response_keep_request_key_semantics() -> anyhow
     })
     .await?;
     let (status, rejected) = f.request("POST", "/posts", &body, &headers).await?;
-    assert_eq!(status, 400);
+    assert_eq!(status, 500);
+    assert!(!rejected.contains("fixture rollback"));
     assert!(!rejected.contains("post-created"));
     assert_eq!(f.count("posts").await?, 1);
     for table in [
@@ -851,6 +925,108 @@ async fn reply_rollback_and_lost_response_keep_request_key_semantics() -> anyhow
     ] {
         assert_eq!(f.count(table).await?, 1, "{table}");
     }
+    quota_refusal_keeps_the_request_key().await
+}
+
+/// The first copy of a file can use the quota that its own retry needs.
+async fn quota_refusal_keeps_the_request_key() -> anyhow::Result<()> {
+    let image = png()?;
+    let mut settings = Settings::default();
+    settings.storage.min_free_bytes = 0;
+    settings.storage.max_user_upload_bytes = 100;
+    let f = Fixture::with_settings(settings).await?;
+    let fields = |key: &str| {
+        vec![
+            ("csrf", f.session.csrf_token.clone()),
+            ("text", "publish once".to_owned()),
+            ("post_key", key.to_owned()),
+        ]
+    };
+    let body = multipart(&fields("quota-retry"), Some(&image));
+    let enhanced = format!("{MULTIPART}X-RustPost-Enhance: 1\r\n");
+    assert_eq!(f.request("POST", "/posts", &body, MULTIPART).await?.0, 303);
+    let files = f.files()?;
+    let (status, native) = f.request("POST", "/posts", &body, MULTIPART).await?;
+    assert_eq!(status, 303, "{native}");
+    assert!(native.contains("location: /posts/1\r\n"), "{native}");
+    let (status, replay) = f.request("POST", "/posts", &body, &enhanced).await?;
+    assert_eq!(status, 200, "{replay}");
+    assert!(replay.contains(r#""post_id":1"#));
+
+    // The committed post must not be revealed to a forged retry.
+    let forged = multipart(
+        &[
+            ("csrf", "forged".into()),
+            ("post_key", "quota-retry".into()),
+        ],
+        Some(&image),
+    );
+    assert_eq!(
+        f.request("POST", "/posts", &forged, MULTIPART).await?.0,
+        403
+    );
+
+    // An uncommitted request keeps its key, and correcting it commits once.
+    let refused = multipart(&fields("quota-new"), Some(&image));
+    let (status, page) = f.request("POST", "/posts", &refused, MULTIPART).await?;
+    assert_eq!(status, 400, "{page}");
+    assert!(page.contains("your upload quota is reached"));
+    assert_eq!(hidden_value(&page, "post_key")?, "quota-new");
+    let (_, page) = f
+        .request(
+            "POST",
+            "/posts",
+            &multipart(&fields("\"><b>"), None),
+            MULTIPART,
+        )
+        .await?;
+    assert!(uuid::Uuid::parse_str(&hidden_value(&page, "post_key")?).is_ok());
+
+    for table in ["posts", "post_requests", "rate_limit_events", "post_media"] {
+        assert_eq!(f.count(table).await?, 1, "{table}");
+    }
+    let corrected = multipart(&fields("quota-new"), None);
+    for _ in 0..2 {
+        assert_eq!(
+            f.request("POST", "/posts", &corrected, MULTIPART).await?.0,
+            303
+        );
+    }
+    for table in ["posts", "post_requests", "rate_limit_events"] {
+        assert_eq!(f.count(table).await?, 2, "{table}");
+    }
+    assert_eq!(f.count("post_media").await?, 1);
+    for _ in 0..200 {
+        if f.count("media").await? == 1 && f.files()? == files {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(f.count("media").await?, 1);
+    assert_eq!(f.files()?, files);
+    assert_eq!(std::fs::read(&files[0])?, image);
+
+    // Saving a new draft follows the same rule.
+    let mut settings = Settings::default();
+    settings.storage.min_free_bytes = 0;
+    settings.storage.max_user_upload_bytes = 100;
+    let f = Fixture::with_settings(settings).await?;
+    let body = multipart(
+        &[
+            ("csrf", f.session.csrf_token.clone()),
+            ("text", "save once".into()),
+            ("post_key", "quota-draft".into()),
+            ("intent", "draft".into()),
+        ],
+        Some(&image),
+    );
+    for _ in 0..2 {
+        let (status, saved) = f.request("POST", "/posts", &body, MULTIPART).await?;
+        assert_eq!(status, 303, "{saved}");
+        assert!(saved.contains("location: /drafts/1\r\n"), "{saved}");
+    }
+    assert_eq!(f.count("drafts").await?, 1);
+    assert_eq!(f.count("draft_media").await?, 1);
     Ok(())
 }
 
@@ -1336,7 +1512,8 @@ async fn bounded_media_queue_rejects_cleanly_and_releases_upload_reservation() -
         Some(&png()?),
     );
     let result = f.request("POST", "/posts", &body, MULTIPART).await?;
-    assert_eq!(result.0, 400, "{}", result.1);
+    assert_eq!(result.0, 503, "{}", result.1);
+    assert!(result.1.contains("The server is busy"));
     for _ in 0..100 {
         let reserved = f
             .state
@@ -1429,6 +1606,58 @@ async fn following_switch_and_deep_thread_pages_work_through_router() -> anyhow:
     assert!(page.contains(&format!(r#"action="/posts/{deep}/like""#)));
     assert!(page.contains(&format!(r#"action="/posts/{deep}/pin""#)));
     assert!(!page.contains(&format!(r#"data-card-href="/posts/{deep}""#)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn composer_offers_sensitive_media_without_scripts() -> anyhow::Result<()> {
+    let f = Fixture::new(30, 10).await?;
+    let (_, page) = f.request("GET", "/home", &[], "").await?;
+    assert!(page.contains("data-composer-media-selection>"));
+    assert!(page.contains(r#"name="nsfw" type="checkbox" value="true" data-composer-nsfw>"#));
+    let body = multipart(
+        &[
+            ("csrf", f.session.csrf_token.clone()),
+            ("text", "Sensitive".into()),
+            ("post_key", "sensitive-image".into()),
+            ("nsfw", "true".into()),
+        ],
+        Some(&png()?),
+    );
+    assert_eq!(f.request("POST", "/posts", &body, MULTIPART).await?.0, 303);
+    assert!(
+        f.state
+            .pool
+            .call(|conn| Ok(
+                conn.query_row("SELECT is_nsfw FROM media", [], |r| r.get::<_, bool>(0))?
+            ))
+            .await?
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn admin_confirmation_finalizes_an_authors_pending_delete() -> anyhow::Result<()> {
+    let f = Fixture::new(30, 10).await?;
+    let author = f.state.pool.call(|conn| {
+        conn.execute("INSERT INTO users(username,normalized_username,password_hash) VALUES('writer','writer','unused')", [])?;
+        let author = conn.last_insert_rowid();
+        conn.execute("INSERT INTO posts(user_id,text) VALUES(?,'pending')", [author])?;
+        Ok(author)
+    }).await?;
+    let path = "/posts/1/delete";
+    let fields = format!("csrf={}&return_to=%2Fhome", f.session.csrf_token);
+    assert_eq!(f.form(path, &fields, "").await?.0, 403);
+    f.grant_admin().await?;
+    assert_eq!(f.request("GET", path, &[], "").await?.0, 200);
+    assert!(social::recovery::delete(&f.state.pool, author, 1, false, 30).await?);
+    assert_eq!(f.form(path, &fields, "").await?.0, 303);
+    assert_eq!(f.count("recoverable_deletions").await?, 0);
+    assert!(
+        social::recovery::restore(&f.state.pool, author, 1)
+            .await
+            .is_err()
+    );
     Ok(())
 }
 
@@ -1897,6 +2126,34 @@ async fn composer_publish_links_to_post_and_keeps_native_redirect() -> anyhow::R
         .call(|conn| Ok(conn.query_row("SELECT text FROM posts WHERE id=2", [], |r| r.get(0))?))
         .await?;
     assert_eq!(saved_text, format!("🌿\n{second_line}"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn profile_lengths_are_enforced_in_markup_and_direct_submissions() -> anyhow::Result<()> {
+    let f = Fixture::new(30, 10).await?;
+    for (name, bio, status, message) in [
+        (64, 240, 303, "saved=profile"),
+        (65, 240, 400, "Display name must be 64 characters or fewer"),
+        (64, 241, 400, "Bio must be 240 characters or fewer"),
+    ] {
+        let body = multipart(
+            &[
+                ("csrf", f.session.csrf_token.clone()),
+                ("display_name", "é".repeat(name)),
+                ("bio", "b".repeat(bio)),
+            ],
+            None,
+        );
+        let (code, page) = f.request("POST", "/settings", &body, MULTIPART).await?;
+        assert_eq!(code, status);
+        assert!(page.contains(message));
+    }
+    let (_, editor) = f.request("GET", "/settings", &[], "").await?;
+    assert!(editor.contains(r#"name="display_name" maxlength="64""#));
+    assert!(editor.contains(r#"name="bio" maxlength="240""#));
+    assert!(editor.contains(&"é".repeat(64)));
+    assert!(editor.contains(&"b".repeat(240)));
     Ok(())
 }
 

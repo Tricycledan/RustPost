@@ -11,6 +11,7 @@ use chrono::{DateTime, NaiveDateTime, Utc};
 
 #[derive(Debug, Clone)]
 pub struct LayoutContext {
+    pub registration_enabled: bool,
     pub anonymous_mode_enabled: bool,
     pub tor_onion_address: Option<String>,
     pub follower_count: Option<i64>,
@@ -30,6 +31,7 @@ pub struct LayoutContext {
 impl Default for LayoutContext {
     fn default() -> Self {
         Self {
+            registration_enabled: false,
             anonymous_mode_enabled: false,
             tor_onion_address: None,
             follower_count: None,
@@ -86,6 +88,7 @@ pub struct EmptyState<'a> {
 }
 
 impl<'a> EmptyState<'a> {
+    #[must_use]
     pub const fn new(title: &'a str, message: &'a str) -> Self {
         Self { title, message }
     }
@@ -179,6 +182,7 @@ impl FollowButtonState {
 // Rendering a post card stays centralized because the markup, counts, media,
 // and action controls must remain consistent between timelines and threads.
 
+#[must_use]
 pub fn empty_state(title: &str, message: &str) -> String {
     let message = empty_state_message(message);
     format!(
@@ -187,10 +191,12 @@ pub fn empty_state(title: &str, message: &str) -> String {
     )
 }
 
+#[must_use]
 pub fn compact_empty_state(title: &str, message: &str) -> String {
     compact_empty_state_with_class("", title, message)
 }
 
+#[must_use]
 pub fn compact_empty_state_with_class(extra_class: &str, title: &str, message: &str) -> String {
     let class = if extra_class.trim().is_empty() {
         "compact-empty".to_owned()
@@ -213,6 +219,7 @@ fn empty_state_message(message: &str) -> String {
     }
 }
 
+#[must_use]
 pub fn page_header(title: &str, subtitle: &str) -> String {
     format!(
         r#"<section class="page-header"><h1>{}</h1><p>{}</p></section>"#,
@@ -227,6 +234,7 @@ enum FollowRequestDirection {
     Outgoing,
 }
 
+#[must_use]
 pub fn notice(kind: &str, message: &str) -> String {
     let role = if kind == "error" { "alert" } else { "status" };
     format!(
@@ -236,6 +244,7 @@ pub fn notice(kind: &str, message: &str) -> String {
     )
 }
 
+#[must_use]
 pub fn error_page(status: StatusCode, message: &str) -> String {
     let title = match status {
         StatusCode::UNAUTHORIZED => "Authentication required",
@@ -312,7 +321,10 @@ mod layout;
 use layout::plural;
 pub use layout::{layout, layout_with_context, layout_with_csrf};
 mod forms;
-pub(crate) use forms::{ComposerValues, composer_with_values};
+pub(crate) use forms::{
+    ComposerValues, FileIdentity, MEDIA_ACCEPT, RESELECT_MEDIA, SavedDescription, attachment_help,
+    composer_with_values, saved_descriptions,
+};
 pub use forms::{
     account_links, account_links_with_empty_state, accounts, client_boot_script, client_script,
     composer, edit_post_form, follow_form, login_form, onboarding_page, password_length_attrs,
@@ -342,5 +354,10 @@ pub use accounts::{
     released_username_profile_note, thread_back_control, username_history_note,
 };
 
+mod recovery;
+pub(crate) use recovery::{
+    RECOVERY_STILL_ON, password_reset_form, recovery_phrase_page, recovery_settings_panel,
+    recovery_setup_page,
+};
 mod settings;
 pub(crate) use settings::{SettingsProfile, profile_editor};

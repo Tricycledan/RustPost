@@ -70,6 +70,9 @@ impl InstanceSettings {
 /// keys are ignored. Stored booleans are `"1"`/`"0"`, and any other value is
 /// treated as `false`: a corrupt flag must never silently enable maintenance
 /// mode or an announcement.
+///
+/// # Errors
+/// Returns an error if stored instance settings cannot be queried or decoded.
 pub fn load_from_connection(conn: &Connection) -> anyhow::Result<InstanceSettings> {
     let mut settings = InstanceSettings::default();
     let mut stmt = conn.prepare("SELECT key, value FROM instance_settings")?;
@@ -96,6 +99,9 @@ fn truthy(value: &str) -> bool {
 }
 
 /// Reads the instance settings through the database worker.
+///
+/// # Errors
+/// Returns an error if the database worker cannot read instance settings.
 pub async fn load(pool: &SqlitePool) -> anyhow::Result<InstanceSettings> {
     pool.call(|conn| load_from_connection(conn)).await
 }
@@ -104,6 +110,9 @@ pub async fn load(pool: &SqlitePool) -> anyhow::Result<InstanceSettings> {
 ///
 /// Rejects text longer than [`ANNOUNCEMENT_MAX_CHARS`] and control characters
 /// other than newlines and tabs. An empty announcement is stored as disabled.
+///
+/// # Errors
+/// Returns an error if the announcement text is invalid or the update cannot be saved.
 pub async fn save_announcement(pool: &SqlitePool, text: &str, enabled: bool) -> anyhow::Result<()> {
     validate_setting_text(
         text,
@@ -127,6 +136,9 @@ pub async fn save_announcement(pool: &SqlitePool, text: &str, enabled: bool) -> 
 ///
 /// Rejects messages longer than [`MAINTENANCE_MESSAGE_MAX_CHARS`] and control
 /// characters other than newlines and tabs.
+///
+/// # Errors
+/// Returns an error if the maintenance notice is invalid or the update cannot be saved.
 pub async fn save_maintenance(
     pool: &SqlitePool,
     enabled: bool,
@@ -184,6 +196,9 @@ fn upsert_setting_tx(tx: &rusqlite::Transaction<'_>, key: &str, value: &str) -> 
 /// stored; no user identity is retained. Handles are ignored when empty,
 /// control-containing, or longer than a username, and at most
 /// [`MAX_RELEASED_USERNAMES_PER_ACCOUNT`] handles are recorded.
+///
+/// # Errors
+/// Returns an error if the transaction cannot record the released names.
 pub fn record_released_usernames_tx(
     tx: &rusqlite::Transaction<'_>,
     normalized_usernames: &[String],
@@ -210,6 +225,9 @@ pub fn record_released_usernames_tx(
 /// Records one release tombstone on its own. Used by tests and by callers
 /// outside a deletion transaction; the deletion path uses
 /// [`record_released_usernames_tx`] inside its transaction.
+///
+/// # Errors
+/// Returns an error if the released username cannot be saved.
 pub async fn record_released_username(
     pool: &SqlitePool,
     normalized_username: &str,
@@ -225,6 +243,9 @@ pub async fn record_released_username(
 }
 
 /// Whether a handle was released by a permanently deleted account.
+///
+/// # Errors
+/// Returns an error if the released-name lookup fails.
 pub async fn username_was_released(
     pool: &SqlitePool,
     normalized_username: &str,

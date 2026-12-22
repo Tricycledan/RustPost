@@ -240,7 +240,7 @@ async fn profile_history(
     Ok((posts, navigation))
 }
 
-fn profile_controls(
+const fn profile_controls(
     viewer_id: Option<i64>,
     csrf: Option<&str>,
     profile_id: i64,
@@ -268,7 +268,7 @@ fn profile_controls(
 }
 
 /// A human-readable explanation for why a profile's activity is hidden.
-fn profile_state_note(
+const fn profile_state_note(
     is_suspended: bool,
     owner_or_admin: bool,
     relationship: social::ProfileRelationship,

@@ -22,17 +22,17 @@ The app includes its own database. You do not need a separate database server, a
 
 Open the [latest published release](https://github.com/csd113/RustPost/releases/latest), expand **Assets**, and download the archive for your computer. Choose the app archive, not GitHub's **Source code** download.
 
-The **v1.2.0** release workflow prepares these downloads. Use the filenames and checksum from the same published release. v1.1.0 uses this naming pattern with its own version number. [Release packaging](docs/development.md#release-packaging) lists the older names.
+The **v1.3.0** release workflow prepares these downloads. Use the filenames and checksum from the same published release. v1.1.0 uses this naming pattern with its own version number. [Release packaging](docs/development.md#release-packaging) lists the older names.
 
-| Your computer | v1.2.0 download |
+| Your computer | v1.3.0 download |
 | --- | --- |
-| Linux, Intel or AMD 64-bit | `rustpost-cli-v1.2.0-linux-x86_64.zip` |
-| Linux, ARM64 | `rustpost-cli-v1.2.0-linux-arm64.zip` |
-| macOS, Intel | `rustpost-cli-v1.2.0-macos-intel.zip` |
-| macOS, Apple silicon | `rustpost-cli-v1.2.0-macos-apple-silicon.zip` |
-| Windows, Intel or AMD 64-bit | `rustpost-cli-v1.2.0-windows-x86_64.zip` |
+| Linux, Intel or AMD 64-bit | `rustpost-cli-v1.3.0-linux-x86_64.zip` |
+| Linux, ARM64 | `rustpost-cli-v1.3.0-linux-arm64.zip` |
+| macOS, Intel | `rustpost-cli-v1.3.0-macos-intel.zip` |
+| macOS, Apple silicon | `rustpost-cli-v1.3.0-macos-apple-silicon.zip` |
+| Windows, Intel or AMD 64-bit | `rustpost-cli-v1.3.0-windows-x86_64.zip` |
 
-Download `SHA256SUMS.txt` from the same v1.2.0 release to [verify your download](docs/getting-started.md#verify-a-download). Extract the ZIP, then open a terminal **inside its version/platform folder**, beside `rustpost-cli` (or `rustpost-cli.exe`). The archive includes the executable, README, LICENSE, and CHANGELOG. Media conversion tools such as `ffmpeg` are optional and installed separately for native downloads.
+Download `SHA256SUMS.txt` from the same v1.3.0 release to [verify your download](docs/getting-started.md#verify-a-download). Extract the ZIP, then open a terminal **inside its version/platform folder**, beside `rustpost-cli` (or `rustpost-cli.exe`). The archive includes the executable, README, LICENSE, and CHANGELOG. Media conversion tools such as `ffmpeg` are optional and installed separately for native downloads.
 
 ### 2. Run it
 
@@ -66,10 +66,10 @@ Need more help? Read the [step-by-step setup and troubleshooting guide](docs/get
 ## What you can do
 
 - **Post and talk:** share short posts (280 characters by default), reply, quote, repost, like, and save private bookmarks.
-- **Share media:** upload images and videos; add a profile picture, banner, and bio.
+- **Share media:** upload images, videos, and Markdown attachments; add a profile picture, banner, and bio.
 - **Find people:** follow accounts, search posts and users, and read notifications.
 - **Choose what you see:** block or mute accounts, hide words, and require approval for new followers.
-- **Manage your account:** change your username, export or import your data, or request deletion with time to cancel.
+- **Manage your account:** change your username, set up an optional recovery phrase, export or import your data, or request deletion with time to cancel.
 - **Run your community:** manage users, publish announcements, pause posting, and create backups.
 
 See [Using RustPost](docs/account-and-instance-features.md) for everyday actions and their limits. Optional [Tor access](docs/operator-guide.md#tor--arti) lets people reach your site through an onion address.
@@ -102,7 +102,20 @@ Use **Theme** in the site header to switch between light and dark. RustPost reme
 
 These screenshots use fictional accounts and locally generated sample media. You can [run the same demo](docs/demo-preview.md) without using real account data.
 
-RustPost **1.2.0** adds drafts and scheduling, image descriptions, polls, better history and search, background media processing, deletion undo, and backup verification. Read [how to use these features and upgrade](docs/community-tools.md).
+RustPost **1.3.0** adds optional recovery phrases, styled Markdown attachment previews, stronger privacy protections, and safer posting, moderation, and backups. Read the [changelog](CHANGELOG.md) and [upgrade guide](docs/software-updates.md).
+
+## Privacy and outbound connections
+
+RustPost has no feature that reports visitor IP addresses or other identifying
+connection data to government agencies, the project, or services outside the
+operator's hosting setup. This describes what the app sends, not what a hosting
+provider, reverse proxy, or administrator may collect or share.
+
+RustPost does not log visitor IP addresses or forwarded client addresses. Login, password-reset, registration, and anonymous-post throttles that use client addresses keep their records only in process memory; those limits reset on restart. Normal account-based action limits do not store a client address. RustPost does not produce request access logs or log Tor visitor details, relay/circuit data, or onion addresses. An operator can still view the instance's own onion endpoint and service status.
+
+RustPost has no telemetry, analytics, crash reporting, installation heartbeat, or automatic vendor update checks. If enabled, the Tor service connects to the Tor network to operate. An administrator can explicitly request GitHub release information. For YouTube titles, the server sends the public video ID through its own connection, with RustPost's user agent, not the visitor's IP, credentials, or headers. Viewing a RustPost post doesn't load YouTube content; opening YouTube or deliberately playing an embed connects your browser to YouTube.
+
+These guarantees apply to builds from this source, not to older releases, reverse proxies, hosting systems, external sites, or browser extensions. On upgrade RustPost removes old client-address throttle records from the live database; it does not rewrite prior logs, exports, backups, or filesystem snapshots.
 
 ## Manage your site
 
@@ -110,7 +123,7 @@ Sign in as an administrator and open **Admin**. Use **Deep server settings** to 
 
 New registrations are enabled by default; anonymous posting and automatic backups are disabled. You can close registration, rename the site, and adjust post or upload limits. The [operator guide](docs/operator-guide.md) explains these tasks and where your data lives.
 
-**Admin → Software updates** in v1.2.0 checks GitHub and links to a newer stable release. Installation is manual. Follow the [update guide](docs/software-updates.md) to preserve your data.
+**Admin → Software updates** in v1.3.0 checks GitHub and links to a newer stable release. Installation is manual. Follow the [update guide](docs/software-updates.md) to preserve your data.
 
 ## Documentation
 
@@ -129,7 +142,7 @@ New registrations are enabled by default; anonymous posting and automatic backup
 
 Reading a README from an extracted app archive? The full guides and screenshots are available in the [online repository](https://github.com/csd113/RustPost/tree/dev).
 
-These guides describe **v1.2.0** and identify older-release differences where needed. A development build can report the same package version as a release while containing different commits; record the source commit with your build. Download availability is determined by the published release page.
+These guides describe **v1.3.0** and identify older-release differences where needed. A development build can report the same package version as a release while containing different commits; record the source commit with your build. Download availability is determined by the published release page.
 
 RustPost is designed for a single community. Search and reporting tools are basic, media conversion happens during upload, and broader accessibility review remains outstanding. For public deployments, read the [security and dependency notes](docs/deployment.md#security-and-dependency-review).
 

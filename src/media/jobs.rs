@@ -26,6 +26,9 @@ struct Work {
 }
 
 /// Called after acquiring the instance's exclusive server-runtime lock.
+///
+/// # Errors
+/// Returns an error if interrupted conversion work cannot be recovered.
 pub async fn recover(pool: &SqlitePool) -> anyhow::Result<()> {
     pool.call(|conn| {
         let tx=conn.transaction()?;
@@ -36,6 +39,9 @@ pub async fn recover(pool: &SqlitePool) -> anyhow::Result<()> {
     }).await
 }
 
+/// # Errors
+/// Returns an error if the queue is full, the upload is ineligible, the retry limit was
+/// reached or the database update fails.
 pub async fn retry(
     pool: &SqlitePool,
     settings: &Settings,
@@ -63,6 +69,8 @@ pub async fn retry(
     }).await
 }
 
+/// # Errors
+/// Returns an error if the worker cannot claim or process the next conversion job.
 pub async fn process_next(
     pool: &SqlitePool,
     settings: &Settings,

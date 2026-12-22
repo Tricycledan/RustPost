@@ -4,7 +4,7 @@ Start RustPost, sign in as your administrator, and open **Admin**. You can manag
 
 [All guides](README.md) · [Settings](#configuration) · [Backups](#backup-and-restore) · [Commands](#cli-reference) · [Public deployment](deployment.md) · [Updates](software-updates.md)
 
-This guide describes **v1.2.0**. Older v1.0.0 differs in some operational behavior; in particular, v1.1.0 requires restoring with the server stopped.
+This guide describes **v1.3.0**. Older v1.0.0 differs in some operational behavior; in particular, v1.1.0 requires restoring with the server stopped.
 
 ## Everyday administration
 
@@ -89,6 +89,12 @@ Replace `USERNAME` with the administrator's username. On Windows, use `.\rustpos
 
 For someone else's ordinary account, the **Users** page can require a password change or revoke their active sessions. See [account controls](account-reference.md#admin-forced-password-reset-31) for what those actions allow and restrict.
 
+### Users who forget their password
+
+Users can set up an optional [recovery phrase](account-and-instance-features.md#recover-a-forgotten-password) and reset their own password with it. A required password change does not help someone who forgot their password, because it asks for the current one. Without the phrase, there is no self-service recovery, and RustPost has no command to reset an ordinary user's password. You cannot look up a phrase or create one for someone else. Never ask a user to send you theirs.
+
+The administrator commands above are separate. They neither need nor change a recovery phrase.
+
 ### Password input for automation
 
 Version 1.1.0 supports `create-admin USERNAME --password-stdin` and `reset-admin-password USERNAME --password-stdin`. They read one UTF-8 line, up to 4096 bytes, from redirected input. Supply it from a protected file or secret-management tool; avoid literal passwords in commands or shell history. Legacy positional passwords still work but can appear in process listings.
@@ -119,7 +125,9 @@ This checks every file hash, archive paths/types, settings, database integrity a
 
 ### Restore with the server stopped
 
-Restoring replaces site data with the archive's contents. First preserve a separate backup of the current site and keep the restore archive outside the folders being replaced.
+Use the same `--data-dir`, `--config` and Tor-key choice for verification and restore. Both commands check the destination against the archived settings. Use separate, non-overlapping paths for settings, uploads, assets, backups and Tor state. External settings must be on the same filesystem as the data directory so they can be moved back on failure.
+
+A full-site restore replaces settings, the database and all four upload directories, including explicitly empty ones. It replaces assets only when the archive declares that directory. An absent or empty onion identity is skipped even with `--include-tor-keys`. Without a selected identity, settings that would switch an existing local identity are refused. The safety archive goes in the original backup directory. The next startup uses the restored settings. First preserve a separate backup of the current site and keep the restore archive outside the folders being replaced.
 
 1. Stop RustPost and wait for it to exit. Stop any supervisor that would restart it.
 2. From the executable's folder, restore to the original data directory:
@@ -131,9 +139,11 @@ Restoring replaces site data with the archive's contents. First preserve a separ
 
 3. If restore and validation succeed, start it again with the usual `serve` command. Verify accounts, posts, and media in the browser.
 
+A restore also brings back the passwords and recovery phrases from the time of the backup. A phrase used or replaced since then works again, so ask affected users to replace theirs.
+
 Replace the archive path with your file. On Windows, use `.\rustpost-cli.exe` and a quoted Windows path if needed. Use the [Docker restore procedure](docker.md#backing-up-and-restoring) for a container.
 
-**Version 1.1.0 disables browser/live restore** and takes a server lock during terminal restore. Older v1.0.0 guides described uploading a restore archive in Admin; that is not the current flow. If restore reports a recovery directory or rollback failure, preserve all recovery files and investigate the error before restarting. Startup deliberately refuses unresolved restore recovery state.
+**Version 1.1.0 disables browser/live restore** and takes a server lock during terminal restore. Older v1.0.0 guides described uploading a restore archive in Admin; that is not the current flow. If rollback fails, keep the server stopped. Preserve the incoming archive, the safety archive and the entire `.rustpost-restore-rollback-*` directory. Its `recovery-paths.txt` maps preserved components to their original locations, including external settings. Reconcile the whole set before restarting. Startup deliberately refuses unresolved restore recovery state.
 
 ### Tor keys and backup contents
 
@@ -169,7 +179,7 @@ Post attachments enter a durable background queue; the original is available imm
 
 At startup RustPost checks FFmpeg’s encoders and output formats. WebP images and avatars require `libwebp` and the WebP muxer. WebM requires `libvpx-vp9`, `libopus` for audio, and the WebM muxer. RustPost does not inspect individual uploads for audio, so a missing `libopus` leaves even silent videos in their original format. If inspection fails or a listing is truncated, RustPost keeps the originals and skips conversion.
 
-Check **Health** for missing encoders or muxers, **Media processing** for your uploads and retries, and the admin **Media jobs** page for outcomes. `media.keep_original_uploads` controls retention alongside successful conversions and is false by default. Upload limits and encoding quality are listed in the [configuration reference](admin-configuration-audit.md).
+Check **Health** for missing encoders or muxers, **Media processing** for your uploads and retries, and the admin **Media jobs** page for outcomes. `media.keep_original_uploads` controls retention alongside successful conversions and is false by default. A retained original stays available at its own URL to anyone who can see the post. RustPost asks FFmpeg to handle metadata but checks only the size and format of its output, so do not treat conversion as metadata removal. Upload limits and encoding quality are listed in the [configuration reference](admin-configuration-audit.md).
 
 ## Tor / Arti
 
@@ -219,7 +229,7 @@ Prefix each command with the executable and your data directory, for example `./
 
 Global console options are `--console auto|tui|plain|off` and `--ascii`. `--config PATH` selects a settings file; `--data-dir PATH` selects site storage. Put both path options before the subcommand. They do not override individual settings. See the [terminal guide](terminal-console.md) for controls and measurement limits.
 
-`check` reports missing fresh databases, pending migrations from recognized older database formats, and optional FFmpeg absence without treating them as corruption. It describes database compatibility using RustPost release names. It exits nonzero for incompatible or unreadable databases and layout conflicts. A legacy database is inspected in place.
+`check` reports missing fresh databases, pending migrations from recognized older database formats, and optional FFmpeg absence without treating them as corruption. It describes database compatibility using RustPost release names. It exits nonzero for incompatible or unreadable databases and layout conflicts. A legacy database is inspected using a private copy. See [legacy upgrade recovery](runtime-data.md#upgrading-a-legacy-database).
 
 ## Further reference
 

@@ -2,6 +2,8 @@
 
 use super::*;
 
+/// # Errors
+/// Returns an error if the database format is unsupported or a migration cannot be committed.
 pub async fn migrate(pool: &Db) -> anyhow::Result<()> {
     migrate_from(pool).await.map(|_| ())
 }
@@ -12,7 +14,11 @@ pub async fn migrate_from(pool: &Db) -> anyhow::Result<Option<&'static str>> {
         let state = migration_state(&tx)?;
         let source = state.source_format();
         ensure_release_baseline(&tx, state)?;
+        let purged = crate::rate_limit::purge_legacy_private_history(&tx)?;
         tx.commit()?;
+        if purged != 0 {
+            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
+        }
         Ok(source)
     })
     .await
@@ -22,6 +28,7 @@ fn ensure_release_baseline(conn: &Connection, state: MigrationState) -> anyhow::
     match state {
         MigrationState::Empty => initialize_release_baseline(conn)?,
         MigrationState::Baseline => {}
+        MigrationState::ReleaseVersion6 => migrate_release_v6_to_current(conn)?,
         MigrationState::ReleaseVersion5 => migrate_release_v5_to_current(conn)?,
         MigrationState::ReleaseVersion4 => migrate_release_v4_to_current(conn)?,
         MigrationState::ReleaseVersion3 => migrate_release_v3_to_current(conn)?,
@@ -68,6 +75,9 @@ pub(super) fn migration_state(conn: &Connection) -> anyhow::Result<MigrationStat
     };
     if versions == [CURRENT_SCHEMA_VERSION] {
         return Ok(MigrationState::Baseline);
+    }
+    if versions == [RELEASE_V6_SCHEMA_VERSION] {
+        return Ok(MigrationState::ReleaseVersion6);
     }
     if versions == [RELEASE_V5_SCHEMA_VERSION] {
         return Ok(MigrationState::ReleaseVersion5);
@@ -197,5 +207,13 @@ pub(super) fn migrate_release_v4_to_current(conn: &Connection) -> anyhow::Result
 /// Record committed file cleanup separately from the rows it outlives.
 pub(super) fn migrate_release_v5_to_current(conn: &Connection) -> anyhow::Result<()> {
     conn.execute_batch(RELEASE_V6_SCHEMA)?;
+    reset_schema_migrations_to(conn, RELEASE_V6_SCHEMA_VERSION)?;
+    migrate_release_v6_to_current(conn)
+}
+
+/// Adds the one-way verifiers for optional account recovery phrases. Existing
+/// accounts stay unenrolled until their owner opts in.
+pub(super) fn migrate_release_v6_to_current(conn: &Connection) -> anyhow::Result<()> {
+    conn.execute_batch(RELEASE_V7_SCHEMA)?;
     reset_schema_migrations(conn)
 }

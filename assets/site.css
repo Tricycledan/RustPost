@@ -51,7 +51,7 @@ nav button{border-color:transparent;background:transparent;color:var(--link-stro
 .poll fieldset{border:0;padding:0;margin:0}.poll form+form{margin-top:.6rem}
 .composer details{margin:.8rem 0}.composer details summary{cursor:pointer;font-weight:700}
 [data-image-descriptions]{display:grid;gap:.7rem;margin:.5rem 0}
-[data-image-descriptions] fieldset{border:1px solid var(--border);border-radius:8px;padding:.7rem}
+:is([data-image-descriptions],[data-saved-descriptions]) fieldset{border:1px solid var(--border);border-radius:8px;padding:.7rem}
 [data-image-descriptions] img{display:block;max-width:100%;height:auto;max-height:16rem;object-fit:contain;margin:.5rem 0}
 [data-image-descriptions] label,[data-retained-image] label{display:block}
 [data-image-descriptions] textarea,[data-retained-image] textarea{display:block;width:100%;box-sizing:border-box}
@@ -94,3 +94,4 @@ button[aria-disabled=true]{cursor:wait}
 .markdown-attachment .markdown-read:hover{background:var(--brand-hover)}
 .nsfw-toggle:not(:checked)+.nsfw-media-frame .markdown-attachment{visibility:hidden}
 @media(max-width:36rem){.markdown-attachment strong{flex-basis:100%}}
+.recovery-panel{max-width:46rem}.recovery-panel h2{margin:1.1rem 0 .2rem;font-size:1.05rem}.recovery-panel li{margin:.35rem 0}.recovery-phrase{margin:.9rem 0;padding:.9rem;border:2px solid var(--border-strong);border-radius:8px;background:var(--surface-subtle);color:var(--text-strong);font:600 1.15rem/1.8 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;word-spacing:.35rem;overflow-wrap:break-word;user-select:all}.onboarding-recovery{margin-top:1rem;border-top:1px solid var(--border);padding-top:.85rem}.onboarding-recovery h2{margin:0;font-size:1.05rem}

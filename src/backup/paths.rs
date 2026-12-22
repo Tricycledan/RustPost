@@ -16,6 +16,9 @@ pub(super) fn validate_entry_path(
     validate_archive_path_text(raw, entry_type.is_dir(), include_tor_keys)
 }
 
+/// # Errors
+/// Returns an error for non-UTF-8 or unsafe paths and for Tor content without explicit
+/// consent.
 pub fn validate_archive_path(path: &Path, include_tor_keys: bool) -> anyhow::Result<()> {
     let text = path
         .to_str()
@@ -144,7 +147,7 @@ pub(super) fn required_archive_dirs(include_tor_keys: bool) -> Vec<&'static str>
     dirs
 }
 
-pub(super) fn component_for_archive_path(path: &str) -> &str {
+pub(super) fn component_for_archive_path(path: &str) -> &'static str {
     if path == "db" || path.starts_with("db/") {
         "database"
     } else if path == "settings.toml" {

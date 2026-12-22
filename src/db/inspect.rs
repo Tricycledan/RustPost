@@ -4,15 +4,21 @@ use std::fmt::Write as _;
 
 use super::*;
 
+/// # Errors
+/// Returns an error if the database worker cannot inspect the schema.
 pub async fn schema_report(pool: &Db) -> anyhow::Result<SchemaReport> {
     pool.call(|conn| inspect_schema(conn)).await
 }
 
+/// # Errors
+/// Returns an error if the database cannot be opened read-only or inspected.
 pub fn schema_report_from_path(path: &Path) -> anyhow::Result<SchemaReport> {
     let conn = open_read_only_connection(path)?;
     inspect_schema(&conn)
 }
 
+/// # Errors
+/// Returns an error if the migration state or schema objects cannot be inspected.
 pub fn adoptable_schema_summary_from_path(path: &Path) -> anyhow::Result<Option<String>> {
     let conn = open_read_only_connection(path)?;
     let state = migration_state(&conn)?;
@@ -21,11 +27,10 @@ pub fn adoptable_schema_summary_from_path(path: &Path) -> anyhow::Result<Option<
     };
 
     // The current migration creates these objects without IF NOT EXISTS.
-    if user_schema_objects(&conn)?.iter().any(|object| {
-        schema::V6_ADDITIONS.contains(&object.as_str())
-            || (!matches!(state, MigrationState::ReleaseVersion5)
-                && schema::V5_ADDITIONS.contains(&object.as_str()))
-    }) || !inspect_migration_candidate(&conn, &state)?.is_empty()
+    if user_schema_objects(&conn)?
+        .iter()
+        .any(|object| added_since_v4(&state, object))
+        || !inspect_migration_candidate(&conn, &state)?.is_empty()
     {
         return Ok(None);
     }
@@ -34,6 +39,18 @@ pub fn adoptable_schema_summary_from_path(path: &Path) -> anyhow::Result<Option<
     )))
 }
 
+/// Whether a migration from this format to the current one creates the named
+/// version 5, 6 or 7 object. Those migrations expect the name to be unused.
+fn added_since_v4(state: &MigrationState, name: &str) -> bool {
+    let has_v6 = matches!(state, MigrationState::ReleaseVersion6);
+    let has_v5 = has_v6 || matches!(state, MigrationState::ReleaseVersion5);
+    schema::V7_ADDITIONS.contains(&name)
+        || (!has_v6 && schema::V6_ADDITIONS.contains(&name))
+        || (!has_v5 && schema::V5_ADDITIONS.contains(&name))
+}
+
+/// # Errors
+/// Returns an error if schema inspection fails or the schema is incompatible.
 pub fn validate_schema(conn: &Connection) -> anyhow::Result<()> {
     let report = inspect_schema(conn)?;
     if report.is_compatible() {
@@ -45,14 +62,20 @@ pub fn validate_schema(conn: &Connection) -> anyhow::Result<()> {
     );
 }
 
+/// # Errors
+/// Returns an error if the schema cannot be inspected or restored without normalization.
 pub fn validate_restorable_schema(conn: &Connection) -> anyhow::Result<()> {
     validate_or_normalize_restorable_schema(conn, false)
 }
 
+/// # Errors
+/// Returns an error if the schema is unsupported or migration or validation fails.
 pub fn normalize_restorable_schema(conn: &Connection) -> anyhow::Result<()> {
     validate_or_normalize_restorable_schema(conn, true)
 }
 
+/// # Errors
+/// Returns an error if the schema version cannot be determined.
 pub fn schema_version_from_connection(conn: &Connection) -> anyhow::Result<i64> {
     if !table_exists(conn, "schema_migrations")? {
         anyhow::bail!("database has no schema_migrations table");
@@ -81,6 +104,10 @@ pub(super) fn validate_or_normalize_restorable_schema(
     }
     match state {
         MigrationState::Baseline => validate_schema(conn),
+        MigrationState::ReleaseVersion6 => {
+            migrate_release_v6_to_current(conn)?;
+            validate_schema(conn)
+        }
         MigrationState::ReleaseVersion5 => {
             migrate_release_v5_to_current(conn)?;
             validate_schema(conn)
@@ -203,9 +230,7 @@ fn inspect_migration_candidate(
                 .strip_prefix("missing table ")
                 .or_else(|| issue.strip_prefix("missing index "))
                 .is_some_and(|name| {
-                    schema::V6_ADDITIONS.contains(&name)
-                        || (!matches!(state, MigrationState::ReleaseVersion5)
-                            && schema::V5_ADDITIONS.contains(&name))
+                    added_since_v4(state, name)
                         || (add_embeds && schema::V2_ADDITIONS.contains(&name))
                         || (add_release_indexes && schema::V3_ADDITIONS.contains(&name))
                         || (add_account_lifecycle && schema::V4_ADDITIONS.contains(&name))

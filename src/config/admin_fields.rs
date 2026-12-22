@@ -84,6 +84,9 @@ macro_rules! admin_fields {
             #[must_use]
             pub fn submitted_value(&self, field: DeepSettingsField) -> &str { match field { $(DeepSettingsField::$variant => &self.$name,)* } }
         }
+        /// # Errors
+        /// Returns an error if a submitted field cannot be parsed or the resulting settings
+        /// are invalid.
         pub fn parse_deep_settings_form(form: &DeepSettingsForm, current: &Settings) -> anyhow::Result<DeepSettingsValues> {
             let values = DeepSettingsValues { $($name: SettingsValue::parse(&form.$name, DeepSettingsField::$variant)?,)* };
             values.apply_to(current).validate().map_err(|error| {
@@ -152,7 +155,7 @@ admin_fields! {
     RepliesPerMinute, replies_per_minute: i64, moderation.replies_per_minute, "Reply rate limit", "Replies per account per minute; values of 0 or less block replies.", Number, [];
     RepostsPerMinute, reposts_per_minute: i64, moderation.reposts_per_minute, "Repost rate limit", "Reposts per account per minute; values of 0 or less block reposts.", Number, [];
     AccountCreationsPerIpPerDay, account_creations_per_ip_per_day: i64, moderation.account_creations_per_ip_per_day, "Registration rate limit", "Registrations per client IP per day; values of 0 or less block registration.", Number, [];
-    FailedLoginAttemptsPer15M, failed_login_attempts_per_15m: i64, moderation.failed_login_attempts_per_15m, "Failed login rate limit", "Failed logins per client IP per 15 minutes; values of 0 or less block login.", Number, [];
+    FailedLoginAttemptsPer15M, failed_login_attempts_per_15m: i64, moderation.failed_login_attempts_per_15m, "Failed login rate limit", "Failed logins per client IP per 15 minutes. Password reset attempts have a separate count with the same limit. Values of 0 or less block both.", Number, [];
     AnonymousPostsPerIpPerHour, anonymous_posts_per_ip_per_hour: i64, moderation.anonymous_posts_per_ip_per_hour, "Anonymous posting rate limit", "Anonymous posts per client IP per hour; values of 0 or less block posting.", Number, [];
     TorEnabled, tor_enabled: bool, tor.enabled, "Enable onion service", "Start Arti on restart. If bootstrap fails, the public HTTP listener stays available unless onion-only mode is enabled.", Boolean, [serde(default = "unchecked")];
     TorOnly, tor_only: bool, tor.tor_only, "Onion access only", "Disable the public HTTP listener. Requires the onion service. RustPost stops if Arti cannot start. Verify onion access before enabling.", Boolean, [serde(default = "unchecked")];

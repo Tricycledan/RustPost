@@ -17,7 +17,7 @@ cargo build --locked --release --bin rustpost-cli
 
 On Windows, run `.\target\release\rustpost-cli.exe --data-dir .\rustpost-data serve`. Follow the terminal's administrator prompts and visit **[http://127.0.0.1:8080](http://127.0.0.1:8080)**. The [first-run guide](getting-started.md) applies after the build.
 
-`dev` is the current development branch. It can contain changes that are not in a published release, even when `--version` prints the same package version as a release (currently 1.2.0). Record `git rev-parse HEAD` with a build. To reproduce a release, check out that release's tag instead of assuming dev has the same content.
+`dev` is the current development branch. It can contain changes that are not in a published release, even when `--version` prints the same package version as a release. Record `git rev-parse HEAD` with a build. To reproduce a release, check out that release's tag instead of assuming dev has the same content.
 
 RustPost uses SQLite and server-rendered HTML, CSS, and JavaScript. There is no separate database server or frontend build step. `ffmpeg` is optional for ordinary operation and required for the [demo's sample-video generation](demo-preview.md).
 
@@ -35,6 +35,7 @@ RustPost uses SQLite and server-rendered HTML, CSS, and JavaScript. There is no 
 | Database and migrations | `src/db/` |
 | Posts, follows, and notifications | `src/social/` |
 | Accounts and portability | `src/account.rs`, `src/portability/` |
+| Account recovery phrases | `src/recovery.rs`, `src/server/recovery_routes.rs`, `src/render/recovery.rs` |
 | Media | `src/media/`, `src/ffmpeg.rs` |
 | Backups | `src/backup/` |
 | Tor and release discovery | `src/tor.rs`, `src/updates.rs` |
@@ -68,7 +69,7 @@ cargo doc --locked --workspace --all-features --no-deps
 Remove-Item Env:RUSTDOCFLAGS
 ```
 
-[Cargo.toml](../Cargo.toml) sets the same rustc and Clippy errors for local and CI builds. [rustfmt.toml](../rustfmt.toml) pins the 2024 style. The [lint inventory](clippy-inventory.md) explains the rule selection, remaining test exception and formatting coverage.
+[Cargo.toml](../Cargo.toml) sets the same rustc and Clippy errors for local and CI builds. [rustfmt.toml](../rustfmt.toml) pins the 2024 style. The [lint inventory](clippy-inventory.md) explains the rule selection, current exceptions and formatting coverage.
 
 Review `cargo audit --file Cargo.lock` separately (requires `cargo-audit`). Advisory review is not evidence of functional correctness, and passing CI is not a clean dependency-audit claim. See [dependency notes](deployment.md#security-and-dependency-review).
 
@@ -84,7 +85,7 @@ For setup changes, use a fresh disposable data directory to check `init`, `check
 
 **Older v1.0.0** uses `rustpost-linux-x86_64.tar.gz`, `rustpost-linux-aarch64.tar.gz`, `rustpost-macos-aarch64.tar.gz` (Apple silicon), and `rustpost-windows-x86_64.zip`, each with a matching `.sha256` file. These archives contain a `rustpost` folder. Those existing artifacts are not renamed by changing the workflow.
 
-The **v1.2.0 release workflow** prepares these five ZIP patterns for a `vVERSION` tag (`VERSION` is `1.2.0` for this release):
+The **v1.3.0 release workflow** prepares these five ZIP patterns for a `vVERSION` tag (`VERSION` is `1.3.0` for this release):
 
 | Platform | Archive pattern |
 | --- | --- |

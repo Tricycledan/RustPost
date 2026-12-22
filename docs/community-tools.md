@@ -1,6 +1,6 @@
-# Drafts, conversations, and reliable posting in 1.2.0
+# Drafts, conversations, and reliable posting in 1.3.0
 
-These features are prepared on `dev` for 1.2.0. Check the published release page before downloading; a version bump does not publish a release.
+This guide covers current posting and community tools in RustPost 1.3.0, including features introduced in earlier releases.
 
 ## Save or schedule a post
 
@@ -54,6 +54,8 @@ For example, `garden from:alice after:2026-11-01 has:image`. Search uses the exi
 
 Accepted post attachments become usable in their original format before optional FFmpeg conversion. **Media processing** shows your uploads' state and allows retries after failures. A single worker accepts at most 128 pending/running conversions, makes up to three automatic attempts with backoff, and stops after nine total attempts including explicit retries. Restart recovers interrupted work without discarding originals. Conversion publication is atomic with the media record, and deleting an upload cannot leave a worker publishing a stale result.
 
+See [Check files for private details](account-and-instance-features.md#check-files-for-private-details) before attaching something sensitive.
+
 FFmpeg remains optional. Missing encoders or conversion failure leave an allowed original available; browser codec support varies. Profile images/banners still use the existing bounded upload-time conversion. Successful conversions follow `media.keep_original_uploads`. Identical files can share a conversion while retaining each upload's description and visibility rules.
 
 ## Undo your own deletion
@@ -66,7 +68,7 @@ After expiry, cleanup runs in the background. Operator downtime can delay physic
 
 Back up the complete site before upgrading. Startup migrates supported older databases to the current format in one transaction, preserving existing posts and media. RustPost v1.0.0 and v1.1.0 share a database format, so migration messages name both releases. Supported pre-release databases use a legacy label. Existing settings receive safe defaults for new fields.
 
-The internal migration ledger uses schema 4 for the shared v1.0.0/v1.1.0 format and schema 5 for the original v1.2.0 release. Schema 6 adds a queue for [committed media cleanup](runtime-data.md#media-deletion-records-and-rollback). Downgrading requires the matching older binary and a pre-upgrade full-site backup. Backup format **1** and account archive format **1** are unchanged.
+The internal migration ledger uses schema 4 for the shared v1.0.0/v1.1.0 format and schema 5 for the original v1.2.0 release. Schema 6 adds a queue for [committed media cleanup](runtime-data.md#media-deletion-records-and-rollback). Schema 7, the current version, adds verifiers for optional [account recovery phrases](account-reference.md#recovery-phrases-81); no account is enrolled by the upgrade. Downgrading requires the matching older binary and a pre-upgrade full-site backup. Backup format **1** and account archive format **1** are unchanged.
 
 Full-site backups include drafts, schedules, polls/votes, media work, and recovery state. Account export/import remains a selected-content format: it does **not** transfer drafts, schedules, poll definitions/votes, or deletion recovery. Exported poll post text/media can transfer without its poll. Use a full-site backup to preserve these features.
 
@@ -88,6 +90,6 @@ Backup capture freezes the SQLite snapshot and its referenced immutable media, t
 
 `GET /health/live` returns a minimal liveness response. `GET /health/ready` checks the database with a two-second bound and returns 503 during capture/busy/unavailable states. Both use `Cache-Control: no-store` and reveal no configuration or content. Readiness does not prove external Tor reachability, free disk capacity, or FFmpeg support.
 
-YouTube playback sends only this site's origin to the embedded YouTube player using an iframe-specific referrer policy; the page-wide `same-origin` policy and no-referrer external thumbnails/links remain. Privacy extensions, enterprise policies, proxies that rewrite headers, and Tor Browser restrictions can still prevent external embeds. Opening the external link remains available.
+YouTube link cards do not load an external image or player while a reader views a post. If someone deliberately plays an embed, their browser connects to YouTube and the iframe referrer policy shares the site's origin, not the post URL. The separate link opens YouTube with no referrer. Server-side title lookups use the public video ID and the server's own connection, not the visitor's IP address, credentials or request headers. Privacy extensions, enterprise policies, proxies that rewrite headers, and Tor Browser restrictions can still prevent external embeds.
 
 Use a canonical absolute data-directory path without `..` components. The existing safe-deletion checks reject media paths containing parent components; resolve such paths before first use.

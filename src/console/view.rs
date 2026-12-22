@@ -411,7 +411,7 @@ fn configuration_rows(context: &Context) -> Vec<String> {
     rows
 }
 
-fn endpoint_label(phase: super::Phase) -> &'static str {
+const fn endpoint_label(phase: super::Phase) -> &'static str {
     match phase {
         super::Phase::Starting(_) => "BOUND; awaiting service start",
         super::Phase::Listening => "BOUND",

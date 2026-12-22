@@ -45,6 +45,7 @@ impl YoutubeEmbed {
         }
     }
 
+    #[must_use]
     pub fn display_title(&self) -> &str {
         self.title.as_deref().unwrap_or(FALLBACK_TITLE)
     }
@@ -55,6 +56,7 @@ struct OembedResponse {
     title: Option<String>,
 }
 
+#[must_use]
 pub fn embeds_for_text(text: &str) -> Vec<YoutubeEmbed> {
     let mut embeds = Vec::new();
     let mut seen_video_ids = BTreeSet::new();
@@ -83,6 +85,7 @@ pub async fn metadata_for_embeds(embeds: Vec<YoutubeEmbed>) -> Vec<YoutubeEmbed>
     join_all(embeds.into_iter().map(fetch_embed_title)).await
 }
 
+#[must_use]
 pub fn embed_from_stored(video_id: &str, title: Option<String>) -> Option<YoutubeEmbed> {
     let video_id = valid_youtube_video_id(video_id)?;
     Some(YoutubeEmbed::new(
@@ -166,11 +169,11 @@ fn youtube_candidate_from_word(word: &str) -> Option<&str> {
     (!candidate.is_empty()).then_some(candidate)
 }
 
-fn is_url_leading_trim_char(ch: char) -> bool {
+const fn is_url_leading_trim_char(ch: char) -> bool {
     matches!(ch, '<' | '(' | '[' | '{' | '"' | '\'')
 }
 
-fn is_url_trailing_trim_char(ch: char) -> bool {
+const fn is_url_trailing_trim_char(ch: char) -> bool {
     matches!(
         ch,
         '.' | ',' | '!' | '?' | ':' | ';' | ')' | ']' | '}' | '>' | '"' | '\''

@@ -6,6 +6,7 @@
 cargo fmt --all --check
 cargo clippy --locked --workspace --all-targets
 cargo clippy --locked --workspace --all-targets --all-features
+cargo clippy --workspace --all-targets --all-features -- -D warnings -D clippy::all -D clippy::pedantic -D clippy::nursery -D clippy::cargo
 cargo test --locked --workspace --all-features
 RUSTDOCFLAGS='-D warnings' cargo doc --locked --workspace --all-features --no-deps
 ```
@@ -17,17 +18,23 @@ RUSTDOCFLAGS='-D warnings' cargo doc --locked --workspace --all-features --no-de
 - [CI](../.github/workflows/ci.yml) and [release quality](../.github/workflows/release.yml) run formatting, Clippy and strict rustdoc on Linux x86_64. CI also lints the Windows console, signal, disk-space and PowerShell branches in the existing Windows x86_64 MSVC job. The native build/test matrix includes Linux x86_64 and ARM64 GNU, Intel and Apple silicon macOS, and Windows x86_64 MSVC. Only a Clippy run on the selected platform checks its active conditional code. The local audit used `aarch64-apple-darwin`.
 - Rustc warnings and `clippy::all` are errors, including in tests. Unsafe code remains forbidden. The existing `unwrap_used`, `expect_used`, `panic`, `todo` and `unimplemented` denials remain. Unknown, renamed or removed lints and unfulfilled expectations fail the build. Clippy rejects item-level allowances and missing reasons. No project-owned `allow` attributes remain.
 - The pin's `rustc -W help` and `clippy-driver -W help` describe the rules. We reviewed 145 pedantic, 52 nursery, 135 restriction and five Cargo lints. The manifest names 53 individual Clippy rules alongside `all`. They cover lossy conversions, string boundaries, error handling, state transitions, lock lifetimes, async work, unnecessary allocations, dependency declarations and test hygiene. Normal Clippy checks include locks and mutable borrows held across await.
-- No nested manifests, workspace or target lint overrides, Cargo aliases, Clippy configuration files, warning caps, CI `-A` flags or lint steps with tolerated failures were found. The platform dependency tables select crates, not lint settings. The shell entrypoint, container build and packaging scripts do not override lints. The separate [dependency advisory report](../.github/workflows/audit.yml) lets the scanner report findings and requires a valid report. Its result does not establish a clean advisory scan.
+- No nested manifests, workspace or target lint overrides, Cargo aliases, warning caps, CI `-A` flags or lint steps with tolerated failures were found. The platform dependency tables select crates, not lint settings. The shell entrypoint, container build and packaging scripts do not override lints. The separate [dependency advisory report](../.github/workflows/audit.yml) lets the scanner report findings and requires a valid report. Its result does not establish a clean advisory scan.
 
-## Remaining exception
+## Current exceptions
 
-| Lint | Smallest scope | Evidence and reason |
+The additional local Clippy command above also checks pedantic, nursery and Cargo lints. CI uses the manifest policy. The source keeps the following expectations on individual items. An expectation that no longer fires fails the lint check.
+
+| Lint | Scope | Reason |
 | --- | --- | --- |
-| `clippy::exit` | [src/account/interruption_tests.rs](../src/account/interruption_tests.rs#L74-L78), one `std::process::exit(42)` statement | One diagnostic without the expectation. The recovery test's child process must exit without running transaction or cleanup destructors to exercise interruption before and after commit. |
+| `clippy::exit` | One child exit in each of the [account](../src/account/interruption_tests.rs) and [SQLite relocation](../src/runtime/layout/tests.rs) interruption tests | Skipping destructors simulates process loss. |
+| `clippy::struct_excessive_bools` | `AccountSettings`, `PostSettings`, `MediaSettings` and `ParsedProfileUpdate` | Existing TOML switches and form checkboxes have independent values. |
+| `clippy::struct_excessive_bools` | `AdminUserInvestigation`, `CurrentUser`, `PostView`, `ProfileRelationship` and `PostActions` | Account status, viewer actions and permissions can coexist. Combining them into mutually exclusive states would lose valid combinations. |
 
-There are no application, generated-code or third-party exceptions in the tracked Rust sources.
+[clippy.toml](../clippy.toml) lists the 49 crate names for which the locked dependency graph requires multiple versions. The exception applies by name, including future versions of those crates. Other names still trigger `clippy::multiple_crate_versions` in the additional local check. Review the list with `cargo tree --locked --duplicates --target all` when updating dependencies and drop exceptions as the version ranges converge.
 
 ## Baseline and removal probes
+
+The following sections describe the historical audit. Its counts, line numbers and exception removals refer to the revisions reviewed at that time.
 
 At [dd14f58](https://github.com/csd113/RustPost/tree/dd14f589123e8eafd57fee48777961c0af68bd67), formatting, default Clippy and the previous CI command produced zero diagnostics on the local host. The old manifest denied five Clippy rules and forbade unsafe code. Other warnings failed only with the extra CI flags. The [previous inventory](https://github.com/csd113/RustPost/blob/dd14f589123e8eafd57fee48777961c0af68bd67/docs/clippy-inventory.md) records the earlier issue #47 work.
 

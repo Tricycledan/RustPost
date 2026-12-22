@@ -11,6 +11,10 @@ use super::*;
 /// fails the copied files are removed. Imported follows respect protected
 /// accounts by creating pending requests, and archives cannot change the
 /// destination username, password, or administrator status.
+///
+/// # Errors
+/// Returns an error for invalid archive contents, exceeded limits or failure to install the
+/// imported records and media.
 pub async fn import_account(
     pool: &SqlitePool,
     paths: &RuntimePaths,
@@ -157,32 +161,7 @@ pub(super) fn extract_archive(
             }
             documents.insert(name, bytes);
         } else if let Some(relative) = name.strip_prefix(MEDIA_PREFIX) {
-            let relative_path = Path::new(relative);
-            let valid_relative = !relative.is_empty()
-                && relative_path
-                    .components()
-                    .all(|component| matches!(component, Component::Normal(_)));
-            if !valid_relative || relative_path.components().count() != 1 {
-                anyhow::bail!("account archive contains an invalid media path {name}");
-            }
-            // Reject an oversized entry from its header before reading any of
-            // its bytes so a declared giant size cannot consume disk.
-            let declared_size = entry
-                .header()
-                .size()
-                .with_context(|| format!("account archive entry {name} has an invalid size"))?;
-            if declared_size > limits.expanded_bytes {
-                anyhow::bail!(
-                    "account archive media entry {name} declares {declared_size} bytes; the limit is {} bytes",
-                    limits.expanded_bytes
-                );
-            }
-            // A valid archive can never list more media documents than
-            // `media.json` accepts, so stop extracting sooner than the general
-            // entry cap allows.
-            if media_files.len() >= MAX_MEDIA {
-                anyhow::bail!("account archive contains more than {MAX_MEDIA} media files");
-            }
+            check_media_header(&entry, &name, relative, limits, media_files.len())?;
             let media_dir = staging.join(MEDIA_DIR);
             fs::create_dir_all(&media_dir)?;
             let target = media_dir.join(relative);
@@ -218,6 +197,42 @@ pub(super) fn extract_archive(
         media_files,
         entry_count,
     })
+}
+
+fn check_media_header(
+    entry: &tar::Entry<'_, impl Read>,
+    name: &str,
+    relative: &str,
+    limits: ArchiveLimits,
+    file_count: usize,
+) -> anyhow::Result<()> {
+    let relative_path = Path::new(relative);
+    let valid_relative = !relative.is_empty()
+        && relative_path
+            .components()
+            .all(|component| matches!(component, Component::Normal(_)));
+    if !valid_relative || relative_path.components().count() != 1 {
+        anyhow::bail!("account archive contains an invalid media path {name}");
+    }
+    // Reject an oversized entry from its header before reading any of
+    // its bytes so a declared giant size cannot consume disk.
+    let declared_size = entry
+        .header()
+        .size()
+        .with_context(|| format!("account archive entry {name} has an invalid size"))?;
+    if declared_size > limits.expanded_bytes {
+        anyhow::bail!(
+            "account archive media entry {name} declares {declared_size} bytes; the limit is {} bytes",
+            limits.expanded_bytes
+        );
+    }
+    // A valid archive can never list more media documents than
+    // `media.json` accepts, so stop extracting sooner than the general
+    // entry cap allows.
+    if file_count >= MAX_MEDIA {
+        anyhow::bail!("account archive contains more than {MAX_MEDIA} media files");
+    }
+    Ok(())
 }
 
 /// Validates one tar path and returns its normalized name and type.
@@ -496,61 +511,7 @@ pub(super) fn validate_media_documents(
     limits: ArchiveLimits,
     settings: &Settings,
 ) -> anyhow::Result<Vec<ValidatedMedia>> {
-    if documents.len() > MAX_MEDIA {
-        anyhow::bail!("media.json contains more than {MAX_MEDIA} media entries");
-    }
-
-    let mut ids = BTreeSet::new();
-    let mut paths = BTreeSet::new();
-    let mut declared_total = 0_u64;
-    for document in documents {
-        if document.id < 0 {
-            anyhow::bail!("media.json contains a negative media id");
-        }
-        if !ids.insert(document.id) {
-            anyhow::bail!("media.json contains duplicate media id {}", document.id);
-        }
-        if crate::media::MediaKind::from_mime(&document.mime_type)
-            .is_none_or(|kind| kind.as_str() != document.media_kind)
-            || document.mime_type.chars().count() > 255
-            || document.mime_type.chars().any(char::is_control)
-        {
-            anyhow::bail!(
-                "media {} mime type does not match its media kind",
-                document.id
-            );
-        }
-        if document.sha256.len() != 64
-            || !document.sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
-        {
-            anyhow::bail!("media {} sha256 is not 64 hex characters", document.id);
-        }
-        if document.original_filename.chars().count() > MAX_ORIGINAL_FILENAME_CHARS {
-            anyhow::bail!("media {} original filename is too long", document.id);
-        }
-        if document.alt_text.chars().count() > MAX_ALT_TEXT_CHARS {
-            anyhow::bail!("media {} alt text is too long", document.id);
-        }
-        if document.conversion_state.chars().count() > MAX_CONVERSION_STATE_CHARS {
-            anyhow::bail!("media {} conversion state is too long", document.id);
-        }
-        if !paths.insert(document.archive_path.clone()) {
-            anyhow::bail!(
-                "media.json lists archive path {} more than once",
-                document.archive_path
-            );
-        }
-        declared_total = declared_total
-            .checked_add(document.byte_len)
-            .ok_or_else(|| anyhow::anyhow!("media.json byte length total overflow"))?;
-        if declared_total > limits.expanded_bytes {
-            anyhow::bail!(
-                "media.json declares more than the {}-byte account archive media limit",
-                limits.expanded_bytes
-            );
-        }
-    }
-
+    let paths = validate_media_inventory(documents, limits)?;
     let mut validated = Vec::with_capacity(documents.len());
     for document in documents {
         let Some(extracted_file) = extracted.media_files.get(&document.archive_path) else {
@@ -639,6 +600,68 @@ pub(super) fn validate_media_documents(
         anyhow::bail!("media.json does not list every media file in the archive");
     }
     Ok(validated)
+}
+
+fn validate_media_inventory(
+    documents: &[MediaDocument],
+    limits: ArchiveLimits,
+) -> anyhow::Result<BTreeSet<String>> {
+    if documents.len() > MAX_MEDIA {
+        anyhow::bail!("media.json contains more than {MAX_MEDIA} media entries");
+    }
+
+    let mut ids = BTreeSet::new();
+    let mut paths = BTreeSet::new();
+    let mut declared_total = 0_u64;
+    for document in documents {
+        if document.id < 0 {
+            anyhow::bail!("media.json contains a negative media id");
+        }
+        if !ids.insert(document.id) {
+            anyhow::bail!("media.json contains duplicate media id {}", document.id);
+        }
+        if crate::media::MediaKind::from_mime(&document.mime_type)
+            .is_none_or(|kind| kind.as_str() != document.media_kind)
+            || document.mime_type.chars().count() > 255
+            || document.mime_type.chars().any(char::is_control)
+        {
+            anyhow::bail!(
+                "media {} mime type does not match its media kind",
+                document.id
+            );
+        }
+        if document.sha256.len() != 64
+            || !document.sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            anyhow::bail!("media {} sha256 is not 64 hex characters", document.id);
+        }
+        if document.original_filename.chars().count() > MAX_ORIGINAL_FILENAME_CHARS {
+            anyhow::bail!("media {} original filename is too long", document.id);
+        }
+        if document.alt_text.chars().count() > MAX_ALT_TEXT_CHARS {
+            anyhow::bail!("media {} alt text is too long", document.id);
+        }
+        if document.conversion_state.chars().count() > MAX_CONVERSION_STATE_CHARS {
+            anyhow::bail!("media {} conversion state is too long", document.id);
+        }
+        if !paths.insert(document.archive_path.clone()) {
+            anyhow::bail!(
+                "media.json lists archive path {} more than once",
+                document.archive_path
+            );
+        }
+        declared_total = declared_total
+            .checked_add(document.byte_len)
+            .ok_or_else(|| anyhow::anyhow!("media.json byte length total overflow"))?;
+        if declared_total > limits.expanded_bytes {
+            anyhow::bail!(
+                "media.json declares more than the {}-byte account archive media limit",
+                limits.expanded_bytes
+            );
+        }
+    }
+
+    Ok(paths)
 }
 
 pub(super) fn validate_post_documents(

@@ -121,13 +121,12 @@ fn record(status: &Status, result: Result<Transfer, JoinError>) {
             }
         }
         Ok(false) => {}
-        Err(error) => {
+        Err(_) => {
             if let Ok(mut snapshot) = status.write()
                 && snapshot.running
             {
-                snapshot.error = Some(format!("{error:#}"));
+                snapshot.error = Some("onion forwarding failed".to_owned());
             }
-            tracing::warn!(error = %error, "Tor onion stream forwarding failed");
         }
     }
 }

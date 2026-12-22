@@ -2,6 +2,9 @@
 
 use super::*;
 
+/// # Errors
+/// Returns an error if the schedule cannot be checked or a due capture or retention pass
+/// fails.
 pub fn run_automatic_backup_if_due(
     base_paths: &RuntimePaths,
     settings: &Settings,
@@ -13,7 +16,8 @@ pub fn run_automatic_backup_if_due(
         .with_tor_data_dir(&settings.tor.data_dir)
         .with_backup_dir(&settings.backup.backup_dir);
     paths.settings_path.clone_from(&base_paths.settings_path);
-    paths.ensure()?;
+    crate::runtime::layout::require_current(&paths)?;
+    fs::create_dir_all(&paths.backups_dir)?;
     if !automatic_backup_due(&paths, &settings.backup)? {
         return Ok(None);
     }
@@ -24,9 +28,11 @@ pub fn run_automatic_backup_if_due(
     }
     let archive = create_backup_inner(
         &paths,
-        settings.backup.automatic_include_tor_keys,
+        OptionalComponents {
+            assets: true,
+            tor_keys: settings.backup.automatic_include_tor_keys,
+        },
         BackupKind::Automatic,
-        true,
         Some(&mut lock),
     )?;
     apply_retention(&paths, &settings.backup)?;
@@ -46,6 +52,7 @@ pub fn spawn_automatic_scheduler(
     );
 }
 
+#[must_use]
 pub fn spawn_automatic_scheduler_observed(
     base_paths: RuntimePaths,
     settings_path: PathBuf,
@@ -112,6 +119,9 @@ pub fn spawn_automatic_scheduler_observed(
     })
 }
 
+/// # Errors
+/// Returns an error if the backup inventory cannot be read or an expired archive cannot be
+/// removed.
 pub fn apply_retention(paths: &RuntimePaths, settings: &BackupSettings) -> anyhow::Result<usize> {
     // list_backups orders timestamped filenames newest first. Only classified,
     // readable automatic archives count toward the protected minimum.

@@ -16,18 +16,19 @@ pub fn profile_editor(
     profile: &SettingsProfile,
     csrf: &str,
     profile_confirmation: &str,
-    allow_profile_pictures: bool,
-    allow_profile_banners: bool,
+    accounts: &crate::config::AccountSettings,
 ) -> String {
     let profile_media = settings_profile_media(
         profile.picture_path.as_deref(),
         profile.banner_path.as_deref(),
-        allow_profile_pictures,
-        allow_profile_banners,
+        accounts.allow_profile_pictures,
+        accounts.allow_profile_banners,
     );
     let profile_fields = format!(
-        r#"<div class="settings-fields settings-profile-fields"><label for="display_name">Display name</label><input id="display_name" name="display_name" value="{}"><label for="bio">Bio</label><textarea id="bio" name="bio">{}</textarea><label for="location">Location</label><input id="location" name="location" value="{}"><label for="website">Website</label><input id="website" type="url" name="website" value="{}"></div>"#,
+        r#"<div class="settings-fields settings-profile-fields"><label for="display_name">Display name</label><input id="display_name" name="display_name" maxlength="{}" value="{}"><label for="bio">Bio</label><textarea id="bio" name="bio" maxlength="{}">{}</textarea><label for="location">Location</label><input id="location" name="location" value="{}"><label for="website">Website</label><input id="website" type="url" name="website" value="{}"></div>"#,
+        accounts.max_display_name_len,
         html_escape::encode_double_quoted_attribute(profile.display_name.as_str()),
+        accounts.max_bio_len,
         html_escape::encode_text(profile.bio.as_str()),
         html_escape::encode_double_quoted_attribute(profile.location.as_str()),
         html_escape::encode_double_quoted_attribute(profile.website.as_str()),
@@ -53,7 +54,7 @@ pub fn profile_editor(
         ),
     ]
     .join("");
-    let jump_links = r##"<nav class="settings-category-nav" aria-label="Settings sections"><a href="#profile-settings-form">Profile and privacy</a><a href="#muted-words">Muted words</a><a href="#blocked-users">Blocked and muted users</a><a href="#password">Password and username</a><a href="#account-data">Account data</a></nav>"##;
+    let jump_links = r##"<nav class="settings-category-nav" aria-label="Settings sections"><a href="#profile-settings-form">Profile and privacy</a><a href="#muted-words">Muted words</a><a href="#blocked-users">Blocked and muted users</a><a href="#password">Password and username</a><a href="#recovery-phrase">Recovery phrase</a><a href="#account-data">Account data</a></nav>"##;
     format!(
         r#"<section class="panel settings-card settings-profile-editor" data-testid="settings-card"><div class="settings-editor-bar"><div><h1>Account settings</h1><p class="muted">Profile, privacy, media, and account controls.</p></div></div>{jump_links}<form id="profile-settings-form" method="post" enctype="multipart/form-data" class="settings-profile-form"><input type="hidden" name="csrf" value="{}"><div class="settings-section settings-section-media"><div class="settings-section-heading"><h2>Profile media</h2><p class="settings-section-help">Avatar and banner images for your profile header.</p></div>{}</div><div class="settings-section settings-section-profile"><div class="settings-section-heading"><h2>Profile</h2><p class="settings-section-help">Your name, bio, location, and link as shown on your profile.</p></div>{}</div><div class="settings-section settings-section-preferences"><div class="settings-section-heading"><h2>Preferences and privacy</h2><p class="settings-section-help">Control NSFW media blur and profile activity visibility.</p></div><div class="settings-switch-list">{}</div></div><div id="profile-save">{profile_confirmation}<div class="settings-form-actions"><button class="primary" type="submit">Save profile settings</button></div></div></form></section>"#,
         html_escape::encode_double_quoted_attribute(csrf),

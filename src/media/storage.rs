@@ -118,6 +118,8 @@ pub(super) fn has_parent_component(path: &Path) -> bool {
         .any(|component| matches!(component, Component::ParentDir))
 }
 
+/// # Errors
+/// Returns an error if the path contains unsafe components or separators.
 pub fn reject_path_tricks(filename: &str) -> anyhow::Result<()> {
     let path = Path::new(filename);
     if path.is_absolute()
@@ -127,7 +129,9 @@ pub fn reject_path_tricks(filename: &str) -> anyhow::Result<()> {
         || filename.contains(':')
         || filename.chars().any(char::is_control)
     {
-        anyhow::bail!("unsafe upload filename");
+        anyhow::bail!(Rejection::Invalid(
+            "unsafe upload filename; rename the file and try again"
+        ));
     }
     Ok(())
 }

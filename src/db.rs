@@ -6,7 +6,7 @@ use std::time::Duration;
 use anyhow::Context as _;
 use rusqlite::{Connection, OpenFlags, OptionalExtension as _};
 
-pub const CURRENT_SCHEMA_VERSION: i64 = 6;
+pub const CURRENT_SCHEMA_VERSION: i64 = 7;
 pub(crate) const CURRENT_RELEASE: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 
 /// Pre-1.0 schema version 1 (without the `YouTube` embed tables).
@@ -17,6 +17,7 @@ const RELEASE_V2_SCHEMA_VERSION: i64 = 2;
 const RELEASE_V3_SCHEMA_VERSION: i64 = 3;
 const RELEASE_V4_SCHEMA_VERSION: i64 = 4;
 const RELEASE_V5_SCHEMA_VERSION: i64 = 5;
+const RELEASE_V6_SCHEMA_VERSION: i64 = 6;
 const OLD_ALPHA_SCHEMA_VERSION: i64 = 13;
 const INCOMPATIBLE_DATABASE_HINT: &str = "back up or export the instance, recreate a fresh RustPost data directory, and restore from a known-good backup instead of attempting a blind migration";
 
@@ -37,6 +38,8 @@ impl Db {
             .context("missing instance directory")
     }
 
+    /// # Errors
+    /// Propagates errors from the database operation or its worker.
     pub async fn call<F, T>(&self, f: F) -> anyhow::Result<T>
     where
         F: FnOnce(&mut Connection) -> anyhow::Result<T> + Send + 'static,
@@ -72,6 +75,8 @@ impl Db {
 
 pub type SqlitePool = Db;
 
+/// # Errors
+/// Returns an error if the database cannot be opened or its connections configured.
 pub async fn connect(path: &Path) -> anyhow::Result<Db> {
     let snapshot_lock_path = path
         .parent()
@@ -109,6 +114,8 @@ fn open_connection(path: &Path) -> anyhow::Result<Connection> {
     conn.busy_timeout(Duration::from_secs(5))?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
+    conn.pragma_update(None, "secure_delete", "ON")?;
+    crate::rate_limit::initialize_private_history(&conn)?;
     register_sql_helpers(&conn)?;
     Ok(conn)
 }
@@ -156,7 +163,7 @@ impl SchemaReport {
     }
 
     #[must_use]
-    pub fn is_compatible(&self) -> bool {
+    pub const fn is_compatible(&self) -> bool {
         self.issues.is_empty()
     }
 
@@ -173,6 +180,7 @@ impl SchemaReport {
 enum MigrationState {
     Empty,
     Baseline,
+    ReleaseVersion6,
     ReleaseVersion5,
     ReleaseVersion4,
     ReleaseVersion3,
@@ -185,6 +193,7 @@ enum MigrationState {
 impl MigrationState {
     const fn source_format(&self) -> Option<&'static str> {
         match self {
+            Self::ReleaseVersion6 => Some("RustPost v1.2.0 development database format"),
             Self::ReleaseVersion5 => Some("RustPost v1.2.0 database format"),
             Self::ReleaseVersion4 => Some("RustPost v1.0.0/v1.1.0 database format"),
             Self::ReleaseVersion1 | Self::ReleaseVersion2 | Self::ReleaseVersion3 => {
@@ -233,8 +242,8 @@ pub use migrations::migrate;
 pub(crate) use migrations::migrate_from;
 use migrations::{
     migrate_release_v1_to_current, migrate_release_v2_to_current, migrate_release_v3_to_current,
-    migrate_release_v4_to_current, migrate_release_v5_to_current, migration_state,
-    reset_schema_migrations_to,
+    migrate_release_v4_to_current, migrate_release_v5_to_current, migrate_release_v6_to_current,
+    migration_state, reset_schema_migrations_to,
 };
 mod inspect;
 pub use inspect::{
@@ -249,8 +258,8 @@ use inspect::{
 mod schema;
 use schema::{
     BASELINE_SCHEMA, FTS_SHADOW_TABLES, RELEASE_V3_INDEXES, RELEASE_V4_SCHEMA, RELEASE_V5_SCHEMA,
-    RELEASE_V6_SCHEMA, REQUIRED_COLUMNS, REQUIRED_INDEXES, REQUIRED_TABLES, REQUIRED_TRIGGERS,
-    USER_COLUMNS_ADDED_IN_V4, YOUTUBE_EMBEDS_SCHEMA,
+    RELEASE_V6_SCHEMA, RELEASE_V7_SCHEMA, REQUIRED_COLUMNS, REQUIRED_INDEXES, REQUIRED_TABLES,
+    REQUIRED_TRIGGERS, USER_COLUMNS_ADDED_IN_V4, YOUTUBE_EMBEDS_SCHEMA,
 };
 
 #[cfg(test)]

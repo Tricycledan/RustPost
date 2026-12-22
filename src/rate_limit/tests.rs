@@ -4,11 +4,12 @@ use crate::{db, runtime::RuntimePaths};
 const NOW: i64 = 1_800_000_000;
 
 // These persisted keys and configured units are part of the upgrade contract.
-const CASES: [(Scope, &str, i64); 7] = [
+const CASES: [(Scope, &str, i64); 8] = [
     (Scope::Post, "post", 60),
     (Scope::Reply, "reply", 60),
     (Scope::Repost, "repost", 60),
     (Scope::FailedLogin, "failed_login", 900),
+    (Scope::PasswordReset, "password_reset", 900),
     (Scope::Registration, "registration", 86_400),
     (Scope::AnonymousPost, "anonymous_post", 3_600),
     (Scope::UpdateCheck, "update_check", 900),
@@ -17,6 +18,7 @@ const CASES: [(Scope, &str, i64); 7] = [
 fn fixture() -> anyhow::Result<Connection> {
     let conn = Connection::open_in_memory()?;
     conn.execute_batch(include_str!("../db/schema/baseline.sql"))?;
+    initialize_private_history(&conn)?;
     Ok(conn)
 }
 
@@ -79,45 +81,64 @@ fn pruning_keeps_the_inclusive_boundary_in_every_scope() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
-async fn skipped_cleanup_upgrade_and_restart_preserve_daily_registration_history()
--> anyhow::Result<()> {
+async fn legacy_addresses_are_purged_and_new_client_throttles_are_memory_only() -> anyhow::Result<()>
+{
     let dir = tempfile::tempdir()?;
     let paths = RuntimePaths::from_data_dir(dir.path().join("data"));
     paths.ensure()?;
     {
         let conn = Connection::open(&paths.database_path)?;
         conn.execute_batch(include_str!("../../tests/fixtures/schema-v4.sql"))?;
-        conn.execute(
-            "INSERT INTO rate_limit_events(scope,actor,created_at) VALUES('registration','ip:fixture',datetime(?,'unixepoch'))",
-            [NOW - 3 * 3_600],
-        )?;
+        record_legacy_fixture(&conn)?;
     }
     let pool = db::connect(&paths.database_path).await?;
     db::migrate(&pool).await?;
-    drop(pool);
-    let pool = db::connect(&paths.database_path).await?;
     pool.call(|conn| {
-        let limit = Limit::new(Scope::Registration, "ip:fixture".into(), 1);
+        assert_eq!(events(conn, Scope::Registration)?, 0);
+        assert_eq!(events(conn, Scope::FailedLogin)?, 0);
+        assert_eq!(events(conn, Scope::Post)?, 1);
+        assert_eq!(
+            conn.pragma_query_value(None, "temp_store", |row| row.get::<_, i64>(0))?,
+            2
+        );
+        let limit = Limit::new(Scope::Registration, "ip:198.51.100.17".into(), 1);
+        let tx = conn.transaction()?;
+        admit_at(&tx, &limit, NOW)?;
+        tx.rollback()?;
+        limit.check_at(conn, NOW)?;
+        let tx = conn.transaction()?;
+        admit_at(&tx, &limit, NOW)?;
+        tx.commit()?;
         assert!(
             limit
                 .check_at(conn, NOW)
                 .is_err_and(|err| err.is::<LimitExceeded>())
         );
-        prune_at(conn, NOW, 2 * 3_600)?;
-        assert!(
-            limit
-                .check_at(conn, NOW)
-                .is_err_and(|err| err.is::<LimitExceeded>())
-        );
-        // Skip several passes. An expired row left on disk cannot block admission.
-        let later = NOW + 86_400;
-        limit.check_at(conn, later)?;
-        assert_eq!(events(conn, Scope::Registration)?, 1);
-        prune_at(conn, later, 0)?;
         assert_eq!(events(conn, Scope::Registration)?, 0);
         Ok(())
     })
-    .await
+    .await?;
+    drop(pool);
+    let reopened = db::connect(&paths.database_path).await?;
+    reopened
+        .call(|conn| {
+            Limit::new(Scope::Registration, "ip:198.51.100.17".into(), 1).check_at(conn, NOW)?;
+            assert_eq!(events(conn, Scope::Registration)?, 0);
+            assert_eq!(events(conn, Scope::Post)?, 1);
+            Ok(())
+        })
+        .await
+}
+
+fn record_legacy_fixture(conn: &Connection) -> anyhow::Result<()> {
+    conn.execute(
+        "INSERT INTO rate_limit_events(scope,actor,created_at) VALUES
+         ('registration','ip:198.51.100.17',datetime(?1,'unixepoch')),
+         ('failed_login','tor-login:legacy-record',datetime(?1,'unixepoch')),
+         ('post','user:123',datetime(?1,'unixepoch'))",
+        [NOW],
+    )?;
+    Ok(())
 }
 
 #[test]

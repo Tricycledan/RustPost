@@ -28,7 +28,7 @@ async fn save(f: &Fixture, name: &str, bytes: &[u8]) -> anyhow::Result<i64> {
         &state.paths,
         &state.ffmpeg,
         Some(f.user_id),
-        field,
+        &mut media::UploadField::new(field),
     )
     .await
 }

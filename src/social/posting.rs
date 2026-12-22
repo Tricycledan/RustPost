@@ -2,6 +2,8 @@
 
 use super::*;
 
+/// # Errors
+/// Returns an error if publication rules reject the post or saving it fails.
 pub async fn create_post(
     pool: &SqlitePool,
     settings: &Settings,
@@ -22,6 +24,9 @@ pub async fn create_post(
     .await
 }
 
+/// # Errors
+/// Returns an error if the author, post, attachments or options fail validation or the
+/// transaction fails.
 pub async fn create_post_with_options(
     pool: &SqlitePool,
     settings: &Settings,
@@ -37,11 +42,11 @@ pub async fn create_post_with_options(
         return Ok(post);
     }
     if user_id.is_none() && !settings.accounts.anonymous_mode_enabled {
-        anyhow::bail!("anonymous posting is disabled");
+        anyhow::bail!(Rejection::Invalid("anonymous posting is disabled"));
     }
     settings.posts.actions().check_reply(parent_post_id)?;
     if media_ids.len() > settings.posts.max_media_per_post {
-        anyhow::bail!("too many media attachments");
+        anyhow::bail!(Rejection::Invalid("too many media attachments"));
     }
     let text = clean_post_text(text, settings.posts.max_text_chars, media_ids.len())?;
     let youtube_embeds = crate::youtube::metadata_for_text(&text).await;
@@ -65,17 +70,25 @@ pub async fn create_post_with_options(
     .await
 }
 
+#[must_use]
+pub fn valid_request_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 64
+        && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
 /// Request keys are scoped to the authenticated account (or an anonymous random form key).
+///
+/// # Errors
+/// Returns an error if the database cannot resolve the post request key.
 pub async fn post_for_request(
     pool: &SqlitePool,
     actor: &str,
     key: &str,
 ) -> anyhow::Result<Option<i64>> {
     anyhow::ensure!(
-        !key.is_empty()
-            && key.len() <= 64
-            && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'),
-        "invalid posting request key"
+        valid_request_key(key),
+        Rejection::Invalid("invalid posting request key")
     );
     let actor = actor.to_owned();
     let key = key.to_owned();
@@ -109,6 +122,16 @@ pub(super) struct PostInput {
     pub rate: Option<crate::rate_limit::Limit>,
 }
 
+fn reply_root(tx: &rusqlite::Transaction<'_>, parent: i64) -> anyhow::Result<i64> {
+    tx.query_row(
+        "SELECT COALESCE(root_post_id, id) FROM posts WHERE id = ? AND is_deleted = 0",
+        [parent],
+        |row| row.get(0),
+    )
+    .optional()?
+    .ok_or_else(|| Rejection::Invalid("parent post not found").into())
+}
+
 pub(super) fn insert_post_tx(
     tx: &rusqlite::Transaction<'_>,
     settings: &Settings,
@@ -128,14 +151,12 @@ pub(super) fn insert_post_tx(
     let parent_post_id = *parent_post_id;
     if let Some(id) = user_id {
         let active: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND is_deleted=0 AND is_suspended=0 AND deletion_requested_at IS NULL AND must_change_password=0)", [id], |r| r.get(0))?;
-        anyhow::ensure!(active, "account cannot publish");
+        anyhow::ensure!(active, Rejection::Invalid("account cannot publish"));
     }
     if let Some((actor, key)) = request {
         anyhow::ensure!(
-            key.len() <= 64
-                && !key.is_empty()
-                && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'),
-            "invalid posting request key"
+            valid_request_key(key),
+            Rejection::Invalid("invalid posting request key")
         );
         if let Some(id) = tx
             .query_row(
@@ -154,39 +175,27 @@ pub(super) fn insert_post_tx(
     }
     anyhow::ensure!(
         media_ids.len() <= settings.posts.max_media_per_post,
-        "too many media attachments"
+        Rejection::Invalid("too many media attachments")
     );
     clean_post_text(text, settings.posts.max_text_chars, media_ids.len())?;
     anyhow::ensure!(
         poll.is_none() || user_id.is_some(),
-        "polls require an account"
+        Rejection::Invalid("polls require an account")
     );
     let reply_owner = if let (Some(parent_id), Some(actor_id)) = (parent_post_id, user_id) {
         ensure_post_interaction_accessible_tx(tx, actor_id, parent_id)?
     } else {
         None
     };
-    let root_post_id = if let Some(parent_id) = parent_post_id {
-        let root = tx
-            .query_row(
-                "SELECT COALESCE(root_post_id, id) FROM posts WHERE id = ? AND is_deleted = 0",
-                [parent_id],
-                |row| row.get::<_, i64>(0),
-            )
-            .optional()?;
-        let Some(root) = root else {
-            anyhow::bail!("parent post not found");
-        };
-        Some(root)
-    } else {
-        None
-    };
+    let root_post_id = parent_post_id
+        .map(|parent| reply_root(tx, parent))
+        .transpose()?;
     let (image_count, video_count) = media_kind_counts_tx(tx, user_id, media_ids)?;
     if image_count > settings.posts.max_images_per_post {
-        anyhow::bail!("too many image attachments");
+        anyhow::bail!(Rejection::Invalid("too many image attachments"));
     }
     if video_count > settings.posts.max_videos_per_post {
-        anyhow::bail!("too many video attachments");
+        anyhow::bail!(Rejection::Invalid("too many video attachments"));
     }
     let anonymous_label = user_id.is_none().then_some("Anonymous");
     tx.execute(
@@ -246,12 +255,15 @@ pub(super) fn media_kind_counts_tx(
             Some("image" | "markdown") => image_count += 1,
             Some("video") => video_count += 1,
             Some(_) => anyhow::bail!("media attachment has unsupported kind"),
-            None => anyhow::bail!("media attachment not found"),
+            None => anyhow::bail!(Rejection::Invalid("media attachment not found")),
         }
     }
     Ok((image_count, video_count))
 }
 
+/// # Errors
+/// Returns an error for missing posts, unauthorized edits, expired edit windows or failed
+/// updates.
 pub async fn edit_post(
     pool: &SqlitePool,
     settings: &Settings,
@@ -363,6 +375,8 @@ pub(super) fn edit_window_modifier(seconds: u64) -> Option<String> {
         .map(|seconds| format!("-{seconds} seconds"))
 }
 
+/// # Errors
+/// Returns an error if the timeline or its post details cannot be queried.
 pub async fn timeline(
     pool: &SqlitePool,
     viewer_id: Option<i64>,
@@ -400,6 +414,8 @@ pub(super) fn event_sort_key(post: &PostView) -> i64 {
         .unwrap_or(0)
 }
 
+/// # Errors
+/// Returns an error if the profile’s posts cannot be loaded.
 pub async fn profile_timeline(
     pool: &SqlitePool,
     viewer_id: Option<i64>,
@@ -408,6 +424,8 @@ pub async fn profile_timeline(
     profile_tab_timeline(pool, viewer_id, user_id, ProfileTimelineTab::Posts).await
 }
 
+/// # Errors
+/// Returns an error if the selected profile activity cannot be loaded.
 pub async fn profile_tab_timeline(
     pool: &SqlitePool,
     viewer_id: Option<i64>,
@@ -431,6 +449,8 @@ pub async fn profile_tab_timeline(
     Ok(posts)
 }
 
+/// # Errors
+/// Returns an error if the accounts’ visibility or relationship data cannot be read.
 pub async fn profile_activity_visible(
     pool: &SqlitePool,
     viewer_id: Option<i64>,
@@ -458,6 +478,8 @@ pub async fn profile_activity_visible(
     .await
 }
 
+/// # Errors
+/// Returns an error if the profile pin or its post cannot be queried.
 pub async fn profile_pinned_post(
     pool: &SqlitePool,
     viewer_id: Option<i64>,
@@ -478,6 +500,8 @@ pub async fn profile_pinned_post(
     Ok(posts.pop())
 }
 
+/// # Errors
+/// Returns an error if loading the thread or its post details fails.
 pub async fn post_thread(
     pool: &SqlitePool,
     viewer_id: Option<i64>,
@@ -488,6 +512,8 @@ pub async fn post_thread(
         .map_or_else(Vec::new, |page| page.posts))
 }
 
+/// # Errors
+/// Returns an error if the repost is disallowed or cannot be committed.
 pub async fn repost(pool: &SqlitePool, user_id: i64, post_id: i64) -> anyhow::Result<bool> {
     PostActions::ALL.repost(pool, user_id, post_id).await
 }
@@ -522,6 +548,9 @@ impl PostActions {
     }
 }
 
+/// # Errors
+/// Returns an error if quoting is disallowed, the target is unavailable or the new post cannot
+/// be saved.
 pub async fn create_quote_post(
     pool: &SqlitePool,
     settings: &Settings,
@@ -605,6 +634,8 @@ pub async fn create_quote_post(
     .await
 }
 
+/// # Errors
+/// Returns an error if the quote target or its visibility cannot be queried.
 pub async fn quote_target_preview(
     pool: &SqlitePool,
     viewer_id: Option<i64>,
@@ -628,6 +659,8 @@ pub async fn quote_target_preview(
         .ok_or_else(|| anyhow::anyhow!("post not found"))
 }
 
+/// # Errors
+/// Returns an error if the database cannot remove the repost.
 pub async fn unrepost(pool: &SqlitePool, user_id: i64, post_id: i64) -> anyhow::Result<bool> {
     pool.call(move |conn| {
         let changed = conn.execute(

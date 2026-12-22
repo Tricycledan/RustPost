@@ -54,6 +54,8 @@ struct StoredChallenge {
 }
 
 impl RegistrationCaptchaStore {
+    /// # Errors
+    /// Returns an error if challenge generation or storage fails.
     pub async fn create_challenge(&self) -> anyhow::Result<RegistrationCaptchaChallenge> {
         let token = Uuid::new_v4().to_string();
         let answer = challenge_answer()?;
@@ -81,6 +83,9 @@ impl RegistrationCaptchaStore {
         })
     }
 
+    /// # Errors
+    /// Returns an error if the token or answer is missing, the challenge expired or was used,
+    /// or the answer is incorrect.
     pub async fn validate(
         &self,
         token: Option<&str>,

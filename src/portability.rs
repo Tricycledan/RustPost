@@ -121,7 +121,7 @@ pub struct ArchiveLimits {
 
 impl ArchiveLimits {
     #[must_use]
-    pub fn from_settings(settings: &Settings) -> Self {
+    pub const fn from_settings(settings: &Settings) -> Self {
         Self {
             compressed_bytes: settings.accounts.max_archive_upload_bytes,
             expanded_bytes: settings.accounts.max_archive_expanded_bytes,
@@ -381,11 +381,11 @@ struct TempOutputGuard {
 }
 
 impl TempOutputGuard {
-    fn new(path: PathBuf) -> Self {
+    const fn new(path: PathBuf) -> Self {
         Self { path, armed: true }
     }
 
-    fn disarm(&mut self) {
+    const fn disarm(&mut self) {
         self.armed = false;
     }
 }
@@ -416,7 +416,7 @@ struct CappedWriter<W> {
 }
 
 impl<W> CappedWriter<W> {
-    fn new(inner: W, limit: u64) -> Self {
+    const fn new(inner: W, limit: u64) -> Self {
         Self {
             inner,
             written: 0,

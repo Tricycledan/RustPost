@@ -16,7 +16,6 @@ use rusqlite::{OptionalExtension as _, params};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tower_http::services::ServeDir;
-use tower_http::trace::TraceLayer;
 use uuid::Uuid;
 
 use crate::auth::{self, CurrentUser};
@@ -48,6 +47,8 @@ pub struct AppState {
     pub pool: SqlitePool,
     #[cfg(test)]
     delete_preview_barrier: Arc<std::sync::OnceLock<tokio::sync::Barrier>>,
+    #[cfg(test)]
+    recovery_reset_barrier: Arc<std::sync::OnceLock<tokio::sync::Barrier>>,
     pub update_discovery: Arc<tokio::sync::Mutex<Option<crate::updates::Discovery>>>,
     configuration_write_lock: Arc<tokio::sync::Mutex<()>>,
     pub settings: Settings,
@@ -75,6 +76,8 @@ impl AppState {
             pool,
             #[cfg(test)]
             delete_preview_barrier: Arc::default(),
+            #[cfg(test)]
+            recovery_reset_barrier: Arc::default(),
             update_discovery: Arc::new(tokio::sync::Mutex::new(None)),
             configuration_write_lock: Arc::new(tokio::sync::Mutex::new(())),
             settings,
@@ -125,6 +128,7 @@ pub fn spawn_maintenance_scheduler(
     );
 }
 
+#[must_use]
 pub fn spawn_maintenance_scheduler_observed(
     pool: SqlitePool,
     paths: RuntimePaths,
@@ -248,6 +252,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .merge(posting::routes())
         .merge(profiles::routes())
         .merge(settings::routes())
+        .merge(recovery_routes::routes())
         .merge(portability_routes::routes(import_body_limit))
         .merge(timelines::routes())
         .merge(notification_routes::routes())
@@ -305,7 +310,6 @@ pub fn router(state: Arc<AppState>) -> Router {
             state.clone(),
             guards::private_media_guard,
         ))
-        .layer(TraceLayer::new_for_http())
         .with_state(state)
 }
 
@@ -549,10 +553,20 @@ struct ParsedPostCreate {
     poll_options: String,
     poll_multiple: bool,
     poll_closes_at: String,
+    /// Descriptions by position in this submission's file selection.
     descriptions: std::collections::BTreeMap<usize, String>,
+    /// Every selected file, including rejected ones, in selection order.
+    files: Vec<render::FileIdentity>,
+    /// Descriptions from an earlier rejected submission, not tied to a position.
+    saved_descriptions: std::collections::BTreeMap<usize, render::SavedDescription>,
     retained_media: Vec<i64>,
     existing_descriptions: std::collections::BTreeMap<i64, String>,
     revision: Option<i64>,
+    /// A file was submitted, so a redisplayed native form has lost it.
+    media_submitted: bool,
+    /// The first correctable attachment problem. Later fields are still read
+    /// so the author's text, schedule and poll can be shown again.
+    media_rejection: Option<AppError>,
 }
 
 struct ParsedOnboardingUpdate {
@@ -722,6 +736,7 @@ async fn layout_context(
         instance::InstanceSettings::default()
     });
     Ok(render::LayoutContext {
+        registration_enabled: state.settings.accounts.registration_enabled,
         anonymous_mode_enabled: state.settings.accounts.anonymous_mode_enabled,
         tor_onion_address: state.tor.onion_address(),
         follower_count: counts.map(|(followers, _following)| followers),
@@ -927,6 +942,7 @@ mod posting;
 mod profiles;
 use profiles::account_list_next_link;
 mod portability_routes;
+mod recovery_routes;
 mod settings;
 
 mod post_actions;

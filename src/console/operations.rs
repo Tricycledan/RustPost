@@ -11,6 +11,7 @@ pub enum TaskState {
     Skipped,
 }
 impl TaskState {
+    #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
             Self::Waiting => "WAITING",
@@ -63,6 +64,7 @@ impl Operations {
             }
         }
     }
+    #[must_use]
     pub fn snapshot(&self) -> Vec<Task> {
         self.0
             .lock()
@@ -71,6 +73,7 @@ impl Operations {
 }
 
 /// Persist only a diagnostic category, never arbitrary exception/user data.
+#[must_use]
 pub fn failure_reason(error: &anyhow::Error) -> &'static str {
     for source in error.chain() {
         if let Some(error) = source.downcast_ref::<std::io::Error>() {

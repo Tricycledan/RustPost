@@ -13,7 +13,7 @@ pub fn login_form(username: &str, message: Option<&str>) -> String {
     let notice = message.map_or_else(String::new, |message| notice("error", message));
     // The configured minimum applies to new passwords, not existing credentials.
     format!(
-        r#"<section class="panel form-card auth-panel" data-testid="form-card"><h1>Log in</h1>{notice}<form method="post" class="auth-form"><label for="username">Username</label><input id="username" name="username" autocomplete="username" value="{username}" required><label for="password">Password</label><div class="password-control"><input id="password" name="password" type="password" autocomplete="current-password"><button type="button" class="password-toggle" data-password-toggle="password" aria-label="Show password">Show</button></div><button class="auth-submit" type="submit">Log in</button></form></section>"#
+        r#"<section class="panel form-card auth-panel" data-testid="form-card"><h1>Log in</h1>{notice}<form method="post" class="auth-form"><label for="username">Username</label><input id="username" name="username" autocomplete="username" value="{username}" required><label for="password">Password</label><div class="password-control"><input id="password" name="password" type="password" autocomplete="current-password"><button type="button" class="password-toggle" data-password-toggle="password" aria-label="Show password">Show</button></div><button class="auth-submit" type="submit">Log in</button></form><p><a href="/reset-password">Forgot your password?</a></p></section>"#
     )
 }
 
@@ -45,6 +45,7 @@ pub(super) fn register_captcha_fields(
     )
 }
 
+#[must_use]
 pub fn password_length_attrs(min_password_length: usize, described_by: &str) -> String {
     let described_by = html_escape::encode_double_quoted_attribute(described_by);
     if min_password_length == 0 {
@@ -64,16 +65,79 @@ pub(super) fn password_requirement_hint(min_password_length: usize) -> String {
     }
 }
 
-pub fn client_script() -> &'static str {
+#[must_use]
+pub const fn client_script() -> &'static str {
     CLIENT_SCRIPT
 }
 
-pub fn client_boot_script() -> &'static str {
+#[must_use]
+pub const fn client_boot_script() -> &'static str {
     CLIENT_BOOT_SCRIPT
 }
 
+#[must_use]
 pub fn composer(csrf: Option<&str>, parent: Option<i64>, max_text_chars: usize) -> String {
     composer_with_values(csrf, parent, max_text_chars, &ComposerValues::default())
+}
+
+/// Browser hint shared by the post and draft pickers. The server checks the
+/// bytes and the configured types. Some systems only match the extension.
+pub const MEDIA_ACCEPT: &str = "image/*,video/mp4,video/webm,video/quicktime,.md,text/markdown";
+pub const RESELECT_MEDIA: &str = "Select your attachments again before submitting.";
+
+/// Say what readers may receive before anything is uploaded. Conversion is
+/// optional and can fail, so this must not promise that metadata is removed.
+pub fn attachment_help(id: &str) -> String {
+    format!(
+        r#"<p class="field-help" id="{id}">Attach images, videos or Markdown (.md) files. Readers may receive your original file, including hidden details such as location. Remove private details before attaching.</p><details><summary>What happens to original files</summary><p>The post usually shows your original when you publish. If a converted copy is already available, as it may be for a saved draft or a file uploaded before, the post shows that copy instead. Your original stays in use while conversion is waiting, and if conversion is off or fails. After a successful conversion the post shows the converted copy, and this site may delete or keep the original. Conversion is not guaranteed to remove hidden details.</p><p><strong>Download video</strong> saves the version the post is showing. <strong>Download original</strong> on a Markdown file saves exactly what you uploaded.</p></details>"#
+    )
+}
+
+/// What identifies a selected file when it is submitted again. Browsers do not
+/// refill file pickers, and neither a position nor a name proves it is the same.
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct FileIdentity {
+    pub name: String,
+    pub sha256: Option<String>,
+}
+
+#[derive(Clone, Default)]
+pub struct SavedDescription {
+    pub file: FileIdentity,
+    pub text: String,
+}
+
+/// Show descriptions from a rejected form next to the file each was written
+/// for. They are used again only for that file, never by position.
+pub fn saved_descriptions(saved: &[SavedDescription]) -> String {
+    use html_escape::{encode_double_quoted_attribute as attr, encode_text as text};
+
+    if saved.is_empty() {
+        return String::new();
+    }
+    let mut html = String::from(
+        r#"<section data-saved-descriptions aria-label="Saved descriptions"><p class="field-help">Your descriptions are saved below. Each one is used again only if you select exactly the same file. For a different or edited file, copy the text you want into that file's description. Text you enter there replaces the saved one.</p>"#,
+    );
+    for (index, item) in saved.iter().enumerate() {
+        let name = if item.file.name.is_empty() {
+            format!("attachment {}", index + 1)
+        } else {
+            item.file.name.clone()
+        };
+        let file = serde_json::json!(item.file).to_string();
+        let _ = write!(
+            html,
+            r#"<fieldset data-saved-description data-file-name="{}" data-sha256="{}"><label>Saved description for {}<textarea name="saved_alt_{index}" rows="2">
+{}</textarea></label><input type="hidden" name="saved_file_{index}" value="{}"></fieldset>"#,
+            attr(&item.file.name),
+            attr(item.file.sha256.as_deref().unwrap_or_default()),
+            text(&name),
+            text(&item.text),
+            attr(&file),
+        );
+    }
+    html.push_str("</section>");
+    html
 }
 
 #[derive(Default)]
@@ -84,10 +148,29 @@ pub struct ComposerValues<'a> {
     pub poll_options: &'a str,
     pub poll_multiple: bool,
     pub poll_closes_at: &'a str,
-    pub alt_lines: &'a str,
+    pub saved_descriptions: &'a [SavedDescription],
+    /// The key of a rejected submission, so correcting it stays one request.
+    pub post_key: &'a str,
     pub nsfw: bool,
     pub reselect_media: bool,
     pub error: Option<(Option<crate::errors::ComposerField>, &'a str)>,
+}
+
+fn reply_target(post: &PostView) -> String {
+    let author = post.username.as_deref().map_or_else(
+        || {
+            post.anonymous_label
+                .as_deref()
+                .unwrap_or("this post")
+                .to_owned()
+        },
+        |name| format!("@{name}"),
+    );
+    format!(
+        r#"<p class="reply-target">Replying to <a href="/posts/{}">{}</a></p>"#,
+        post.id,
+        html_escape::encode_text(&author),
+    )
 }
 
 pub fn composer_with_values(
@@ -98,26 +181,15 @@ pub fn composer_with_values(
 ) -> String {
     use html_escape::{encode_double_quoted_attribute as attr, encode_text as text};
 
-    let request_key = uuid::Uuid::new_v4().to_string();
+    let request_key = if crate::social::valid_request_key(values.post_key) {
+        values.post_key.to_owned()
+    } else {
+        uuid::Uuid::new_v4().to_string()
+    };
     let parent_input = parent.map_or_else(String::new, |id| {
         format!(r#"<input type="hidden" name="parent_post_id" value="{id}">"#)
     });
-    let target = values.target.map_or_else(String::new, |post| {
-        let author = post.username.as_deref().map_or_else(
-            || {
-                post.anonymous_label
-                    .as_deref()
-                    .unwrap_or("this post")
-                    .to_owned()
-            },
-            |name| format!("@{name}"),
-        );
-        format!(
-            r#"<p class="reply-target">Replying to <a href="/posts/{}">{}</a></p>"#,
-            post.id,
-            text(&author),
-        )
-    });
+    let target = values.target.map_or_else(String::new, reply_target);
     let csrf = attr(csrf.unwrap_or_default());
     let input_id = parent.map_or_else(|| "post-text".to_owned(), |id| format!("reply-text-{id}"));
     let mention_menu_id = format!("{input_id}-mention-menu");
@@ -159,7 +231,7 @@ pub fn composer_with_values(
         String::new()
     };
     let reselect = if values.reselect_media {
-        notice("error", "Select your attachments again before submitting.")
+        notice("error", RESELECT_MEDIA)
     } else {
         String::new()
     };
@@ -176,12 +248,12 @@ pub fn composer_with_values(
 <textarea id="{input_id}" name="text" rows="4" data-character-limit="{max_text_chars}" data-mention-autocomplete aria-autocomplete="list" aria-haspopup="listbox" aria-expanded="false" aria-controls="{mention_menu_id}" placeholder="{placeholder}">
 {post_text}</textarea>
 <div id="{mention_menu_id}" class="mention-menu" role="listbox" data-mention-menu hidden></div>
-<div class="composer-footer"><label class="composer-file-control" for="{media_id}"><input class="composer-file-input" id="{media_id}" name="media" type="file" multiple accept="image/*,video/mp4,video/webm,video/quicktime" aria-label="Attach media" data-composer-media><span class="composer-file-button" aria-hidden="true">{attachment_icon}<span>Attach media</span></span></label></div>
-<div class="composer-media-selection" data-composer-media-selection hidden><span class="composer-media-summary" data-composer-media-summary></span><label class="check-row composer-nsfw" for="{nsfw_id}"><input id="{nsfw_id}" name="nsfw" type="checkbox" value="true" data-composer-nsfw{nsfw_checked}> Mark media as NSFW</label><button class="composer-clear-media" type="button" data-composer-clear-media>Clear</button></div>
+<div class="composer-footer"><label class="composer-file-control" for="{media_id}"><input class="composer-file-input" id="{media_id}" name="media" type="file" multiple accept="{MEDIA_ACCEPT}" aria-label="Attach media" aria-describedby="{media_id}-help" data-composer-media><span class="composer-file-button" aria-hidden="true">{attachment_icon}<span>Attach media</span></span></label></div>
+<div class="composer-media-selection" data-composer-media-selection><span class="composer-media-summary" data-composer-media-summary></span><label class="check-row composer-nsfw" for="{nsfw_id}"><input id="{nsfw_id}" name="nsfw" type="checkbox" value="true" data-composer-nsfw{nsfw_checked}> Mark media as NSFW</label><button class="composer-clear-media" type="button" data-composer-clear-media hidden>Clear</button></div>
 </div>
+{media_help}
 {text_error}
-<div data-image-descriptions></div><noscript><label>Attachment descriptions, one per line in selection order (leave a blank line for videos)<textarea name="alt_lines" rows="3">
-{alt_lines}</textarea></label></noscript>
+{saved}<div data-image-descriptions></div><noscript><label>Attachment descriptions, one per line in selection order (leave a blank line for videos and Markdown files)<textarea name="alt_lines" rows="3"></textarea></label></noscript>
 <label class="check-row"><input type="checkbox" data-alt-reminder> Remind me if an image has no description</label>
 <details{open}><summary>Drafts, scheduling and polls</summary><p><a href="/drafts">Your saved drafts and scheduled posts</a> (account required)</p>
 <label>Publish at (UTC)<input type="datetime-local" name="scheduled_at" value="{scheduled_at}"{schedule_attrs}></label>{schedule_error}
@@ -194,8 +266,9 @@ pub fn composer_with_values(
 </form></section>"#,
         remaining = max_text_chars.saturating_sub(values.text.chars().count()),
         post_text = text(values.text),
+        media_help = attachment_help(&format!("{media_id}-help")),
         text_error = field_error("text"),
-        alt_lines = text(values.alt_lines),
+        saved = saved_descriptions(values.saved_descriptions),
         attachment_icon = icon_svg("paperclip"),
         scheduled_at = attr(values.scheduled_at),
         poll_options = text(values.poll_options),
@@ -209,6 +282,7 @@ pub fn composer_with_values(
     )
 }
 
+#[must_use]
 pub fn quote_composer(csrf: &str, quote: &QuotePreview, max_text_chars: usize) -> String {
     let preview = quote_preview_card(quote);
     format!(
@@ -224,6 +298,7 @@ pub fn quote_composer(csrf: &str, quote: &QuotePreview, max_text_chars: usize) -
     )
 }
 
+#[must_use]
 pub fn accounts(accounts: &[AccountView], csrf: &str) -> String {
     if accounts.is_empty() {
         return empty_state(
@@ -272,6 +347,7 @@ pub fn accounts(accounts: &[AccountView], csrf: &str) -> String {
     format!(r#"<section class="account-list">{rows}</section>"#)
 }
 
+#[must_use]
 pub fn onboarding_page(page: OnboardingPage<'_>) -> String {
     let picture = page.picture_path.map_or_else(
         || {
@@ -335,7 +411,7 @@ pub fn onboarding_page(page: OnboardingPage<'_>) -> String {
     })
     };
     format!(
-        r#"<section class="panel onboarding-panel"><p class="eyebrow">First run</p><h1>Set up your account</h1><form method="post" action="/onboarding" enctype="multipart/form-data" class="onboarding-form"><input type="hidden" name="csrf" value="{}"><div class="onboarding-media-row">{picture}<div>{picture_control}</div></div><div class="settings-fields"><label for="display_name">Display name</label><input id="display_name" name="display_name" maxlength="{}" value="{}"><label for="bio">Bio</label><textarea id="bio" name="bio" maxlength="{}">{}</textarea></div><fieldset class="onboarding-suggestions"><legend>Follow accounts</legend>{suggestions}</fieldset><div class="actions"><button class="primary" type="submit" name="intent" value="save">Finish setup</button><button type="submit" name="intent" value="skip">Skip for now</button></div></form></section>"#,
+        r#"<section class="panel onboarding-panel"><p class="eyebrow">First run</p><h1>Set up your account</h1><form method="post" action="/onboarding" enctype="multipart/form-data" class="onboarding-form"><input type="hidden" name="csrf" value="{}"><div class="onboarding-media-row">{picture}<div>{picture_control}</div></div><div class="settings-fields"><label for="display_name">Display name</label><input id="display_name" name="display_name" maxlength="{}" value="{}"><label for="bio">Bio</label><textarea id="bio" name="bio" maxlength="{}">{}</textarea></div><fieldset class="onboarding-suggestions"><legend>Follow accounts</legend>{suggestions}</fieldset><div class="actions"><button class="primary" type="submit" name="intent" value="save">Finish setup</button><button type="submit" name="intent" value="skip">Skip for now</button></div></form><section class="onboarding-recovery"><h2>Recovery phrase (optional)</h2><p>This site has no email password reset. A 12-word recovery phrase lets you choose a new password if you forget yours. You can set one up now or later in Settings.</p><p class="actions"><a class="button-link" href="/settings/recovery-phrase">Set up a recovery phrase</a></p></section></section>"#,
         html_escape::encode_double_quoted_attribute(page.csrf),
         page.max_display_name_len,
         html_escape::encode_double_quoted_attribute(page.display_name),
@@ -344,10 +420,12 @@ pub fn onboarding_page(page: OnboardingPage<'_>) -> String {
     )
 }
 
+#[must_use]
 pub fn account_links(accounts: &[AccountView], empty_message: &str) -> String {
     account_links_with_empty_state(accounts, EmptyState::new(empty_message, ""))
 }
 
+#[must_use]
 pub fn account_links_with_empty_state(accounts: &[AccountView], empty: EmptyState<'_>) -> String {
     if accounts.is_empty() {
         return empty_state(empty.title, empty.message);
@@ -382,6 +460,7 @@ pub fn account_links_with_empty_state(accounts: &[AccountView], empty: EmptyStat
     format!(r#"<section class="account-list" data-testid="account-list">{rows}</section>"#)
 }
 
+#[must_use]
 pub fn edit_post_form(
     csrf: &str,
     post_id: i64,
@@ -398,6 +477,7 @@ pub fn edit_post_form(
     )
 }
 
+#[must_use]
 pub fn search_page(
     site_name: &str,
     query: &str,
@@ -520,6 +600,7 @@ pub(super) fn search_user_results(users: &[AccountView]) -> String {
     )
 }
 
+#[must_use]
 pub fn follow_form(user_id: i64, csrf: &str, state: FollowButtonState) -> String {
     let (action, label, aria_label, active) = match state {
         FollowButtonState::Following => (

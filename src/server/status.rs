@@ -16,6 +16,7 @@ pub enum Phase {
     Failed(&'static str),
 }
 impl Phase {
+    #[must_use]
     pub fn label(self) -> String {
         match self {
             Self::Starting(stage) => format!("[STARTING] {stage}"),

@@ -86,17 +86,21 @@ pub(super) async fn save_new(
     state: &AppState,
     headers: &HeaderMap,
     user: Option<&CurrentUser>,
-    form: &ParsedPostCreate,
+    form: &mut ParsedPostCreate,
 ) -> AppResult<Response> {
     let user = user.ok_or(AppError::Unauthorized)?;
     validate_csrf(&state.pool, headers, &form.csrf_token).await?;
     if !form.post_key.is_empty()
         && let Some(id) = social::drafts::id_for_key(&state.pool, user.id, &form.post_key)
             .await
-            .map_err(bad)?
+            .map_err(AppError::composer)?
     {
         cleanup_unattached(state, &form.media_ids).await;
         return Ok(draft_saved(headers, id));
+    }
+    // As for posts, a repeated submission is recognized before its files.
+    if let Some(error) = form.media_rejection.take() {
+        return Err(error);
     }
     if !form.retained_media.is_empty() || !form.existing_descriptions.is_empty() {
         return Err(bad("new drafts cannot retain existing attachments"));
@@ -106,7 +110,7 @@ pub(super) async fn save_new(
     }
     let id = social::drafts::save(&state.pool, &state.settings, user.id, input(form, None)?)
         .await
-        .map_err(bad)?;
+        .map_err(AppError::composer)?;
     cleanup_unattached(state, &form.media_ids).await;
     Ok(draft_saved(headers, id))
 }
@@ -192,17 +196,46 @@ pub(super) async fn edit(
     let csrf = form_csrf(&state, &headers)
         .await?
         .ok_or(AppError::Unauthorized)?;
-    let policy = state
-        .settings
-        .posts
-        .actions()
-        .check_reply(draft.parent_post_id);
+    Ok(
+        editor_page(&state, &user, &csrf, &draft, &Notice::default())
+            .await?
+            .into_response(),
+    )
+}
+
+/// Why an edit is being shown again.
+#[derive(Default)]
+struct Notice<'a> {
+    message: &'a str,
+    /// The rejected edit. `None` when the draft is shown as saved.
+    unsaved: Option<&'a ParsedPostCreate>,
+}
+
+fn draft_attachments(draft: &social::drafts::Draft, shown: &Notice<'_>, read_only: bool) -> String {
     let mut attachments = String::new();
     for item in &draft.media {
         let image_attr = if item.media_kind == "image" {
             " data-retained-image"
         } else {
             ""
+        };
+        let keep = if shown
+            .unsaved
+            .is_none_or(|form| form.retained_media.contains(&item.id))
+        {
+            " checked"
+        } else {
+            ""
+        };
+        // Documents have no image to describe.
+        let description = if item.media_kind == "markdown" {
+            String::new()
+        } else {
+            format!(
+                r#"<label>Image description<textarea name="existing_alt_{}" maxlength="1000">{}</textarea></label>"#,
+                item.id,
+                esc(&item.alt_text)
+            )
         };
         let preview = if item.media_kind == "markdown" {
             render::markdown::actions(&item.public_path)
@@ -218,25 +251,50 @@ pub(super) async fn edit(
                 esc(&item.public_path)
             )
         };
-        if policy.is_err() {
+        if read_only {
             attachments.push_str(&preview);
             continue;
         }
         let _ = write!(
             attachments,
-            r#"<fieldset{image_attr}><legend>Attachment {}</legend>{preview}<label><input type="checkbox" name="retain_media" value="{}" checked> Keep attachment</label><label>Image description<textarea name="existing_alt_{}" maxlength="1000">{}</textarea></label><p>Processing: {}</p></fieldset>"#,
+            r#"<fieldset{image_attr}><legend>Attachment {}</legend>{preview}<label><input type="checkbox" name="retain_media" value="{}"{keep}> Keep attachment</label>{description}<p>Processing: {}</p></fieldset>"#,
             item.id,
             item.id,
-            item.id,
-            esc(&item.alt_text),
             esc(&item.state)
         );
     }
+    attachments
+}
+
+async fn editor_page(
+    state: &AppState,
+    user: &CurrentUser,
+    csrf: &str,
+    draft: &social::drafts::Draft,
+    shown: &Notice<'_>,
+) -> AppResult<Html<String>> {
+    let id = draft.id;
+    let policy = state
+        .settings
+        .posts
+        .actions()
+        .check_reply(draft.parent_post_id);
+    let attachments = draft_attachments(draft, shown, policy.is_err());
     let parent = draft.parent_post_id.map_or_else(String::new, |id| {
         format!(r#"<input type="hidden" name="parent_post_id" value="{id}">"#)
     });
     let checked = if draft.poll_multiple { " checked" } else { "" };
-    let csrf_attr = esc(&csrf);
+    let csrf_attr = esc(csrf);
+    let nsfw = if shown.unsaved.is_some_and(|form| form.is_nsfw) {
+        " checked"
+    } else {
+        ""
+    };
+    let saved = shown.unsaved.map_or_else(String::new, |form| {
+        render::saved_descriptions(&form.recovered_descriptions(&state.settings))
+    });
+    let media_help = render::attachment_help("draft-media-help");
+    let accept = render::MEDIA_ACCEPT;
     let editor = if let Err(disabled) = policy {
         format!(
             r#"<p class="notice">{disabled} You can still read this draft, cancel its schedule or delete it.</p><pre>{}</pre>{attachments}<pre>{}</pre>"#,
@@ -245,7 +303,7 @@ pub(super) async fn edit(
         )
     } else {
         format!(
-            r#"<form method="post" action="/drafts/{id}" enctype="multipart/form-data"><input type="hidden" name="csrf" value="{csrf_attr}"><input type="hidden" name="revision" value="{}">{parent}<label>Post text<textarea id="draft-text" name="text" rows="5" data-character-limit="{}">{}</textarea></label>{attachments}<label>Attach more media<input name="media" type="file" multiple accept="image/*,video/mp4,video/webm,video/quicktime" data-composer-media></label><div data-image-descriptions></div><label><input type="checkbox" data-alt-reminder> Remind me if an image has no description</label><noscript><label>New attachment descriptions, one per line in selection order<textarea name="alt_lines"></textarea></label></noscript><label><input type="checkbox" name="nsfw" value="1"> Mark new media as NSFW</label><label>Publish at (UTC)<input type="datetime-local" name="scheduled_at" value="{}"></label><label>Poll choices (2–6, one per line)<textarea name="poll_options" rows="3" maxlength="606">{}</textarea></label><label><input type="checkbox" name="poll_multiple" value="1"{checked}> Allow multiple choices</label><label>Poll closes at (UTC)<input type="datetime-local" name="poll_closes_at" value="{}"></label><button type="submit" name="intent" value="draft">Save draft</button> <button type="submit" name="intent" value="schedule">Schedule</button> <button type="submit" name="intent" value="publish">Publish now</button></form>"#,
+            r#"<form method="post" action="/drafts/{id}" enctype="multipart/form-data"><input type="hidden" name="csrf" value="{csrf_attr}"><input type="hidden" name="revision" value="{}">{parent}<label>Post text<textarea id="draft-text" name="text" rows="5" data-character-limit="{}">{}</textarea></label>{attachments}<label>Attach more media<input name="media" type="file" multiple accept="{accept}" aria-describedby="draft-media-help" data-composer-media></label>{media_help}{saved}<div data-image-descriptions></div><label><input type="checkbox" data-alt-reminder> Remind me if an image has no description</label><noscript><label>New attachment descriptions, one per line in selection order<textarea name="alt_lines"></textarea></label></noscript><label><input type="checkbox" name="nsfw" value="1"{nsfw}> Mark new media as NSFW</label><label>Publish at (UTC)<input type="datetime-local" name="scheduled_at" value="{}"></label><label>Poll choices (2–6, one per line)<textarea name="poll_options" rows="3" maxlength="606">{}</textarea></label><label><input type="checkbox" name="poll_multiple" value="1"{checked}> Allow multiple choices</label><label>Poll closes at (UTC)<input type="datetime-local" name="poll_closes_at" value="{}"></label><button type="submit" name="intent" value="draft">Save draft</button> <button type="submit" name="intent" value="schedule">Schedule</button> <button type="submit" name="intent" value="publish">Publish now</button></form>"#,
             draft.revision,
             state.settings.posts.max_text_chars,
             esc(&draft.text),
@@ -254,17 +312,23 @@ pub(super) async fn edit(
             esc(&time_value(draft.poll_closes_at)),
         )
     };
+    let mut notice = String::new();
+    if !shown.message.is_empty() {
+        notice.push_str(&render::notice("error", shown.message));
+    }
+    if shown.unsaved.is_some_and(|form| form.media_submitted) {
+        notice.push_str(&render::notice("error", render::RESELECT_MEDIA));
+    }
     let body = format!(
-        r#"<section class="panel"><h1>Edit draft</h1><p>Status: {}. {}</p><p><a href="/drafts">All drafts</a></p>{editor}<form method="post" action="/drafts/{id}/cancel"><input type="hidden" name="csrf" value="{csrf_attr}"><input type="hidden" name="revision" value="{}"><button>Cancel scheduled publication</button></form><form method="post" action="/drafts/{id}/delete"><input type="hidden" name="csrf" value="{csrf_attr}"><input type="hidden" name="revision" value="{}"><button>Delete draft</button></form></section>"#,
+        r#"<section class="panel"><h1>Edit draft</h1>{notice}<p>Status: {}. {}</p><p><a href="/drafts">All drafts</a></p>{editor}<form method="post" action="/drafts/{id}/cancel"><input type="hidden" name="csrf" value="{csrf_attr}"><input type="hidden" name="revision" value="{}"><button>Cancel scheduled publication</button></form><form method="post" action="/drafts/{id}/delete"><input type="hidden" name="csrf" value="{csrf_attr}"><input type="hidden" name="revision" value="{}"><button>Delete draft</button></form></section>"#,
         esc(&draft.status),
         esc(&draft.error),
         draft.revision,
         draft.revision
     );
-    Ok(
-        Html(page_layout(&state, Some(&user), Some(&csrf), "Edit draft", &body).await?)
-            .into_response(),
-    )
+    Ok(Html(
+        page_layout(state, Some(user), Some(csrf), "Edit draft", &body).await?,
+    ))
 }
 
 pub(super) async fn update(
@@ -283,6 +347,59 @@ pub(super) async fn update(
         .map_err(|err| post_actions::disabled_action(&headers, err))?;
     let mut form = posting::parse_post_create(&state, &headers, Some(user.id), multipart).await?;
     validate_csrf(&state.pool, &headers, &form.csrf_token).await?;
+    if let Err(error) = save_edit(&state, user.id, id, &previous, &mut form).await {
+        let Some((status, message)) = error.correctable() else {
+            return Err(error);
+        };
+        let shown = Notice {
+            message,
+            unsaved: Some(&form),
+        };
+        let draft = submitted_draft(previous, &form);
+        let page = editor_page(&state, &user, &form.csrf_token, &draft, &shown).await;
+        return rejected_edit(status, page).map_err(|_| error);
+    }
+    for item in previous.media {
+        if !form.retained_media.contains(&item.id) {
+            cleanup_post_uploads(&state, &[item.id]).await;
+        }
+    }
+    if form.intent == "publish" {
+        let published = social::drafts::publish(&state.pool, &state.settings, id)
+            .await
+            .map_err(AppError::composer)
+            .and_then(|post| post.ok_or_else(|| bad("draft was changed; reload to see its state")));
+        let error = match published {
+            Ok(post) => return Ok(Redirect::to(&format!("/posts/{post}")).into_response()),
+            Err(error) => error,
+        };
+        let Some((status, message)) = error.correctable() else {
+            return Err(error);
+        };
+        // The edit and its files are committed. Only publication was refused.
+        let shown = Notice {
+            message: &format!("Your draft was saved but not published: {message}"),
+            ..Notice::default()
+        };
+        let Ok(draft) = owned(&state, user.id, id).await else {
+            return Err(error);
+        };
+        let page = editor_page(&state, &user, &form.csrf_token, &draft, &shown).await;
+        return rejected_edit(status, page).map_err(|_| error);
+    }
+    Ok(Redirect::to(&format!("/drafts/{id}")).into_response())
+}
+
+async fn save_edit(
+    state: &AppState,
+    owner: i64,
+    id: i64,
+    previous: &social::drafts::Draft,
+    form: &mut ParsedPostCreate,
+) -> AppResult<()> {
+    if let Some(error) = form.media_rejection.take() {
+        return Err(error);
+    }
     if form
         .retained_media
         .iter()
@@ -294,25 +411,38 @@ pub(super) async fn update(
     if form.is_nsfw {
         media::set_media_nsfw(&state.pool, &form.media_ids, true).await?;
     }
-    let input = input(&form, Some(id))?;
-    social::drafts::save(&state.pool, &state.settings, user.id, input)
+    let input = input(form, Some(id))?;
+    social::drafts::save(&state.pool, &state.settings, owner, input)
         .await
-        .map_err(bad)?;
+        .map_err(AppError::composer)?;
     // The draft now durably owns these uploads, even if rendering or publication later fails.
     form.pending_uploads.commit();
-    for item in previous.media {
-        if !form.retained_media.contains(&item.id) {
-            cleanup_post_uploads(&state, &[item.id]).await;
+    Ok(())
+}
+
+/// Show the unsaved values again. Keep the submitted revision so correcting a
+/// stale form still cannot overwrite a newer edit.
+fn submitted_draft(
+    mut draft: social::drafts::Draft,
+    form: &ParsedPostCreate,
+) -> social::drafts::Draft {
+    let time = |value: &str| social::drafts::parse_utc(value).ok().flatten();
+    draft.revision = form.revision.unwrap_or_default();
+    draft.text.clone_from(&form.text);
+    draft.scheduled_at = time(&form.scheduled_at);
+    draft.poll_options.clone_from(&form.poll_options);
+    draft.poll_multiple = form.poll_multiple;
+    draft.poll_closes_at = time(&form.poll_closes_at);
+    for item in &mut draft.media {
+        if let Some(text) = form.existing_descriptions.get(&item.id) {
+            item.alt_text.clone_from(text);
         }
     }
-    if form.intent == "publish" {
-        let id = social::drafts::publish(&state.pool, &state.settings, id)
-            .await
-            .map_err(AppError::post_write)?
-            .ok_or_else(|| bad("draft was changed; reload to see its state"))?;
-        return Ok(Redirect::to(&format!("/posts/{id}")).into_response());
-    }
-    Ok(Redirect::to(&format!("/drafts/{id}")).into_response())
+    draft
+}
+
+fn rejected_edit(status: StatusCode, page: AppResult<Html<String>>) -> AppResult<Response> {
+    Ok((status, [(header::CACHE_CONTROL, "no-store")], page?).into_response())
 }
 
 #[derive(Deserialize)]
@@ -332,7 +462,7 @@ async fn cancel_or_delete(
     validate_csrf(&state.pool, headers, &form.csrf).await?;
     let media = social::drafts::cancel(&state.pool, user.id, id, form.revision, delete)
         .await
-        .map_err(bad)?;
+        .map_err(AppError::composer)?;
     cleanup_post_uploads(state, &media).await;
     Ok(Redirect::to("/drafts").into_response())
 }
