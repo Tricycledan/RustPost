@@ -114,7 +114,12 @@ async fn mixed_attachments_keep_order_and_markdown_downloads_exact_bytes() -> an
     let saved = media(&f).await?;
     assert_eq!(saved.len(), 2);
     let (document, caption) = &saved[0];
-    assert!(document.ends_with(".md"));
+    assert_eq!(
+        std::path::Path::new(&document)
+            .extension()
+            .and_then(|ext| ext.to_str()),
+        Some("md")
+    );
     assert_eq!(caption, "");
     assert_eq!(saved[1].1, "Second file caption");
 

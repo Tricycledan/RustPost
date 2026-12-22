@@ -38,6 +38,8 @@ impl Db {
             .context("missing instance directory")
     }
 
+    /// # Errors
+    /// Propagates errors from the database operation or its worker.
     pub async fn call<F, T>(&self, f: F) -> anyhow::Result<T>
     where
         F: FnOnce(&mut Connection) -> anyhow::Result<T> + Send + 'static,
@@ -73,6 +75,8 @@ impl Db {
 
 pub type SqlitePool = Db;
 
+/// # Errors
+/// Returns an error if the database cannot be opened or its connections configured.
 pub async fn connect(path: &Path) -> anyhow::Result<Db> {
     let snapshot_lock_path = path
         .parent()
@@ -159,7 +163,7 @@ impl SchemaReport {
     }
 
     #[must_use]
-    pub fn is_compatible(&self) -> bool {
+    pub const fn is_compatible(&self) -> bool {
         self.issues.is_empty()
     }
 

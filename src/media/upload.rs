@@ -10,6 +10,7 @@ pub struct UploadField<'a> {
 }
 
 impl<'a> UploadField<'a> {
+    #[must_use]
     pub fn new(field: Field<'a>) -> Self {
         Self {
             field,
@@ -17,6 +18,7 @@ impl<'a> UploadField<'a> {
         }
     }
 
+    #[must_use]
     pub fn file_name(&self) -> Option<&str> {
         self.field.file_name()
     }
@@ -41,6 +43,8 @@ impl<'a> UploadField<'a> {
 
 static UPLOADS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16);
 
+/// # Errors
+/// Returns an error if upload validation, storage admission or publication fails.
 pub async fn save_upload(
     pool: &SqlitePool,
     settings: &Settings,

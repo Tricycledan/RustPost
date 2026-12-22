@@ -10,6 +10,8 @@ pub(super) fn push_notification_filter_bindings(bindings: &mut Vec<i64>, user_id
     bindings.extend(std::iter::repeat_n(user_id, VIEWER_FILTER_BINDINGS));
 }
 
+/// # Errors
+/// Returns an error if notifications for this account cannot be loaded.
 pub async fn notifications(
     pool: &SqlitePool,
     user_id: i64,
@@ -73,6 +75,8 @@ pub async fn notifications(
     .await
 }
 
+/// # Errors
+/// Returns an error if grouped notifications or their related accounts cannot be queried.
 pub async fn notification_groups(
     pool: &SqlitePool,
     user_id: i64,
@@ -154,6 +158,8 @@ pub(super) fn push_notification_group_item(
     });
 }
 
+/// # Errors
+/// Returns an error if unread notifications cannot be counted.
 pub async fn unread_notification_count(pool: &SqlitePool, user_id: i64) -> anyhow::Result<i64> {
     pool.call(move |conn| {
         let sql = format!(
@@ -178,6 +184,8 @@ pub async fn unread_notification_count(pool: &SqlitePool, user_id: i64) -> anyho
     .await
 }
 
+/// # Errors
+/// Returns an error if the selected notifications cannot be marked read.
 pub async fn mark_notification_ids_read(
     pool: &SqlitePool,
     user_id: i64,
@@ -298,6 +306,8 @@ pub(super) fn notification_group_target_expr(kind: &str) -> Option<&'static str>
     }
 }
 
+/// # Errors
+/// Returns an error if the account’s read state cannot be saved.
 pub async fn mark_notifications_read(pool: &SqlitePool, user_id: i64) -> anyhow::Result<()> {
     pool.call(move |conn| {
         conn.execute(
@@ -309,6 +319,8 @@ pub async fn mark_notifications_read(pool: &SqlitePool, user_id: i64) -> anyhow:
     .await
 }
 
+/// # Errors
+/// Returns an error if the notification group cannot be marked read.
 pub async fn mark_notification_group_read(
     pool: &SqlitePool,
     user_id: i64,

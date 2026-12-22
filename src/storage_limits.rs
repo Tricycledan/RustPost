@@ -10,6 +10,8 @@ use rusqlite::params;
 use std::path::{Path, PathBuf};
 
 #[cfg(not(windows))]
+/// # Errors
+/// Returns an error if the storage path or its available capacity cannot be resolved.
 pub fn available_space(path: &Path) -> anyhow::Result<u64> {
     use anyhow::Context as _;
 
@@ -29,6 +31,8 @@ pub fn available_space(path: &Path) -> anyhow::Result<u64> {
 }
 
 #[cfg(windows)]
+/// # Errors
+/// Returns an error if the storage path cannot be resolved or Windows cannot report free space.
 pub fn available_space(path: &Path) -> anyhow::Result<u64> {
     use anyhow::Context as _;
 
@@ -47,6 +51,10 @@ pub fn available_space(path: &Path) -> anyhow::Result<u64> {
 
 /// Best-effort admission probe only: it does not reserve physical disk capacity.
 /// Concurrent uploads, conversion, backup and verification can pass against the same free bytes.
+///
+/// # Errors
+/// Returns an error if free space cannot be determined or the operation would breach the
+/// configured minimum.
 pub fn ensure_headroom(path: &Path, minimum: u64, additional: u64) -> anyhow::Result<()> {
     if minimum == 0 {
         return Ok(());
@@ -60,6 +68,9 @@ pub fn ensure_headroom(path: &Path, minimum: u64, additional: u64) -> anyhow::Re
     Ok(())
 }
 
+/// # Errors
+/// Returns an error if reservations cannot be read or available storage cannot cover the
+/// upload and minimum free space.
 pub async fn check_available(
     pool: &SqlitePool,
     settings: &Settings,

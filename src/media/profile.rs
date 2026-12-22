@@ -2,6 +2,8 @@
 
 use super::*;
 
+/// # Errors
+/// Returns an error if the banner cannot be validated, processed or stored.
 pub async fn save_banner_upload(
     pool: &SqlitePool,
     settings: &Settings,
@@ -23,6 +25,8 @@ pub async fn save_banner_upload(
     .accept())
 }
 
+/// # Errors
+/// Returns an error if the profile picture cannot be validated, processed or stored.
 pub async fn save_profile_picture_upload(
     pool: &SqlitePool,
     settings: &Settings,
@@ -173,6 +177,9 @@ pub async fn cleanup_replaced_profile_media(
     }
 }
 
+/// # Errors
+/// Returns an error if the image is unavailable to the account or the update cannot be
+/// committed.
 pub async fn set_profile_media(
     pool: &SqlitePool,
     paths: &RuntimePaths,
@@ -196,6 +203,8 @@ pub async fn set_profile_media(
     Ok(())
 }
 
+/// # Errors
+/// Returns an error if the profile media reference cannot be cleared.
 pub async fn clear_profile_media(
     pool: &SqlitePool,
     paths: &RuntimePaths,

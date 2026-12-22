@@ -58,7 +58,7 @@ pub struct BackupSettingsValues {
 
 impl BackupSettingsValues {
     #[must_use]
-    pub fn from_settings(settings: &Settings) -> Self {
+    pub const fn from_settings(settings: &Settings) -> Self {
         Self {
             enabled: settings.backup.enabled,
             automatic_enabled: settings.backup.automatic_enabled,
@@ -85,6 +85,8 @@ impl BackupSettingsValues {
     }
 }
 
+/// # Errors
+/// Returns an error for invalid backup options or an invalid resulting configuration.
 pub fn parse_backup_settings_form(
     form: &BackupSettingsForm,
     current: &Settings,
@@ -128,6 +130,9 @@ pub fn diff_deep_settings(
         .collect()
 }
 
+/// # Errors
+/// Returns an error if the settings fail validation or the configuration file cannot be safely
+/// replaced.
 pub fn write_deep_settings(path: &Path, updated: &Settings) -> anyhow::Result<()> {
     updated.validate()?;
     let raw = fs::read_to_string(path)
@@ -139,6 +144,8 @@ pub fn write_deep_settings(path: &Path, updated: &Settings) -> anyhow::Result<()
     write_atomic(path, rewritten.as_bytes())
 }
 
+/// # Errors
+/// Returns an error if the backup settings are invalid or the settings file cannot be updated.
 pub fn write_backup_settings(path: &Path, updated: &Settings) -> anyhow::Result<()> {
     updated.validate()?;
     let raw = fs::read_to_string(path)
@@ -421,6 +428,10 @@ LIMIT __LIMIT__
 ";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Account and moderation flags can all be true for the same investigation."
+)]
 pub struct AdminUserInvestigation {
     pub id: i64,
     pub username: String,
@@ -457,7 +468,7 @@ impl AdminUserSearch {
     }
 
     #[must_use]
-    pub fn has_filter(&self) -> bool {
+    pub const fn has_filter(&self) -> bool {
         self.user_query.is_some() || self.post_search.mode.is_some()
     }
 }
@@ -474,6 +485,9 @@ pub enum AdminPostSearchMode {
     ExactPhrase(String),
 }
 
+/// # Errors
+/// Returns an error if the account details are invalid, the username is taken or creation
+/// fails.
 pub async fn create_admin(
     pool: &SqlitePool,
     settings: &Settings,
@@ -483,6 +497,9 @@ pub async fn create_admin(
     auth::register_user(pool, settings, username, password, true).await
 }
 
+/// # Errors
+/// Returns an error if the account details fail validation or the administrator cannot be
+/// saved.
 pub async fn create_admin_with_display_name(
     pool: &SqlitePool,
     settings: &Settings,
@@ -509,6 +526,9 @@ pub async fn create_admin_with_display_name(
     Ok(user_id)
 }
 
+/// # Errors
+/// Returns an error if the administrator is missing or the new password cannot be validated,
+/// hashed or stored.
 pub async fn reset_admin_password(
     pool: &SqlitePool,
     settings: &Settings,
@@ -532,6 +552,8 @@ pub async fn reset_admin_password(
     Ok(())
 }
 
+/// # Errors
+/// Returns an error if the first-boot hint cannot be recorded.
 pub async fn ensure_first_boot_admin_hint(pool: &SqlitePool) -> anyhow::Result<()> {
     let count = admin_count(pool).await?;
     if count == 0 {
@@ -542,6 +564,8 @@ pub async fn ensure_first_boot_admin_hint(pool: &SqlitePool) -> anyhow::Result<(
     Ok(())
 }
 
+/// # Errors
+/// Returns an error if the database cannot count administrators.
 pub async fn admin_count(pool: &SqlitePool) -> anyhow::Result<i64> {
     pool.call(|conn| {
         Ok(
@@ -553,6 +577,8 @@ pub async fn admin_count(pool: &SqlitePool) -> anyhow::Result<i64> {
     .await
 }
 
+/// # Errors
+/// Returns an error if the suspension change cannot be committed.
 pub async fn set_user_suspended(
     pool: &SqlitePool,
     admin_id: i64,
@@ -581,6 +607,8 @@ pub async fn set_user_suspended(
     Ok(())
 }
 
+/// # Errors
+/// Returns an error if the audit entry cannot be written.
 pub async fn audit(
     pool: &SqlitePool,
     admin_id: i64,
@@ -640,6 +668,8 @@ pub fn parse_admin_post_search(query: &str) -> ParsedAdminPostSearch {
     }
 }
 
+/// # Errors
+/// Returns an error if the user search cannot be executed or its rows decoded.
 pub async fn users(
     pool: &SqlitePool,
     search: AdminUserSearch,

@@ -4,10 +4,12 @@ use super::{
     CurrentUser, LayoutContext, SITE_STYLESHEET_PATH, Theme, icon_svg, stylesheet_revision,
 };
 
+#[must_use]
 pub fn layout(user: Option<&CurrentUser>, title: &str, body: &str, site_name: &str) -> String {
     layout_with_csrf(user, None, title, body, site_name)
 }
 
+#[must_use]
 pub fn layout_with_csrf(
     user: Option<&CurrentUser>,
     csrf: Option<&str>,
@@ -25,6 +27,7 @@ pub fn layout_with_csrf(
     )
 }
 
+#[must_use]
 pub fn layout_with_context(
     user: Option<&CurrentUser>,
     csrf: Option<&str>,
@@ -33,7 +36,16 @@ pub fn layout_with_context(
     site_name: &str,
     context: &LayoutContext,
 ) -> String {
-    let (auth_nav, mobile_nav) = if let Some(user) = user {
+    let (auth_nav, mobile_nav) = user.map_or_else(|| {
+        let guest = format!(
+            "{}{}{}{}",
+            nav_link("/home", "Home Feed", "home"),
+            nav_link("/search", "Search", "search"),
+            nav_link("/login", "Log in", "log-in"),
+            nav_link("/register", "Register", "user-plus")
+        );
+        (guest.clone(), guest)
+    }, |user| {
         let admin = if user.is_admin {
             nav_link("/admin", "Admin", "admin")
         } else {
@@ -67,16 +79,7 @@ pub fn layout_with_context(
             r#"{primary}<details class="mobile-nav-more"><summary>More</summary><div class="mobile-nav-options"><a href="/settings">Settings</a>{saved}{admin}{logout}</div></details>"#,
         );
         (format!("{primary}{saved}{admin}{logout}"), mobile)
-    } else {
-        let guest = format!(
-            "{}{}{}{}",
-            nav_link("/home", "Home Feed", "home"),
-            nav_link("/search", "Search", "search"),
-            nav_link("/login", "Log in", "log-in"),
-            nav_link("/register", "Register", "user-plus")
-        );
-        (guest.clone(), guest)
-    };
+    });
     let brand_mark = site_name.chars().next().unwrap_or('R');
     let left_rail = left_rail(user, &auth_nav);
     let side_panel = dashboard_panel(user, context);
@@ -230,7 +233,7 @@ pub(super) fn follow_requests_nav_link(pending_count: i64) -> String {
 }
 
 /// Picks the singular or plural label for a count.
-pub(super) fn plural<'a>(count: i64, singular: &'a str, plural: &'a str) -> &'a str {
+pub(super) const fn plural<'a>(count: i64, singular: &'a str, plural: &'a str) -> &'a str {
     if count == 1 { singular } else { plural }
 }
 

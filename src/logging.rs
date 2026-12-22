@@ -52,6 +52,7 @@ impl Logs {
         tracing_subscriber::registry().with(Capture(self.clone()))
     }
 
+    #[must_use]
     pub fn snapshot(&self) -> LogSnapshot {
         self.inner.lock().map_or_else(
             |_| LogSnapshot {
@@ -106,6 +107,9 @@ impl Logs {
     }
 
     /// No filesystem work takes place on the renderer/event producer thread.
+    ///
+    /// # Errors
+    /// Returns an error if the log destination cannot be prepared or opened.
     pub fn persist(&self, dir: &Path) -> io::Result<()> {
         let (sender, receiver) = mpsc::sync_channel::<String>(128);
         let dir = dir.to_owned();

@@ -211,19 +211,7 @@ struct Notice<'a> {
     unsaved: Option<&'a ParsedPostCreate>,
 }
 
-async fn editor_page(
-    state: &AppState,
-    user: &CurrentUser,
-    csrf: &str,
-    draft: &social::drafts::Draft,
-    shown: &Notice<'_>,
-) -> AppResult<Html<String>> {
-    let id = draft.id;
-    let policy = state
-        .settings
-        .posts
-        .actions()
-        .check_reply(draft.parent_post_id);
+fn draft_attachments(draft: &social::drafts::Draft, shown: &Notice<'_>, read_only: bool) -> String {
     let mut attachments = String::new();
     for item in &draft.media {
         let image_attr = if item.media_kind == "image" {
@@ -263,7 +251,7 @@ async fn editor_page(
                 esc(&item.public_path)
             )
         };
-        if policy.is_err() {
+        if read_only {
             attachments.push_str(&preview);
             continue;
         }
@@ -275,6 +263,23 @@ async fn editor_page(
             esc(&item.state)
         );
     }
+    attachments
+}
+
+async fn editor_page(
+    state: &AppState,
+    user: &CurrentUser,
+    csrf: &str,
+    draft: &social::drafts::Draft,
+    shown: &Notice<'_>,
+) -> AppResult<Html<String>> {
+    let id = draft.id;
+    let policy = state
+        .settings
+        .posts
+        .actions()
+        .check_reply(draft.parent_post_id);
+    let attachments = draft_attachments(draft, shown, policy.is_err());
     let parent = draft.parent_post_id.map_or_else(String::new, |id| {
         format!(r#"<input type="hidden" name="parent_post_id" value="{id}">"#)
     });

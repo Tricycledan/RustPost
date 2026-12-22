@@ -11,6 +11,11 @@ pub struct VerificationReport {
     pub assets_checked: bool,
 }
 
+/// Rehearses the offline installation against the requested paths using disposable storage.
+///
+/// # Errors
+/// Returns an error if the archive cannot be staged, the selected destinations conflict or the
+/// database rehearsal fails.
 pub fn verify_backup(
     paths: &RuntimePaths,
     archive: &Path,

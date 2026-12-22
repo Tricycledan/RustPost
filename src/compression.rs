@@ -200,7 +200,7 @@ impl EncodingPreference {
         }
     }
 
-    fn merge(&mut self, q: f32) {
+    const fn merge(&mut self, q: f32) {
         self.present = true;
         self.q = self.q.max(q);
     }

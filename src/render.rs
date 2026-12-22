@@ -86,6 +86,7 @@ pub struct EmptyState<'a> {
 }
 
 impl<'a> EmptyState<'a> {
+    #[must_use]
     pub const fn new(title: &'a str, message: &'a str) -> Self {
         Self { title, message }
     }
@@ -179,6 +180,7 @@ impl FollowButtonState {
 // Rendering a post card stays centralized because the markup, counts, media,
 // and action controls must remain consistent between timelines and threads.
 
+#[must_use]
 pub fn empty_state(title: &str, message: &str) -> String {
     let message = empty_state_message(message);
     format!(
@@ -187,10 +189,12 @@ pub fn empty_state(title: &str, message: &str) -> String {
     )
 }
 
+#[must_use]
 pub fn compact_empty_state(title: &str, message: &str) -> String {
     compact_empty_state_with_class("", title, message)
 }
 
+#[must_use]
 pub fn compact_empty_state_with_class(extra_class: &str, title: &str, message: &str) -> String {
     let class = if extra_class.trim().is_empty() {
         "compact-empty".to_owned()
@@ -213,6 +217,7 @@ fn empty_state_message(message: &str) -> String {
     }
 }
 
+#[must_use]
 pub fn page_header(title: &str, subtitle: &str) -> String {
     format!(
         r#"<section class="page-header"><h1>{}</h1><p>{}</p></section>"#,
@@ -227,6 +232,7 @@ enum FollowRequestDirection {
     Outgoing,
 }
 
+#[must_use]
 pub fn notice(kind: &str, message: &str) -> String {
     let role = if kind == "error" { "alert" } else { "status" };
     format!(
@@ -236,6 +242,7 @@ pub fn notice(kind: &str, message: &str) -> String {
     )
 }
 
+#[must_use]
 pub fn error_page(status: StatusCode, message: &str) -> String {
     let title = match status {
         StatusCode::UNAUTHORIZED => "Authentication required",

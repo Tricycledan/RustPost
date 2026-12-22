@@ -172,6 +172,8 @@ fn inspect(version: String, encoders: Option<&str>, muxers: Option<&str>) -> Ffm
     }
 }
 
+/// # Errors
+/// Returns an error if `FFmpeg` cannot run, times out or reports a failed conversion.
 pub async fn convert_image_to_webp(
     settings: &MediaSettings,
     input: &Path,
@@ -187,6 +189,8 @@ pub async fn convert_image_to_webp(
     }
 }
 
+/// # Errors
+/// Returns an error if `FFmpeg` cannot run, times out or reports a failed conversion.
 pub async fn convert_image_to_webp_thumbnail(
     settings: &MediaSettings,
     input: &Path,
@@ -203,6 +207,8 @@ pub async fn convert_image_to_webp_thumbnail(
     }
 }
 
+/// # Errors
+/// Returns an error if `FFmpeg` cannot run, times out or reports a failed conversion.
 pub async fn convert_video_to_webm(
     settings: &MediaSettings,
     input: &Path,
@@ -416,6 +422,7 @@ fn video_webm_args(settings: &MediaSettings, input: &Path, output: &Path) -> Vec
         .collect()
 }
 
+#[must_use]
 pub fn stderr_summary(stderr: &[u8]) -> String {
     let text = String::from_utf8_lossy(stderr);
     let mut tail = text.lines().rev().take(8).collect::<Vec<_>>();

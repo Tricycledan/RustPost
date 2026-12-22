@@ -560,6 +560,7 @@ pub fn instance_command(paths: &runtime::RuntimePaths, command: &str) -> String 
 }
 
 /// ASCII fallback keeps Unicode values explicit instead of guessing a transliteration.
+#[must_use]
 pub fn ascii_text(value: &str) -> String {
     let mut out = String::new();
     for ch in value.chars() {

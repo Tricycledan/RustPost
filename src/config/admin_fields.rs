@@ -84,6 +84,9 @@ macro_rules! admin_fields {
             #[must_use]
             pub fn submitted_value(&self, field: DeepSettingsField) -> &str { match field { $(DeepSettingsField::$variant => &self.$name,)* } }
         }
+        /// # Errors
+        /// Returns an error if a submitted field cannot be parsed or the resulting settings
+        /// are invalid.
         pub fn parse_deep_settings_form(form: &DeepSettingsForm, current: &Settings) -> anyhow::Result<DeepSettingsValues> {
             let values = DeepSettingsValues { $($name: SettingsValue::parse(&form.$name, DeepSettingsField::$variant)?,)* };
             values.apply_to(current).validate().map_err(|error| {

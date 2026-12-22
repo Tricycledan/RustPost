@@ -29,6 +29,10 @@ pub(super) fn routes() -> Router<Arc<AppState>> {
 mod profile_upload;
 use profile_upload::{cleanup_profile_uploads, parse_profile_update};
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Independent form checkboxes may be submitted in any combination."
+)]
 struct ParsedProfileUpdate {
     pending_uploads: media::PendingUploads,
     csrf_token: String,
@@ -60,7 +64,7 @@ pub(super) enum SettingsSave {
 }
 
 impl SettingsSave {
-    fn details(self) -> (&'static str, &'static str, &'static str) {
+    const fn details(self) -> (&'static str, &'static str, &'static str) {
         match self {
             Self::Profile => ("profile", "profile-save", "Profile settings saved."),
             Self::Unblocked => ("unblocked", "blocked-users", "Account unblocked."),

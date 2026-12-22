@@ -3,6 +3,11 @@
 use super::*;
 use std::fmt::Write as _;
 
+/// Rehearses and installs the selected archive components while the instance is offline.
+///
+/// # Errors
+/// Returns an error if exclusive ownership, rehearsal, safety capture or installation fails. A
+/// failed rollback reports the directory containing the originals.
 pub fn restore_backup(
     paths: &RuntimePaths,
     archive_path: &Path,

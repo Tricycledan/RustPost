@@ -22,7 +22,7 @@ static WORD_LIST: LazyLock<Vec<&'static str>> = LazyLock::new(|| WORDS.lines().c
 
 const PHRASE_WORDS: usize = 12;
 /// An issued phrase needs at most 107 bytes. The rest allows for line breaks.
-pub(crate) const MAX_INPUT_BYTES: usize = 1024;
+pub const MAX_INPUT_BYTES: usize = 1024;
 
 /// Checked when no usable account matches, so that an unknown name costs the
 /// same Argon2 work as an enrolled one. The parameters must stay equal to
@@ -31,7 +31,7 @@ const ABSENT_VERIFIER: &str = "$argon2id$v=19$m=19456,t=2,p=1$UnVzdFBvc3RBYnNlbn
 
 /// A well-formed phrase in canonical form. It deliberately has no `Debug` or
 /// `Display`, so it cannot reach a log through ordinary formatting.
-pub(crate) struct Phrase(String);
+pub struct Phrase(String);
 
 impl Phrase {
     /// Draws 12 of 2048 words independently: 132 bits of entropy.
@@ -68,21 +68,18 @@ impl Phrase {
 }
 
 /// The word list for the reset page, which checks a chosen file in the browser.
-pub(crate) const fn word_list() -> &'static str {
+pub const fn word_list() -> &'static str {
     WORDS
 }
 
 /// The enrolled phrase, without anything that could verify a guess.
-pub(crate) struct Enrollment {
+pub struct Enrollment {
     /// Identifies one issued phrase, so a stale form cannot replace a newer one.
     pub issue_id: String,
     pub created_at: String,
 }
 
-pub(crate) async fn enrollment(
-    pool: &SqlitePool,
-    user_id: i64,
-) -> anyhow::Result<Option<Enrollment>> {
+pub async fn enrollment(pool: &SqlitePool, user_id: i64) -> anyhow::Result<Option<Enrollment>> {
     pool.call(move |conn| {
         Ok(conn
             .query_row(
@@ -100,7 +97,7 @@ pub(crate) async fn enrollment(
     .await
 }
 
-pub(crate) enum Issue {
+pub enum Issue {
     Issued(Phrase),
     WrongPassword,
     /// Another submission changed the phrase after this form was opened.
@@ -126,7 +123,7 @@ fn form_is_current(
 /// Enables or replaces an account's phrase. `replaces` is the enrollment the
 /// form was rendered for, or empty when there was none. Without that check, two
 /// overlapping submissions could store one phrase and show the other.
-pub(crate) async fn issue(
+pub async fn issue(
     pool: &SqlitePool,
     user_id: i64,
     current_password: &str,
@@ -163,7 +160,7 @@ pub(crate) async fn issue(
     })
 }
 
-pub(crate) enum Disable {
+pub enum Disable {
     Disabled,
     WrongPassword,
     /// The phrase or password changed after this form was opened.
@@ -172,7 +169,7 @@ pub(crate) enum Disable {
 
 /// Turns off the phrase the form was rendered for. An older form must not turn
 /// off a phrase that was created since.
-pub(crate) async fn disable(
+pub async fn disable(
     pool: &SqlitePool,
     user_id: i64,
     current_password: &str,
@@ -196,7 +193,7 @@ pub(crate) async fn disable(
 }
 
 /// Proof that a submitted phrase matched one particular enrollment.
-pub(crate) struct Verified {
+pub struct Verified {
     user_id: i64,
     issue_id: String,
 }
@@ -204,7 +201,7 @@ pub(crate) struct Verified {
 /// Checks a phrase for an account that may log in. Every other outcome is the
 /// same `None` after the same single lookup and Argon2 check, whether the
 /// account is unknown, never enrolled, suspended, deleted or simply different.
-pub(crate) async fn verify(
+pub async fn verify(
     pool: &SqlitePool,
     username: &str,
     phrase: &Phrase,
@@ -237,7 +234,7 @@ pub(crate) async fn verify(
 ///
 /// A password change required by an administrator stays required, and a
 /// scheduled deletion stays scheduled. The caller validates the new password.
-pub(crate) async fn reset_password(
+pub async fn reset_password(
     pool: &SqlitePool,
     verified: Verified,
     new_password: &str,

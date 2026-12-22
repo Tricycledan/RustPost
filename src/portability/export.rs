@@ -9,6 +9,10 @@ use super::*;
 /// never leaves a partial file. A `..` component, a symlink, a non-file
 /// destination, or a missing parent directory is rejected. The caller usually
 /// stages under `RuntimePaths::tmp_dir` using [`EXPORT_TMP_PREFIX`].
+///
+/// # Errors
+/// Returns an error if the account snapshot cannot be read or the bounded archive cannot be
+/// written safely.
 pub async fn export_account(
     pool: &SqlitePool,
     paths: &RuntimePaths,
@@ -21,7 +25,7 @@ pub async fn export_account(
 
 /// Finish inside the worker so a cancelled HTTP request drops an owned
 /// temporary file even when it never receives the completed export.
-pub(crate) async fn export_account_with<T: Send + 'static>(
+pub async fn export_account_with<T: Send + 'static>(
     pool: &SqlitePool,
     paths: &RuntimePaths,
     user_id: i64,
@@ -219,136 +223,8 @@ pub(super) async fn load_export_snapshot(
 ) -> anyhow::Result<ExportSnapshot> {
     pool.call(move |conn| {
         let tx = conn.transaction()?;
-        let account = tx
-            .query_row(
-                r"
-                SELECT username, display_name, bio, location, website, theme,
-                  nsfw_blur_enabled, liked_posts_public, follow_approval_required, created_at
-                FROM users WHERE id = ? AND is_deleted = 0
-                ",
-                [user_id],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, String>(3)?,
-                        row.get::<_, String>(4)?,
-                        row.get::<_, String>(5)?,
-                        row.get::<_, i64>(6)? != 0,
-                        row.get::<_, i64>(7)? != 0,
-                        row.get::<_, i64>(8)? != 0,
-                        row.get::<_, String>(9)?,
-                    ))
-                },
-            )
-            .optional()?;
-        let Some((
-            username,
-            display_name,
-            bio,
-            location,
-            website,
-            theme,
-            nsfw_blur_enabled,
-            liked_posts_public,
-            follow_approval_required,
-            created_at,
-        )) = account
-        else {
-            anyhow::bail!("account does not exist or has been deleted");
-        };
-        let profile = ProfileDocument {
-            display_name,
-            bio,
-            location,
-            website,
-            theme,
-            nsfw_blur_enabled,
-            liked_posts_public,
-            follow_approval_required,
-            created_at,
-        };
-
-        let mut posts = {
-            let mut statement = tx.prepare(
-                r"
-                SELECT id, text, created_at, edited_at, parent_post_id, root_post_id, quote_post_id
-                FROM posts WHERE user_id = ? AND is_deleted = 0 ORDER BY id ASC
-                ",
-            )?;
-            statement
-                .query_map([user_id], |row| {
-                    Ok(ExportPostRow {
-                        id: row.get(0)?,
-                        text: row.get(1)?,
-                        created_at: row.get(2)?,
-                        edited_at: row.get(3)?,
-                        parent_post_id: row.get(4)?,
-                        root_post_id: row.get(5)?,
-                        quote_post_id: row.get(6)?,
-                        media_ids: Vec::new(),
-                        embeds: Vec::new(),
-                    })
-                })?
-                .collect::<Result<Vec<_>, _>>()?
-        };
-        let post_index: HashMap<i64, usize> = posts
-            .iter()
-            .enumerate()
-            .map(|(index, post)| (post.id, index))
-            .collect();
-        {
-            let mut statement = tx.prepare(
-                r"
-                SELECT pm.post_id, pm.media_id
-                FROM post_media pm
-                JOIN posts p ON p.id = pm.post_id
-                WHERE p.user_id = ? AND p.is_deleted = 0
-                ORDER BY pm.post_id ASC, pm.position ASC, pm.media_id ASC
-                ",
-            )?;
-            for row in statement.query_map([user_id], |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
-            })? {
-                let (post_id, media_id) = row?;
-                if let Some(index) = post_index.get(&post_id) {
-                    posts[*index].media_ids.push(media_id);
-                }
-            }
-        }
-        {
-            let mut statement = tx.prepare(
-                r"
-                SELECT post_id, provider, video_id, original_url, canonical_url, title,
-                  thumbnail_url, embed_url, position
-                FROM post_embeds
-                WHERE post_id IN (SELECT id FROM posts WHERE user_id = ? AND is_deleted = 0)
-                ORDER BY post_id ASC, position ASC
-                ",
-            )?;
-            for row in statement.query_map([user_id], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    EmbedDocument {
-                        provider: row.get(1)?,
-                        video_id: row.get(2)?,
-                        original_url: row.get(3)?,
-                        canonical_url: row.get(4)?,
-                        title: row.get(5)?,
-                        thumbnail_url: row.get(6)?,
-                        embed_url: row.get(7)?,
-                        position: row.get(8)?,
-                    },
-                ))
-            })? {
-                let (post_id, embed) = row?;
-                if let Some(index) = post_index.get(&post_id) {
-                    posts[*index].embeds.push(embed);
-                }
-            }
-        }
-
+        let (username, profile) = snapshot_profile(&tx, user_id)?;
+        let posts = snapshot_posts(&tx, user_id)?;
         let media = {
             let mut statement = tx.prepare(
                 r"
@@ -421,6 +297,148 @@ pub(super) async fn load_export_snapshot(
         })
     })
     .await
+}
+
+fn snapshot_profile(
+    tx: &rusqlite::Transaction<'_>,
+    user_id: i64,
+) -> anyhow::Result<(String, ProfileDocument)> {
+    let account = tx
+        .query_row(
+            r"
+                SELECT username, display_name, bio, location, website, theme,
+                  nsfw_blur_enabled, liked_posts_public, follow_approval_required, created_at
+                FROM users WHERE id = ? AND is_deleted = 0
+                ",
+            [user_id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, i64>(6)? != 0,
+                    row.get::<_, i64>(7)? != 0,
+                    row.get::<_, i64>(8)? != 0,
+                    row.get::<_, String>(9)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((
+        username,
+        display_name,
+        bio,
+        location,
+        website,
+        theme,
+        nsfw_blur_enabled,
+        liked_posts_public,
+        follow_approval_required,
+        created_at,
+    )) = account
+    else {
+        anyhow::bail!("account does not exist or has been deleted");
+    };
+    let profile = ProfileDocument {
+        display_name,
+        bio,
+        location,
+        website,
+        theme,
+        nsfw_blur_enabled,
+        liked_posts_public,
+        follow_approval_required,
+        created_at,
+    };
+    Ok((username, profile))
+}
+
+fn snapshot_posts(
+    tx: &rusqlite::Transaction<'_>,
+    user_id: i64,
+) -> anyhow::Result<Vec<ExportPostRow>> {
+    let mut posts = {
+        let mut statement = tx.prepare(
+            r"
+                SELECT id, text, created_at, edited_at, parent_post_id, root_post_id, quote_post_id
+                FROM posts WHERE user_id = ? AND is_deleted = 0 ORDER BY id ASC
+                ",
+        )?;
+        statement
+            .query_map([user_id], |row| {
+                Ok(ExportPostRow {
+                    id: row.get(0)?,
+                    text: row.get(1)?,
+                    created_at: row.get(2)?,
+                    edited_at: row.get(3)?,
+                    parent_post_id: row.get(4)?,
+                    root_post_id: row.get(5)?,
+                    quote_post_id: row.get(6)?,
+                    media_ids: Vec::new(),
+                    embeds: Vec::new(),
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    let post_index: HashMap<i64, usize> = posts
+        .iter()
+        .enumerate()
+        .map(|(index, post)| (post.id, index))
+        .collect();
+    {
+        let mut statement = tx.prepare(
+            r"
+                SELECT pm.post_id, pm.media_id
+                FROM post_media pm
+                JOIN posts p ON p.id = pm.post_id
+                WHERE p.user_id = ? AND p.is_deleted = 0
+                ORDER BY pm.post_id ASC, pm.position ASC, pm.media_id ASC
+                ",
+        )?;
+        for row in statement.query_map([user_id], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+        })? {
+            let (post_id, media_id) = row?;
+            if let Some(index) = post_index.get(&post_id) {
+                posts[*index].media_ids.push(media_id);
+            }
+        }
+    }
+    {
+        let mut statement = tx.prepare(
+            r"
+                SELECT post_id, provider, video_id, original_url, canonical_url, title,
+                  thumbnail_url, embed_url, position
+                FROM post_embeds
+                WHERE post_id IN (SELECT id FROM posts WHERE user_id = ? AND is_deleted = 0)
+                ORDER BY post_id ASC, position ASC
+                ",
+        )?;
+        for row in statement.query_map([user_id], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                EmbedDocument {
+                    provider: row.get(1)?,
+                    video_id: row.get(2)?,
+                    original_url: row.get(3)?,
+                    canonical_url: row.get(4)?,
+                    title: row.get(5)?,
+                    thumbnail_url: row.get(6)?,
+                    embed_url: row.get(7)?,
+                    position: row.get(8)?,
+                },
+            ))
+        })? {
+            let (post_id, embed) = row?;
+            if let Some(index) = post_index.get(&post_id) {
+                posts[*index].embeds.push(embed);
+            }
+        }
+    }
+    Ok(posts)
 }
 
 /// Confirms a stored media path is a regular file inside the upload roots the

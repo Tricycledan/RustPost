@@ -89,7 +89,8 @@ pub(super) async fn create_post(
             let Some((status, message)) = error.correctable() else {
                 return Err(error);
             };
-            match rejected_composer(
+            // Rendering also needs the database. Keep the original failure.
+            rejected_composer(
                 &state,
                 user.as_ref(),
                 &form,
@@ -98,11 +99,7 @@ pub(super) async fn create_post(
                 message,
             )
             .await
-            {
-                Ok(response) => Ok(response),
-                // The page needs the database too. Report the first problem.
-                Err(_) => Err(error),
-            }
+            .map_err(|_| error)
         }
     }
 }
@@ -296,8 +293,6 @@ pub(super) async fn fill_post_create_form(
     let mut csrf_seen = false;
     let actions = state.settings.posts.actions();
     let mut staged = Vec::new();
-    let max_media = state.settings.posts.max_media_per_post;
-    let recoverable = recovery_limit(&state.settings);
     loop {
         let field = match multipart.next_field().await {
             Ok(Some(field)) => field,
@@ -310,10 +305,6 @@ pub(super) async fn fill_post_create_form(
             continue;
         };
         match name {
-            "text" => {
-                // Multipart encodes a textarea line break as CRLF. Count it as one.
-                form.text = read_form_text(field).await?.replace("\r\n", "\n");
-            }
             "csrf" => {
                 if csrf_seen {
                     return Err(AppError::Csrf);
@@ -341,157 +332,14 @@ pub(super) async fn fill_post_create_form(
                     )
                 })?);
             }
-            "post_key" => form.post_key = read_form_text(field).await?,
-            "intent" => form.intent = read_form_text(field).await?,
-            "scheduled_at" => form.scheduled_at = read_form_text(field).await?,
-            "poll_options" => form.poll_options = read_form_text(field).await?,
-            "poll_multiple" => {
-                form.poll_multiple = true;
-                let _ignored = read_form_text(field).await?;
-            }
-            "poll_closes_at" => form.poll_closes_at = read_form_text(field).await?,
-            "revision" => {
-                form.revision = Some(
-                    read_form_text(field)
-                        .await?
-                        .parse()
-                        .map_err(|_| AppError::BadRequest("invalid draft revision".to_owned()))?,
-                );
-            }
-            "retain_media" => {
-                if form.retained_media.len() >= state.settings.posts.max_media_per_post {
-                    return Err(AppError::BadRequest(
-                        "too many retained attachments".to_owned(),
-                    ));
-                }
-                form.retained_media.push(
-                    read_form_text(field)
-                        .await?
-                        .parse()
-                        .map_err(|_| AppError::BadRequest("invalid attachment".to_owned()))?,
-                );
-            }
-            "alt_lines" => {
-                let limit = if form.media_rejection.is_some() {
-                    recoverable
-                } else {
-                    max_media
-                };
-                let lines = read_form_text(field).await?;
-                for (i, line) in lines.lines().enumerate().take(limit) {
-                    // A blank line leaves a saved description in place.
-                    if !line.trim().is_empty() {
-                        form.descriptions.insert(i, line.to_owned());
-                    }
-                }
-            }
-            name if let Some(index) = name.strip_prefix("alt_") => {
-                let index = field_index(index)?;
-                let text = read_form_text(field).await?;
-                // The description of an extra file must not hide why it was
-                // rejected. Keep it, because that file may be selected again.
-                if form.media_rejection.is_some() && index >= max_media {
-                    if index < recoverable {
-                        form.descriptions.insert(index, text);
-                    }
-                    continue;
-                }
-                if index >= max_media || text.chars().count() > 1000 {
-                    return Err(AppError::BadRequest("invalid image description".to_owned()));
-                }
-                form.descriptions.insert(index, text);
-            }
-            name if let Some(index) = name.strip_prefix("saved_alt_") => {
-                let index = field_index(index)?;
-                let text = read_form_text(field).await?;
-                if index < recoverable {
-                    form.saved_descriptions.entry(index).or_default().text = text;
-                }
-            }
-            name if let Some(index) = name.strip_prefix("saved_file_") => {
-                let index = field_index(index)?;
-                let file = serde_json::from_str(&read_form_text(field).await?)
-                    .map_err(|_| AppError::BadRequest("invalid saved description".to_owned()))?;
-                if index < recoverable {
-                    form.saved_descriptions.entry(index).or_default().file = file;
-                }
-            }
-            name if let Some(id) = name.strip_prefix("existing_alt_") => {
-                let id: i64 = id.parse().map_err(|_| {
-                    AppError::BadRequest("invalid attachment description".to_owned())
-                })?;
-                let text = read_form_text(field).await?;
-                if text.chars().count() > 1000
-                    || form.existing_descriptions.len() >= state.settings.posts.max_media_per_post
-                {
-                    return Err(AppError::BadRequest("invalid image description".to_owned()));
-                }
-                form.existing_descriptions.insert(id, text);
-            }
-            "nsfw" => {
-                form.is_nsfw = true;
-                let _ignored = read_form_text(field).await?;
-            }
             "media"
                 if field
                     .file_name()
                     .is_some_and(|name| !name.trim().is_empty()) =>
             {
-                form.media_submitted = true;
-                let mut upload = media::UploadField::new(field);
-                let name = upload.file_name().unwrap_or_default().to_owned();
-                if form.media_rejection.is_none()
-                    && form.media_ids.len() + staged.len() >= max_media
-                {
-                    form.media_rejection = Some(AppError::BadRequest(
-                        "too many media attachments".to_owned(),
-                    ));
-                }
-                if form.media_rejection.is_some() {
-                    let sha256 = upload.finish().await;
-                    form.remember_file(name, sha256, recoverable);
-                    continue;
-                }
-                if user_id.is_some() {
-                    validate_csrf(&state.pool, headers, &form.csrf_token).await?;
-                }
-                if !actions.allows(PostAction::Reply) {
-                    match media::PostUpload::stage(
-                        &state.pool,
-                        &state.settings,
-                        &state.paths,
-                        user_id,
-                        &mut upload,
-                    )
-                    .await
-                    {
-                        Ok(upload) => staged.push(upload),
-                        Err(error) => form.reject_media(error)?,
-                    }
-                    let sha256 = upload.finish().await;
-                    form.remember_file(name, sha256, recoverable);
-                    continue;
-                }
-                match media::save_upload(
-                    &state.pool,
-                    &state.settings,
-                    &state.paths,
-                    &state.ffmpeg,
-                    user_id,
-                    &mut upload,
-                )
-                .await
-                {
-                    Ok(media_id) => {
-                        form.pending_uploads.track(media_id);
-                        form.media_ids.push(media_id);
-                    }
-                    Err(error) => form.reject_media(error)?,
-                }
-                let sha256 = upload.finish().await;
-                form.remember_file(name, sha256, recoverable);
+                read_upload(state, headers, user_id, field, form, &mut staged).await?;
             }
-            _ => {}
+            _ => read_post_field(&state.settings, field, form).await?,
         }
     }
     for upload in staged {
@@ -510,6 +358,188 @@ pub(super) async fn fill_post_create_form(
         }
     }
     form.reuse_saved_descriptions();
+    Ok(())
+}
+
+async fn read_post_field(
+    settings: &Settings,
+    field: axum::extract::multipart::Field<'_>,
+    form: &mut ParsedPostCreate,
+) -> AppResult<()> {
+    match field.name().unwrap_or_default() {
+        "text" => {
+            // Multipart encodes a textarea line break as CRLF. Count it as one.
+            form.text = read_form_text(field).await?.replace("\r\n", "\n");
+        }
+        "post_key" => form.post_key = read_form_text(field).await?,
+        "intent" => form.intent = read_form_text(field).await?,
+        "scheduled_at" => form.scheduled_at = read_form_text(field).await?,
+        "poll_options" => form.poll_options = read_form_text(field).await?,
+        "poll_multiple" => {
+            form.poll_multiple = true;
+            let _ignored = read_form_text(field).await?;
+        }
+        "poll_closes_at" => form.poll_closes_at = read_form_text(field).await?,
+        "revision" => {
+            form.revision = Some(
+                read_form_text(field)
+                    .await?
+                    .parse()
+                    .map_err(|_| AppError::BadRequest("invalid draft revision".to_owned()))?,
+            );
+        }
+        "retain_media" => {
+            if form.retained_media.len() >= settings.posts.max_media_per_post {
+                return Err(AppError::BadRequest(
+                    "too many retained attachments".to_owned(),
+                ));
+            }
+            form.retained_media.push(
+                read_form_text(field)
+                    .await?
+                    .parse()
+                    .map_err(|_| AppError::BadRequest("invalid attachment".to_owned()))?,
+            );
+        }
+        "nsfw" => {
+            form.is_nsfw = true;
+            let _ignored = read_form_text(field).await?;
+        }
+        _ => read_description(settings, field, form).await?,
+    }
+    Ok(())
+}
+
+async fn read_description(
+    settings: &Settings,
+    field: axum::extract::multipart::Field<'_>,
+    form: &mut ParsedPostCreate,
+) -> AppResult<()> {
+    let max_media = settings.posts.max_media_per_post;
+    let recoverable = recovery_limit(settings);
+    match field.name().unwrap_or_default() {
+        "alt_lines" => {
+            let limit = if form.media_rejection.is_some() {
+                recoverable
+            } else {
+                max_media
+            };
+            let lines = read_form_text(field).await?;
+            for (i, line) in lines.lines().enumerate().take(limit) {
+                // A blank line leaves a saved description in place.
+                if !line.trim().is_empty() {
+                    form.descriptions.insert(i, line.to_owned());
+                }
+            }
+        }
+        name if let Some(index) = name.strip_prefix("alt_") => {
+            let index = field_index(index)?;
+            let text = read_form_text(field).await?;
+            // The description of an extra file must not hide why it was
+            // rejected. Keep it, because that file may be selected again.
+            if form.media_rejection.is_some() && index >= max_media {
+                if index < recoverable {
+                    form.descriptions.insert(index, text);
+                }
+                return Ok(());
+            }
+            if index >= max_media || text.chars().count() > 1000 {
+                return Err(AppError::BadRequest("invalid image description".to_owned()));
+            }
+            form.descriptions.insert(index, text);
+        }
+        name if let Some(index) = name.strip_prefix("saved_alt_") => {
+            let index = field_index(index)?;
+            let text = read_form_text(field).await?;
+            if index < recoverable {
+                form.saved_descriptions.entry(index).or_default().text = text;
+            }
+        }
+        name if let Some(index) = name.strip_prefix("saved_file_") => {
+            let index = field_index(index)?;
+            let file = serde_json::from_str(&read_form_text(field).await?)
+                .map_err(|_| AppError::BadRequest("invalid saved description".to_owned()))?;
+            if index < recoverable {
+                form.saved_descriptions.entry(index).or_default().file = file;
+            }
+        }
+        name if let Some(id) = name.strip_prefix("existing_alt_") => {
+            let id: i64 = id
+                .parse()
+                .map_err(|_| AppError::BadRequest("invalid attachment description".to_owned()))?;
+            let text = read_form_text(field).await?;
+            if text.chars().count() > 1000 || form.existing_descriptions.len() >= max_media {
+                return Err(AppError::BadRequest("invalid image description".to_owned()));
+            }
+            form.existing_descriptions.insert(id, text);
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+async fn read_upload(
+    state: &AppState,
+    headers: &HeaderMap,
+    user_id: Option<i64>,
+    field: axum::extract::multipart::Field<'_>,
+    form: &mut ParsedPostCreate,
+    staged: &mut Vec<media::PostUpload>,
+) -> AppResult<()> {
+    let actions = state.settings.posts.actions();
+    let max_media = state.settings.posts.max_media_per_post;
+    let recoverable = recovery_limit(&state.settings);
+    form.media_submitted = true;
+    let mut upload = media::UploadField::new(field);
+    let name = upload.file_name().unwrap_or_default().to_owned();
+    if form.media_rejection.is_none() && form.media_ids.len() + staged.len() >= max_media {
+        form.media_rejection = Some(AppError::BadRequest(
+            "too many media attachments".to_owned(),
+        ));
+    }
+    if form.media_rejection.is_some() {
+        let sha256 = upload.finish().await;
+        form.remember_file(name, sha256, recoverable);
+        return Ok(());
+    }
+    if user_id.is_some() {
+        validate_csrf(&state.pool, headers, &form.csrf_token).await?;
+    }
+    if !actions.allows(PostAction::Reply) {
+        match media::PostUpload::stage(
+            &state.pool,
+            &state.settings,
+            &state.paths,
+            user_id,
+            &mut upload,
+        )
+        .await
+        {
+            Ok(upload) => staged.push(upload),
+            Err(error) => form.reject_media(error)?,
+        }
+        let sha256 = upload.finish().await;
+        form.remember_file(name, sha256, recoverable);
+        return Ok(());
+    }
+    match media::save_upload(
+        &state.pool,
+        &state.settings,
+        &state.paths,
+        &state.ffmpeg,
+        user_id,
+        &mut upload,
+    )
+    .await
+    {
+        Ok(media_id) => {
+            form.pending_uploads.track(media_id);
+            form.media_ids.push(media_id);
+        }
+        Err(error) => form.reject_media(error)?,
+    }
+    let sha256 = upload.finish().await;
+    form.remember_file(name, sha256, recoverable);
     Ok(())
 }
 

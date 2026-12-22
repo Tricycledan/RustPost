@@ -26,6 +26,8 @@ pub struct RuntimePaths {
 }
 
 impl RuntimePaths {
+    /// # Errors
+    /// Returns an error if the executable or working directory cannot be determined.
     pub fn discover(configured_data_dir: Option<&Path>) -> anyhow::Result<Self> {
         let data_dir = match configured_data_dir {
             Some(path) => path.to_path_buf(),
@@ -89,6 +91,8 @@ impl RuntimePaths {
         Ok(())
     }
 
+    /// # Errors
+    /// Returns an error if a runtime directory cannot be created or secured.
     pub fn ensure(&self) -> anyhow::Result<()> {
         for path in [
             &self.data_dir,
@@ -129,6 +133,7 @@ impl RuntimePaths {
         self.tmp_uploads.join(format!("{id}.upload"))
     }
 
+    #[must_use]
     pub fn database_sidecar_path(&self, suffix: &str) -> PathBuf {
         self.db_dir.join(format!("rustpost.sqlite3-{suffix}"))
     }

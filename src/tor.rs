@@ -303,6 +303,7 @@ impl TorStatusSnapshot {
     }
 }
 
+#[must_use]
 pub fn validate_startup(settings: &TorSettings) -> TorStatus {
     if !settings.enabled {
         return TorStatus::disabled();
@@ -313,6 +314,9 @@ pub fn validate_startup(settings: &TorSettings) -> TorStatus {
     )
 }
 
+/// # Errors
+/// Returns an error if a required onion service cannot start. Optional startup failures are
+/// reported in the returned status.
 pub async fn start(
     settings: &TorSettings,
     paths: &RuntimePaths,
@@ -330,14 +334,15 @@ pub async fn start(
         );
     };
 
-    match start_inner(settings, paths, onion_target).await {
-        Ok(status) => Ok(status),
-        Err(_) => tor_startup_error(
-            settings,
-            "onion service startup failed; check the configured Tor state and network",
-            None,
-        ),
-    }
+    start_inner(settings, paths, onion_target)
+        .await
+        .or_else(|_| {
+            tor_startup_error(
+                settings,
+                "onion service startup failed; check the configured Tor state and network",
+                None,
+            )
+        })
 }
 
 fn tor_startup_error(
@@ -462,15 +467,12 @@ async fn forward_stream_request(
                 "onion target connect timed out",
             ))
         });
-    let mut local = match connection {
-        Ok(stream) => stream,
-        Err(_) => {
-            request
-                .reject(End::new_with_reason(EndReason::CONNECTREFUSED))
-                .await
-                .context("reject onion stream after local connect failure")?;
-            anyhow::bail!("onion loopback connection failed");
-        }
+    let Ok(mut local) = connection else {
+        request
+            .reject(End::new_with_reason(EndReason::CONNECTREFUSED))
+            .await
+            .context("reject onion stream after local connect failure")?;
+        anyhow::bail!("onion loopback connection failed");
     };
     let mut onion = ObservedIo {
         inner: request

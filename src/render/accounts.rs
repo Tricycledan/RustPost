@@ -7,12 +7,14 @@ use super::{
     PostControls, PostView, ProfileTimelineTab, compact_empty_state, layout,
 };
 
+#[must_use]
 pub fn thread_back_control() -> String {
     r#"<div class="thread-nav"><a class="thread-back" href="/home" data-history-back aria-label="Back" title="Back"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M11 5 4 12l7 7 1.8-1.8L8.9 13H20v-2H8.9l3.9-4.2L11 5z"/></svg><span class="sr-only">Back</span></a></div>"#
         .to_owned()
 }
 
 /// "Previously known as" note for profiles that changed handles.
+#[must_use]
 pub fn username_history_note(history: &[crate::identity::UsernameHistoryEntry]) -> String {
     if history.is_empty() {
         return String::new();
@@ -31,6 +33,7 @@ pub fn username_history_note(history: &[crate::identity::UsernameHistoryEntry]) 
 /// Renders the page for a handle that no current account owns but that has
 /// history on this instance, so old profile links cannot silently resolve to a
 /// different person.
+#[must_use]
 pub fn historical_username_page(
     requested: &str,
     holders: &[crate::identity::HistoricalUsernameHolder],
@@ -56,6 +59,7 @@ pub fn historical_username_page(
 /// Notice rendered on a profile whose handle was previously held by a
 /// permanently deleted account, so an old link cannot silently appear to
 /// represent the deleted account.
+#[must_use]
 pub fn released_username_profile_note() -> String {
     r#"<p class="username-history" data-testid="released-username-note">This handle was previously used by an account that has since been permanently deleted. The current profile is a different account.</p>"#
         .to_owned()
@@ -66,6 +70,7 @@ pub fn released_username_profile_note() -> String {
 /// Used when no current account owns the handle. Old profile URLs remain
 /// distinguishable from the deleted account without blocking the handle from
 /// being claimed again.
+#[must_use]
 pub fn released_username_page(requested: &str) -> String {
     format!(
         r#"<section class="panel" data-testid="released-username"><h1>No account uses @{requested}</h1><p>This handle was used by an account that has since been permanently deleted. The name is available again, and this page does not represent the deleted account.</p><p><a class="button-link" href="/register">Register this handle</a></p></section>"#,
@@ -75,6 +80,7 @@ pub fn released_username_page(requested: &str) -> String {
 
 /// Renders the maintenance page shown for state-changing requests that are
 /// disabled while maintenance mode is on.
+#[must_use]
 pub fn maintenance_page(site_name: &str, notice: &str) -> String {
     let body = format!(
         r#"<section class="panel error-panel"><p class="eyebrow">503 unavailable</p><h1>Maintenance in progress</h1><p>{}</p><p><a class="button-link" href="/home">Back to Home Feed</a></p></section>"#,
@@ -85,6 +91,7 @@ pub fn maintenance_page(site_name: &str, notice: &str) -> String {
 
 /// Pending follow requests, split into incoming requests awaiting the viewer's
 /// decision and outgoing requests the viewer can cancel.
+#[must_use]
 pub fn follow_requests_page(
     incoming: &[FollowRequestView],
     outgoing: &[FollowRequestView],
@@ -333,7 +340,7 @@ fn profile_timeline(activity: &ProfileActivity<'_>) -> String {
     timeline
 }
 
-fn profile_tab_empty_state(tab: ProfileTimelineTab) -> EmptyState<'static> {
+const fn profile_tab_empty_state(tab: ProfileTimelineTab) -> EmptyState<'static> {
     match tab {
         ProfileTimelineTab::Posts => {
             EmptyState::new("No posts yet.", "This profile has not posted yet.")

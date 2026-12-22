@@ -42,6 +42,8 @@ pub struct DraftMedia {
     pub state: String,
 }
 
+/// # Errors
+/// Returns an error if the supplied date and time cannot be parsed as UTC.
 pub fn parse_utc(value: &str) -> anyhow::Result<Option<i64>> {
     let value = value.trim();
     if value.is_empty() {
@@ -54,6 +56,9 @@ pub fn parse_utc(value: &str) -> anyhow::Result<Option<i64>> {
     Ok(Some(date.and_utc().timestamp()))
 }
 
+/// # Errors
+/// Returns an error for invalid attachments or scheduling, a stale revision, an ineligible
+/// author or a failed write.
 pub async fn save(
     pool: &SqlitePool,
     settings: &Settings,
@@ -148,6 +153,8 @@ pub async fn save(
     }).await
 }
 
+/// # Errors
+/// Returns an error if the request key cannot be looked up for the author.
 pub async fn id_for_key(pool: &SqlitePool, user: i64, key: &str) -> anyhow::Result<Option<i64>> {
     anyhow::ensure!(
         !key.is_empty()
@@ -168,6 +175,8 @@ pub async fn id_for_key(pool: &SqlitePool, user: i64, key: &str) -> anyhow::Resu
     .await
 }
 
+/// # Errors
+/// Returns an error if the author’s drafts or their attachments cannot be loaded.
 pub async fn list(pool: &SqlitePool, user_id: i64) -> anyhow::Result<Vec<Draft>> {
     pool.call(move |conn| {
         let mut statement=conn.prepare("SELECT id,revision,text,parent_post_id,scheduled_at,status,error,poll_options,poll_multiple,poll_closes_at FROM drafts WHERE user_id=? AND status!='published' ORDER BY id DESC LIMIT 200")?;
@@ -181,6 +190,10 @@ pub async fn list(pool: &SqlitePool, user_id: i64) -> anyhow::Result<Vec<Draft>>
 }
 
 /// Cancellation and publication are serialized by SQLite; a cancelled draft cannot publish later.
+///
+/// # Errors
+/// Returns an error if the revision has changed, the draft was published or cancellation
+/// cannot be committed.
 pub async fn cancel(
     pool: &SqlitePool,
     user_id: i64,
@@ -203,6 +216,10 @@ pub async fn cancel(
 }
 
 /// All public rows, notifications and the idempotency marker commit together.
+///
+/// # Errors
+/// Returns an error if a due draft cannot be published, including rate limits and rejected
+/// post content.
 pub async fn publish(
     pool: &SqlitePool,
     settings: &Settings,
@@ -258,13 +275,16 @@ pub async fn publish(
                     tx.execute("UPDATE drafts SET scheduled_at=unixepoch()+?,revision=revision+1,error='Waiting for the posting rate limit.' WHERE id=?",params![scope.window_secs(),id])?;
                     tx.commit()?;return Err(error)
                 }
-                let message = if let Some(disabled) = error.downcast_ref::<DisabledAction>() {
-                    disabled.0
-                } else if error.is::<Rejection>() || error.is::<polls::PollInputError>() {
-                    "Publication failed. Check account status, attachment limits, reply target and poll close time."
-                } else {
-                    "Publication failed because of a problem on this site. Your draft is still saved. Try publishing it again later."
-                };
+                let message = error.downcast_ref::<DisabledAction>().map_or_else(
+                    || {
+                        if error.is::<Rejection>() || error.is::<polls::PollInputError>() {
+                            "Publication failed. Check account status, attachment limits, reply target and poll close time."
+                        } else {
+                            "Publication failed because of a problem on this site. Your draft is still saved. Try publishing it again later."
+                        }
+                    },
+                    |disabled| disabled.0,
+                );
                 tx.execute("UPDATE drafts SET status='failed',revision=revision+1,error=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",params![message,id])?;
                 tx.commit()?; Err(error)
             }
@@ -272,6 +292,8 @@ pub async fn publish(
     }).await
 }
 
+/// # Errors
+/// Returns an error if the due drafts cannot be queried.
 pub async fn publish_due(pool: &SqlitePool, settings: &Settings) -> anyhow::Result<()> {
     let ids=pool.call(|conn| {
         let mut statement=conn.prepare("SELECT id FROM drafts WHERE status='scheduled' AND scheduled_at<=unixepoch() ORDER BY scheduled_at,id LIMIT 16")?;

@@ -91,13 +91,10 @@ pub(super) fn spawn_onion_forwarding(
             result = tor::start(&settings, &paths, onion_target) => result,
             () = wait_for_shutdown(shutdown_rx.clone()) => return,
         };
-        let started = match startup {
-            Ok(status) => status,
-            Err(_) => {
-                tor_status.fail("Tor startup task failed");
-                warn!(target: "rustpost::cli", "Tor onion service startup task failed");
-                return;
-            }
+        let Ok(started) = startup else {
+            tor_status.fail("Tor startup task failed");
+            warn!(target: "rustpost::cli", "Tor onion service startup task failed");
+            return;
         };
         tor_status.replace_with(&started);
         // Shutdown can race publication of this optional runtime.

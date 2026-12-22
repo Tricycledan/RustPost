@@ -24,6 +24,7 @@ pub enum Mode {
     Off,
 }
 impl Mode {
+    #[must_use]
     pub fn interactive(self) -> bool {
         !matches!(self, Self::Plain | Self::Off)
             && io::stdin().is_terminal()
@@ -55,6 +56,7 @@ pub struct Console {
     done: Arc<std::sync::atomic::AtomicBool>,
 }
 impl Console {
+    #[must_use]
     pub fn start(context: Context, mode: Mode, shutdown: watch::Sender<bool>) -> Self {
         let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stopped = done.clone();

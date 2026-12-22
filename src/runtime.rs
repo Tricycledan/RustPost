@@ -91,6 +91,9 @@ impl RuntimePaths {
     ///   followed, and directories are removed only with `remove_dir_all`
     ///   after confirming they are not symlinks.
     /// * Each pass inspects at most `MAX_CLEANUP_SCAN_ENTRIES` entries.
+    ///
+    /// # Errors
+    /// Returns an error if the staging directories cannot be enumerated.
     pub fn cleanup_stale_temp_files(&self, max_age: std::time::Duration) -> anyhow::Result<usize> {
         if temp_operations_active() {
             tracing::debug!("skipping temp cleanup while a staged operation is active");

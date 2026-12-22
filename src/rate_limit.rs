@@ -207,6 +207,10 @@ impl Scope {
 /// The check and the insert happen inside one database transaction so that
 /// concurrent requests from the same actor cannot all observe an under-limit
 /// state and slip past the limit together.
+///
+/// # Errors
+/// Returns an error if the limit has been reached or the check and event write cannot
+/// complete.
 pub async fn check_and_record(
     pool: &SqlitePool,
     scope: Scope,
@@ -225,6 +229,9 @@ pub async fn check_and_record(
 }
 
 /// Compatibility wrapper. The supplied window must match [`Scope::window_secs`].
+///
+/// # Errors
+/// Returns an error if the limit has been reached or recent events cannot be counted.
 pub async fn ensure_under_limit(
     pool: &SqlitePool,
     scope: Scope,
@@ -243,6 +250,8 @@ pub async fn ensure_under_limit(
     .map(|_| ())
 }
 
+/// # Errors
+/// Returns an error if the rate-limit event cannot be persisted.
 pub async fn record(pool: &SqlitePool, scope: Scope, actor: &str) -> anyhow::Result<()> {
     let actor = actor.to_owned();
     pool.call(move |conn| record_at(conn, scope, &actor, Utc::now().timestamp()))
@@ -256,6 +265,9 @@ pub(crate) async fn prune_expired(pool: &SqlitePool) -> anyhow::Result<()> {
 
 /// Prune each scope independently. Older callers may retain more history,
 /// but even a short explicit retention cannot invalidate a live event.
+///
+/// # Errors
+/// Returns an error if old rate-limit records cannot be deleted.
 pub async fn prune_old(pool: &SqlitePool, oldest_window_secs: i64) -> anyhow::Result<()> {
     pool.call(move |conn| prune_at(conn, Utc::now().timestamp(), oldest_window_secs))
         .await

@@ -2,6 +2,9 @@
 
 use super::*;
 
+/// # Errors
+/// Returns an error if the archive cannot be read or its manifest is missing, malformed or
+/// unsupported.
 pub fn read_manifest_from_archive(path: &Path) -> anyhow::Result<BackupManifest> {
     let file = File::open(path)?;
     let mut archive = Archive::new(file);

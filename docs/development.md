@@ -69,7 +69,7 @@ cargo doc --locked --workspace --all-features --no-deps
 Remove-Item Env:RUSTDOCFLAGS
 ```
 
-[Cargo.toml](../Cargo.toml) sets the same rustc and Clippy errors for local and CI builds. [rustfmt.toml](../rustfmt.toml) pins the 2024 style. The [lint inventory](clippy-inventory.md) explains the rule selection, remaining test exception and formatting coverage.
+[Cargo.toml](../Cargo.toml) sets the same rustc and Clippy errors for local and CI builds. [rustfmt.toml](../rustfmt.toml) pins the 2024 style. The [lint inventory](clippy-inventory.md) explains the rule selection, current exceptions and formatting coverage.
 
 Review `cargo audit --file Cargo.lock` separately (requires `cargo-audit`). Advisory review is not evidence of functional correctness, and passing CI is not a clean dependency-audit claim. See [dependency notes](deployment.md#security-and-dependency-review).
 

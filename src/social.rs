@@ -19,6 +19,10 @@ pub struct AccountView {
 }
 
 #[derive(Debug, Clone)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Viewers can like, bookmark and repost the same post independently."
+)]
 pub struct PostView {
     pub event_id: String,
     pub event_kind: TimelineEventKind,
@@ -258,6 +262,10 @@ pub struct FollowRequestView {
 /// The viewer's relationship to a profile, used to render accurate controls
 /// and profile states instead of always showing unused actions.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "The two directions of a relationship and the viewer’s mute state can overlap."
+)]
 pub struct ProfileRelationship {
     pub following: bool,
     /// The viewer has a pending follow request to this profile.

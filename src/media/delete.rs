@@ -2,6 +2,8 @@
 
 use super::*;
 
+/// # Errors
+/// Returns an error if the file is still referenced or the database cannot record cleanup.
 pub async fn delete_media(
     pool: &SqlitePool,
     paths: &RuntimePaths,
@@ -144,6 +146,8 @@ pub(super) async fn validate_media_deletion_path(
     Ok(())
 }
 
+/// # Errors
+/// Returns an error if the post attachments cannot be detached and their cleanup recorded.
 pub async fn delete_post_media(
     pool: &SqlitePool,
     paths: &RuntimePaths,
@@ -184,6 +188,8 @@ pub fn detach_final_post(
     remove_unreferenced(tx, paths, ids)
 }
 
+/// # Errors
+/// Returns an error if attachment lookup fails or a media path is unsafe to delete.
 pub async fn validate_post_media_deletion(
     pool: &SqlitePool,
     paths: &RuntimePaths,

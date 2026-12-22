@@ -2,6 +2,8 @@
 
 use super::*;
 
+/// # Errors
+/// Returns an error if the backup directory or its file metadata cannot be read.
 pub fn list_backups(paths: &RuntimePaths) -> anyhow::Result<Vec<BackupArchiveInfo>> {
     if !paths.backups_dir.exists() {
         return Ok(Vec::new());
@@ -47,6 +49,9 @@ pub fn list_backups(paths: &RuntimePaths) -> anyhow::Result<Vec<BackupArchiveInf
     Ok(archives)
 }
 
+/// # Errors
+/// Returns an error for invalid filenames and files missing from the configured backup
+/// directory.
 pub fn backup_path_for_download(paths: &RuntimePaths, filename: &str) -> anyhow::Result<PathBuf> {
     validate_backup_filename(filename)?;
     let path = paths.backups_dir.join(filename);

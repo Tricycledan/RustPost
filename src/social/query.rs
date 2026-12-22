@@ -388,7 +388,7 @@ pub(super) fn enrich_posts(
     Ok(posts)
 }
 
-pub(super) fn unavailable_quote_preview(quote_post_id: i64) -> QuotePreview {
+pub(super) const fn unavailable_quote_preview(quote_post_id: i64) -> QuotePreview {
     QuotePreview {
         id: quote_post_id,
         username: None,

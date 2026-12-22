@@ -39,6 +39,10 @@ impl From<&str> for Theme {
 }
 
 #[derive(Debug, Clone)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Independent session and account flags coexist in the database."
+)]
 pub struct CurrentUser {
     pub id: i64,
     pub username: String,
@@ -72,13 +76,16 @@ pub const USERNAME_TAKEN_MESSAGE: &str = "username is already taken";
 /// `SQLite` extended result code for a `UNIQUE` constraint failure.
 const SQLITE_CONSTRAINT_UNIQUE: i32 = 2067;
 
-fn is_unique_violation(error: &rusqlite::Error) -> bool {
+const fn is_unique_violation(error: &rusqlite::Error) -> bool {
     matches!(
         error,
         rusqlite::Error::SqliteFailure(code, _) if code.extended_code == SQLITE_CONSTRAINT_UNIQUE
     )
 }
 
+/// # Errors
+/// Returns an error for invalid account details, a taken username or failure to hash or store
+/// the password.
 pub async fn register_user(
     pool: &SqlitePool,
     settings: &Settings,
@@ -128,6 +135,9 @@ pub async fn register_user(
     .await
 }
 
+/// # Errors
+/// The outer result reports lookup, hashing and session failures. The inner result reports a
+/// rejected login.
 pub async fn login(
     pool: &SqlitePool,
     username: &str,
@@ -166,6 +176,8 @@ pub async fn login(
         .ok_or(LoginFailure::InvalidPassword))
 }
 
+/// # Errors
+/// Returns an error if the new session cannot be stored.
 pub async fn create_session(pool: &SqlitePool, user_id: i64) -> anyhow::Result<Session> {
     insert_session(pool, user_id, None)
         .await?
@@ -208,6 +220,9 @@ async fn insert_session(
 }
 
 /// Deletes sessions that expired or were revoked more than `grace_days` ago.
+///
+/// # Errors
+/// Returns an error if the database cannot delete stale sessions.
 pub async fn prune_stale_sessions(pool: &SqlitePool, grace_days: i64) -> anyhow::Result<usize> {
     let modifier = format!("-{grace_days} days");
     pool.call(move |conn| {
@@ -224,6 +239,8 @@ pub async fn prune_stale_sessions(pool: &SqlitePool, grace_days: i64) -> anyhow:
     .await
 }
 
+/// # Errors
+/// Returns an error if the session cannot be revoked in the database.
 pub async fn revoke_session(pool: &SqlitePool, token: &str) -> anyhow::Result<()> {
     let token_hash = hash_token(token);
     pool.call(move |conn| {
@@ -236,6 +253,8 @@ pub async fn revoke_session(pool: &SqlitePool, token: &str) -> anyhow::Result<()
     .await
 }
 
+/// # Errors
+/// Returns an error if the password record cannot be read or checked.
 pub async fn verify_user_password(
     pool: &SqlitePool,
     user_id: i64,
@@ -286,6 +305,8 @@ pub(crate) async fn occupy_password_work() -> anyhow::Result<tokio::sync::Semaph
     Ok(PASSWORD_WORK.acquire_many(2).await?)
 }
 
+/// # Errors
+/// Returns an error if the hashing worker fails or cannot encode the password.
 pub async fn hash_password_async(password: String) -> anyhow::Result<String> {
     let permit = tokio::time::timeout(std::time::Duration::from_secs(30), PASSWORD_WORK.acquire())
         .await
@@ -313,6 +334,9 @@ pub(crate) async fn verify_password_async(
     .context("password verification task failed")?
 }
 
+/// # Errors
+/// Returns an error if the password checks fail or the account changes before the update
+/// commits.
 pub async fn change_password(
     pool: &SqlitePool,
     settings: &Settings,
@@ -374,6 +398,8 @@ async fn store_changed_password(
     .await
 }
 
+/// # Errors
+/// Returns an error if the session or account lookup fails.
 pub async fn current_user(
     pool: &SqlitePool,
     headers: &HeaderMap,
@@ -414,6 +440,9 @@ pub async fn current_user(
     .await
 }
 
+/// # Errors
+/// Returns an error if the session cookie cannot be resolved or its CSRF hashes cannot be
+/// read.
 pub async fn csrf_hashes_for_cookie(
     pool: &SqlitePool,
     token: &str,
@@ -470,6 +499,7 @@ pub(crate) fn checked_session_cookie(headers: &HeaderMap) -> anyhow::Result<Opti
     Ok(token)
 }
 
+#[must_use]
 pub fn session_cookie(headers: &HeaderMap) -> Option<String> {
     checked_session_cookie(headers).ok().flatten()
 }
@@ -485,6 +515,7 @@ pub(crate) fn session_csrf_token(session: &str) -> String {
     )
 }
 
+#[must_use]
 pub fn set_session_cookie(session: &Session, secure: bool) -> String {
     cookie_value(
         "rustpost_session",
@@ -494,6 +525,7 @@ pub fn set_session_cookie(session: &Session, secure: bool) -> String {
     )
 }
 
+#[must_use]
 pub fn clear_session_cookie(secure: bool) -> String {
     cookie_value("rustpost_session", "", secure, Some(0))
 }
@@ -509,6 +541,8 @@ fn cookie_value(name: &str, value: &str, secure: bool, max_age: Option<u64>) -> 
     cookie
 }
 
+/// # Errors
+/// Returns an error if the password hasher cannot produce an encoded hash.
 pub fn hash_password(password: &str) -> anyhow::Result<String> {
     let mut salt_bytes = [0_u8; 16];
     getrandom::fill(&mut salt_bytes).context("generate password salt")?;
@@ -520,6 +554,8 @@ pub fn hash_password(password: &str) -> anyhow::Result<String> {
         .to_string())
 }
 
+/// # Errors
+/// Returns an error if the stored hash cannot be parsed.
 pub fn verify_password(password: &str, encoded_hash: &str) -> anyhow::Result<bool> {
     let parsed = PasswordHash::new(encoded_hash)
         .map_err(|err| anyhow::anyhow!("invalid password hash: {err}"))?;
@@ -528,11 +564,13 @@ pub fn verify_password(password: &str, encoded_hash: &str) -> anyhow::Result<boo
         .is_ok())
 }
 
+#[must_use]
 pub fn hash_token(token: &str) -> String {
     let digest = Sha256::digest(token.as_bytes());
     base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, digest)
 }
 
+#[must_use]
 pub fn secure_token() -> String {
     let mut token = Uuid::new_v4().simple().to_string();
     token.push_str(&Uuid::new_v4().simple().to_string());

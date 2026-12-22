@@ -4,15 +4,21 @@ use std::fmt::Write as _;
 
 use super::*;
 
+/// # Errors
+/// Returns an error if the database worker cannot inspect the schema.
 pub async fn schema_report(pool: &Db) -> anyhow::Result<SchemaReport> {
     pool.call(|conn| inspect_schema(conn)).await
 }
 
+/// # Errors
+/// Returns an error if the database cannot be opened read-only or inspected.
 pub fn schema_report_from_path(path: &Path) -> anyhow::Result<SchemaReport> {
     let conn = open_read_only_connection(path)?;
     inspect_schema(&conn)
 }
 
+/// # Errors
+/// Returns an error if the migration state or schema objects cannot be inspected.
 pub fn adoptable_schema_summary_from_path(path: &Path) -> anyhow::Result<Option<String>> {
     let conn = open_read_only_connection(path)?;
     let state = migration_state(&conn)?;
@@ -43,6 +49,8 @@ fn added_since_v4(state: &MigrationState, name: &str) -> bool {
         || (!has_v5 && schema::V5_ADDITIONS.contains(&name))
 }
 
+/// # Errors
+/// Returns an error if schema inspection fails or the schema is incompatible.
 pub fn validate_schema(conn: &Connection) -> anyhow::Result<()> {
     let report = inspect_schema(conn)?;
     if report.is_compatible() {
@@ -54,14 +62,20 @@ pub fn validate_schema(conn: &Connection) -> anyhow::Result<()> {
     );
 }
 
+/// # Errors
+/// Returns an error if the schema cannot be inspected or restored without normalization.
 pub fn validate_restorable_schema(conn: &Connection) -> anyhow::Result<()> {
     validate_or_normalize_restorable_schema(conn, false)
 }
 
+/// # Errors
+/// Returns an error if the schema is unsupported or migration or validation fails.
 pub fn normalize_restorable_schema(conn: &Connection) -> anyhow::Result<()> {
     validate_or_normalize_restorable_schema(conn, true)
 }
 
+/// # Errors
+/// Returns an error if the schema version cannot be determined.
 pub fn schema_version_from_connection(conn: &Connection) -> anyhow::Result<i64> {
     if !table_exists(conn, "schema_migrations")? {
         anyhow::bail!("database has no schema_migrations table");

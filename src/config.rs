@@ -94,6 +94,10 @@ pub struct ServerSettings {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Each existing TOML switch controls a separate account capability."
+)]
 pub struct AccountSettings {
     pub registration_enabled: bool,
     #[serde(default)]
@@ -123,6 +127,10 @@ pub struct AccountSettings {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Independent publication switches must retain their existing Boolean TOML keys."
+)]
 pub struct PostSettings {
     pub max_text_chars: usize,
     #[serde(default = "default_post_edit_window_seconds")]
@@ -141,6 +149,10 @@ pub struct PostSettings {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Each media feature is configured independently in existing settings files."
+)]
 pub struct MediaSettings {
     pub ffmpeg_path: String,
     pub convert_images_to_webp: bool,
@@ -310,11 +322,15 @@ impl Default for Settings {
 }
 
 impl Settings {
+    /// # Errors
+    /// Returns an error if the file cannot be read or decoded as settings.
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         let raw = fs::read_to_string(path)?;
         Ok(toml::from_str(&raw)?)
     }
 
+    /// # Errors
+    /// Returns an error if any setting violates its range, syntax or consistency requirements.
     pub fn validate(&self) -> anyhow::Result<()> {
         self.validate_network_and_media()?;
         let site_name = self.site.name.trim();
@@ -622,6 +638,8 @@ fn validate_post_edit_window(seconds: u64) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// # Errors
+/// Returns an error if the path cannot be inspected or the default file cannot be created.
 pub fn write_default_if_missing(path: &Path) -> anyhow::Result<()> {
     if path.try_exists()? {
         return Ok(());
@@ -638,273 +656,7 @@ fn default_settings_toml() -> String {
     let settings = Settings::default();
 
     format!(
-        r#"# RustPost settings
-# Generated with conservative defaults. Edit values as needed, keep key names intact,
-# and restart RustPost after changing this file.
-
-# Site identity
-
-[site]
-# Display name shown in the page title, header, footer, and user-facing copy.
-name = {site_name}
-
-
-# HTTP listener and public access
-
-[server]
-# Address RustPost listens on. 127.0.0.1 is safest behind a reverse proxy.
-host = {server_host}
-
-# HTTP port for the RustPost listener.
-port = {server_port}
-
-# Optional HTTP(S) URL without credentials for terminal display only.
-# Site links remain relative. This value does not configure proxy trust or routing.
-public_url = {public_url}
-
-# Set true for HTTPS origin checks and Secure session cookies when no trusted
-# X-Forwarded-Proto is supplied. Onion requests use HTTP regardless of this setting.
-cookie_secure = {cookie_secure}
-
-# List only trusted proxy IPs or CIDRs. Only a listed direct peer can supply
-# X-Forwarded-Proto (http or https) and X-Forwarded-For. RustPost reads the
-# client address chain from right to left, skipping trusted proxies.
-# Onion requests ignore both headers, even from a trusted loopback address.
-trusted_proxy_cidrs = {trusted_proxy_cidrs}
-
-
-# Accounts and profiles
-
-[accounts]
-# Allow visitors to create accounts from the web UI.
-registration_enabled = {registration_enabled}
-
-# Require a CAPTCHA challenge on account creation. Login is not affected.
-registration_captcha_enabled = {registration_captcha_enabled}
-
-# Allow posting without accounts. Rate limits are keyed by client IP.
-anonymous_mode_enabled = {anonymous_mode_enabled}
-
-# Minimum account password length. Recommended default is 10.
-min_password_length = {min_password_length}
-
-# Maximum username length in characters. Usernames are also format-validated.
-max_username_len = {max_username_len}
-
-# Maximum display-name length in characters.
-max_display_name_len = {max_display_name_len}
-
-# Maximum profile bio length in characters.
-max_bio_len = {max_bio_len}
-
-# Allow users to upload profile banner images.
-allow_profile_banners = {allow_profile_banners}
-
-# Allow users to upload profile picture images.
-allow_profile_pictures = {allow_profile_pictures}
-
-# Days an account stays recoverable after deletion is requested. Set to 0 to
-# delete immediately after password confirmation.
-deletion_grace_period_days = {deletion_grace_period_days}
-
-# SECURITY: Maximum compressed size in bytes of one account archive. Applies to
-# the /settings/import upload and to exported archives. Independent of the
-# expanded limit below, so this value never controls decompressed content.
-max_archive_upload_bytes = {max_archive_upload_bytes}
-
-# SECURITY: Maximum total decompressed media bytes accepted when importing one
-# account archive. Enforced incrementally during extraction.
-max_archive_expanded_bytes = {max_archive_expanded_bytes}
-
-# SECURITY: Maximum number of entries accepted in one account archive.
-max_archive_entries = {max_archive_entries}
-
-
-# Posts and interactions
-
-[posts]
-# Maximum post text length in characters.
-max_text_chars = {max_text_chars}
-
-# Seconds after creation that a user may edit their own post. Set to 0 to disable editing.
-post_edit_window_seconds = {post_edit_window_seconds}
-
-# Seconds to undo your own post deletion (0 disables, maximum 300). Admin removals are final.
-post_delete_recovery_seconds = {post_delete_recovery_seconds}
-
-# Maximum image attachments allowed on one post.
-max_images_per_post = {max_images_per_post}
-
-# Maximum video attachments allowed on one post.
-max_videos_per_post = {max_videos_per_post}
-
-# Maximum total media attachments allowed on one post.
-max_media_per_post = {max_media_per_post}
-
-# Allow new reposts and quote posts. Existing reposts can still be removed.
-allow_reposts = {allow_reposts}
-
-# Allow replies, including drafts and scheduled publication. Existing replies stay readable.
-allow_replies = {allow_replies}
-
-# Allow new likes. Existing likes can still be removed.
-allow_likes = {allow_likes}
-
-# Allow new bookmarks. Existing bookmarks can still be removed.
-allow_bookmarks = {allow_bookmarks}
-
-# Link hashtag text to hashtag feeds.
-allow_hashtags = {allow_hashtags}
-
-# Link @mentions to user profiles.
-allow_mentions = {allow_mentions}
-
-
-# Uploads and media processing
-
-[media]
-# ffmpeg executable name or path used for media conversion and thumbnails.
-ffmpeg_path = {ffmpeg_path}
-
-# Convert uploaded images to WebP when ffmpeg supports the input.
-convert_images_to_webp = {convert_images_to_webp}
-
-# Convert uploaded videos to WebM/VP9 when ffmpeg supports the input.
-convert_videos_to_webm = {convert_videos_to_webm}
-
-# SECURITY: Keep original uploaded files after conversion.
-# false reduces stored untrusted file formats.
-keep_original_uploads = {keep_original_uploads}
-
-# Blur media that users or admins mark as NSFW. Safe default is true.
-nsfw_blur_enabled = {nsfw_blur_enabled}
-
-# SECURITY: Maximum accepted image upload size in bytes. Default is 50 MiB.
-max_image_size = {max_image_size}
-
-# SECURITY: Maximum accepted video upload size in bytes. Default is 150 MiB.
-max_video_size = {max_video_size}
-
-# Reserved for compatibility. RustPost does not currently generate video poster images.
-generate_video_thumbnails = {generate_video_thumbnails}
-
-# SECURITY: Accepted image MIME types after content sniffing.
-# Do not add wildcard or scriptable formats.
-allowed_image_mime_types = {allowed_image_mime_types}
-
-# SECURITY: Accepted video MIME types after content sniffing.
-allowed_video_mime_types = {allowed_video_mime_types}
-
-# WebP image quality. Recommended default is 82.
-webp_quality = {webp_quality}
-
-# VP9 quality. Recommended default is 32; lower means higher quality and larger files.
-vp9_crf = {vp9_crf}
-
-# VP9 encoder deadline. Typical values are "good", "best", or "realtime".
-vp9_deadline = {vp9_deadline}
-
-
-# Tor onion service
-
-[tor]
-# Start the embedded Arti onion service. If bootstrap fails, the public HTTP
-# listener stays available unless tor_only is enabled.
-enabled = {tor_enabled}
-
-# Disable the public HTTP listener. Requires tor.enabled = true.
-# In this mode RustPost stops if Arti cannot start.
-tor_only = {tor_only}
-
-# Relative directory for Tor state under the RustPost data directory.
-data_dir = {tor_data_dir}
-
-# Local Arti nickname. Changing it selects a different identity on restart.
-onion_service_name = {onion_service_name}
-
-# Legacy field. Must remain blank. RustPost displays the address supplied
-# by the running Arti service.
-display_onion_address = {display_onion_address}
-
-# Seconds allowed for Arti bootstrap in either mode, from 1 to 3600.
-bootstrap_timeout_secs = {bootstrap_timeout_secs}
-
-# Positive limit for streams per circuit and for all concurrent forwarding tasks.
-# Must fit both the 32-bit Arti limit and the runtime limit.
-max_concurrent_streams = {max_concurrent_streams}
-
-# Deprecated compatibility setting. Must remain false; Tor keys are included
-# only with an explicit backup option.
-include_tor_keys_in_backups_by_default = {include_tor_keys_in_backups_by_default}
-
-
-# Rate limits
-
-[moderation]
-# Posts allowed per authenticated user per minute.
-posts_per_minute = {posts_per_minute}
-
-# Replies allowed per authenticated user per minute.
-replies_per_minute = {replies_per_minute}
-
-# Reposts allowed per authenticated user per minute.
-reposts_per_minute = {reposts_per_minute}
-
-# Account creations allowed per client IP per day.
-account_creations_per_ip_per_day = {account_creations_per_ip_per_day}
-
-# Failed login attempts allowed per client IP per 15 minutes. Password reset
-# attempts have a separate count with the same limit.
-failed_login_attempts_per_15m = {failed_login_attempts_per_15m}
-
-# Anonymous posts allowed per client IP per hour.
-anonymous_posts_per_ip_per_hour = {anonymous_posts_per_ip_per_hour}
-
-
-# Administration
-
-[admin]
-# SECURITY: Create the first admin account during first boot.
-# Disable after initial setup if you want manual admin provisioning only.
-create_admin_on_first_boot = {create_admin_on_first_boot}
-
-
-# Storage guardrails. Quotas count logical uploaded bytes, including drafts and duplicate uploads.
-[storage]
-# Free-space admission target, not a reservation; concurrent work may consume the same capacity.
-# 0 disables the filesystem check.
-min_free_bytes = {storage_min_free_bytes}
-# Instance and per-account upload quotas. 0 means unlimited.
-max_upload_bytes = {storage_max_upload_bytes}
-max_user_upload_bytes = {storage_max_user_upload_bytes}
-
-# Backups
-
-[backup]
-# Enable the built-in tar backup command.
-enabled = {backup_enabled}
-
-# SECURITY: Relative directory for backup archives under the RustPost data directory.
-backup_dir = {backup_dir}
-
-# Create scheduled automatic backups. Manual backups remain available when backup.enabled is true.
-automatic_enabled = {backup_automatic_enabled}
-
-# Interval between automatic backup attempts. The scheduler checks periodically and runs when due.
-automatic_interval_minutes = {backup_automatic_interval_minutes}
-
-# Always keep at least this many newest automatic backups, regardless of age.
-# Manual and pre-restore backups are never pruned.
-retention_keep_last = {backup_retention_keep_last}
-
-# Remove only additional automatic backups older than this many days.
-# Set 0 to keep all automatic backups. Monitor free space as archives accumulate.
-retention_max_age_days = {backup_retention_max_age_days}
-
-# SECURITY: Include onion service keys in automatic backups.
-# Keep false unless automatic backup storage is encrypted and access-controlled.
-automatic_include_tor_keys = {backup_automatic_include_tor_keys}
-"#,
+        include_str!("config/default-settings.toml.in"),
         storage_min_free_bytes = settings.storage.min_free_bytes,
         storage_max_upload_bytes = settings.storage.max_upload_bytes,
         storage_max_user_upload_bytes = settings.storage.max_user_upload_bytes,
@@ -997,6 +749,8 @@ fn toml_string_array(values: &[String]) -> String {
     output
 }
 
+/// # Errors
+/// Returns an error if the path is empty, absolute or contains a non-normal component.
 pub fn validate_relative_path(value: &str, field: &str) -> anyhow::Result<()> {
     let path = Path::new(value);
     if value.is_empty() || path.is_absolute() {

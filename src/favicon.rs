@@ -69,6 +69,7 @@ impl FaviconKind {
         }
     }
 
+    #[must_use]
     pub const fn content_type(self) -> &'static str {
         match self {
             Self::Ico => "image/x-icon",
@@ -86,7 +87,8 @@ pub struct FaviconAsset {
 }
 
 impl FaviconAsset {
-    pub fn state_label(&self) -> &'static str {
+    #[must_use]
+    pub const fn state_label(&self) -> &'static str {
         if self.custom {
             "Custom favicon configured"
         } else {
@@ -94,15 +96,18 @@ impl FaviconAsset {
         }
     }
 
+    #[must_use]
     pub const fn content_type(&self) -> &'static str {
         self.kind.content_type()
     }
 
+    #[must_use]
     pub const fn is_custom(&self) -> bool {
         self.custom
     }
 }
 
+#[must_use]
 pub fn current(paths: &RuntimePaths) -> FaviconAsset {
     for ext in FAVICON_EXTENSIONS {
         let path = favicon_path(paths, ext);
@@ -205,6 +210,8 @@ pub(crate) async fn install_prepared(
     .context("favicon publication worker failed")?
 }
 
+/// # Errors
+/// This operation currently always returns success. It logs individual file removal failures.
 pub async fn reset(paths: &RuntimePaths) -> anyhow::Result<()> {
     remove_stale_favicons(paths, "").await;
     Ok(())

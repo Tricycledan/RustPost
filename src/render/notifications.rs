@@ -4,6 +4,7 @@ use std::fmt::Write as _;
 
 use super::{DateTime, NaiveDateTime, NotificationGroupView, Utc, empty_state};
 
+#[must_use]
 pub fn notifications_page(
     notifications: &[NotificationGroupView],
     unread_count: i64,

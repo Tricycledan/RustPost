@@ -59,6 +59,8 @@ pub struct AccountDeletionSummary {
     pub deleted_media_files: usize,
 }
 
+/// # Errors
+/// Returns an error for a wrong password or failure to scrub the account and record media cleanup.
 pub async fn delete_account(
     pool: &SqlitePool,
     paths: &RuntimePaths,
@@ -92,6 +94,9 @@ pub struct DeletionRequest {
 /// The account keeps authenticating while the deadline is in the future and
 /// [`cancel_deletion`] clears the request. A configured grace period of zero
 /// schedules the deadline immediately.
+///
+/// # Errors
+/// Returns an error if the account is missing or the deletion request cannot be committed.
 pub async fn request_deletion(
     pool: &SqlitePool,
     settings: &Settings,
@@ -145,6 +150,9 @@ pub async fn request_deletion(
 ///
 /// Cancellation is a no-op for accounts that are already permanently removed or
 /// marked deleted, so it can never resurrect a deleted account.
+///
+/// # Errors
+/// Returns an error if updating the pending deletion in the database fails.
 pub async fn cancel_deletion(pool: &SqlitePool, user_id: i64) -> anyhow::Result<bool> {
     pool.call(move |conn| {
         let changed = conn.execute(
@@ -157,6 +165,9 @@ pub async fn cancel_deletion(pool: &SqlitePool, user_id: i64) -> anyhow::Result<
 }
 
 /// Reads the pending deletion window for an account, if any.
+///
+/// # Errors
+/// Returns an error if the deletion deadline cannot be read.
 pub async fn deletion_status(
     pool: &SqlitePool,
     user_id: i64,
@@ -184,6 +195,10 @@ pub async fn deletion_status(
 /// check, is safe to call repeatedly, and is driven by persisted timestamps so
 /// it works after restarts. Failures for one account are logged and retried on
 /// the next call; the returned count is the number of accounts fully removed.
+///
+/// # Errors
+/// Returns an error if the database cannot list due deletions. Individual failures are
+/// logged for retry and excluded from the returned count.
 pub async fn finalize_due_deletions(
     pool: &SqlitePool,
     paths: &RuntimePaths,
@@ -406,6 +421,10 @@ fn scrub_account_rows_in_tx(
 
 /// Recover interrupted deletions using the active database, under the
 /// same snapshot lease as other database work.
+///
+/// # Errors
+/// Returns an error if the recovery worker cannot inspect the database or process pending
+/// cleanup.
 pub async fn recover_pending_media_deletions(
     pool: &SqlitePool,
     paths: &RuntimePaths,

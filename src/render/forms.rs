@@ -45,6 +45,7 @@ pub(super) fn register_captcha_fields(
     )
 }
 
+#[must_use]
 pub fn password_length_attrs(min_password_length: usize, described_by: &str) -> String {
     let described_by = html_escape::encode_double_quoted_attribute(described_by);
     if min_password_length == 0 {
@@ -64,14 +65,17 @@ pub(super) fn password_requirement_hint(min_password_length: usize) -> String {
     }
 }
 
-pub fn client_script() -> &'static str {
+#[must_use]
+pub const fn client_script() -> &'static str {
     CLIENT_SCRIPT
 }
 
-pub fn client_boot_script() -> &'static str {
+#[must_use]
+pub const fn client_boot_script() -> &'static str {
     CLIENT_BOOT_SCRIPT
 }
 
+#[must_use]
 pub fn composer(csrf: Option<&str>, parent: Option<i64>, max_text_chars: usize) -> String {
     composer_with_values(csrf, parent, max_text_chars, &ComposerValues::default())
 }
@@ -152,6 +156,23 @@ pub struct ComposerValues<'a> {
     pub error: Option<(Option<crate::errors::ComposerField>, &'a str)>,
 }
 
+fn reply_target(post: &PostView) -> String {
+    let author = post.username.as_deref().map_or_else(
+        || {
+            post.anonymous_label
+                .as_deref()
+                .unwrap_or("this post")
+                .to_owned()
+        },
+        |name| format!("@{name}"),
+    );
+    format!(
+        r#"<p class="reply-target">Replying to <a href="/posts/{}">{}</a></p>"#,
+        post.id,
+        html_escape::encode_text(&author),
+    )
+}
+
 pub fn composer_with_values(
     csrf: Option<&str>,
     parent: Option<i64>,
@@ -168,22 +189,7 @@ pub fn composer_with_values(
     let parent_input = parent.map_or_else(String::new, |id| {
         format!(r#"<input type="hidden" name="parent_post_id" value="{id}">"#)
     });
-    let target = values.target.map_or_else(String::new, |post| {
-        let author = post.username.as_deref().map_or_else(
-            || {
-                post.anonymous_label
-                    .as_deref()
-                    .unwrap_or("this post")
-                    .to_owned()
-            },
-            |name| format!("@{name}"),
-        );
-        format!(
-            r#"<p class="reply-target">Replying to <a href="/posts/{}">{}</a></p>"#,
-            post.id,
-            text(&author),
-        )
-    });
+    let target = values.target.map_or_else(String::new, reply_target);
     let csrf = attr(csrf.unwrap_or_default());
     let input_id = parent.map_or_else(|| "post-text".to_owned(), |id| format!("reply-text-{id}"));
     let mention_menu_id = format!("{input_id}-mention-menu");
@@ -276,6 +282,7 @@ pub fn composer_with_values(
     )
 }
 
+#[must_use]
 pub fn quote_composer(csrf: &str, quote: &QuotePreview, max_text_chars: usize) -> String {
     let preview = quote_preview_card(quote);
     format!(
@@ -291,6 +298,7 @@ pub fn quote_composer(csrf: &str, quote: &QuotePreview, max_text_chars: usize) -
     )
 }
 
+#[must_use]
 pub fn accounts(accounts: &[AccountView], csrf: &str) -> String {
     if accounts.is_empty() {
         return empty_state(
@@ -339,6 +347,7 @@ pub fn accounts(accounts: &[AccountView], csrf: &str) -> String {
     format!(r#"<section class="account-list">{rows}</section>"#)
 }
 
+#[must_use]
 pub fn onboarding_page(page: OnboardingPage<'_>) -> String {
     let picture = page.picture_path.map_or_else(
         || {
@@ -411,10 +420,12 @@ pub fn onboarding_page(page: OnboardingPage<'_>) -> String {
     )
 }
 
+#[must_use]
 pub fn account_links(accounts: &[AccountView], empty_message: &str) -> String {
     account_links_with_empty_state(accounts, EmptyState::new(empty_message, ""))
 }
 
+#[must_use]
 pub fn account_links_with_empty_state(accounts: &[AccountView], empty: EmptyState<'_>) -> String {
     if accounts.is_empty() {
         return empty_state(empty.title, empty.message);
@@ -449,6 +460,7 @@ pub fn account_links_with_empty_state(accounts: &[AccountView], empty: EmptyStat
     format!(r#"<section class="account-list" data-testid="account-list">{rows}</section>"#)
 }
 
+#[must_use]
 pub fn edit_post_form(
     csrf: &str,
     post_id: i64,
@@ -465,6 +477,7 @@ pub fn edit_post_form(
     )
 }
 
+#[must_use]
 pub fn search_page(
     site_name: &str,
     query: &str,
@@ -587,6 +600,7 @@ pub(super) fn search_user_results(users: &[AccountView]) -> String {
     )
 }
 
+#[must_use]
 pub fn follow_form(user_id: i64, csrf: &str, state: FollowButtonState) -> String {
     let (action, label, aria_label, active) = match state {
         FollowButtonState::Following => (

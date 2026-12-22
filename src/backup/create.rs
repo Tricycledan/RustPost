@@ -2,6 +2,10 @@
 
 use super::*;
 
+/// Captures a site archive and returns its published path.
+///
+/// # Errors
+/// Returns an error if the snapshot cannot be locked, captured, validated or published.
 pub fn create_backup(paths: &RuntimePaths, include_tor_keys: bool) -> anyhow::Result<PathBuf> {
     let _temp_operation = crate::runtime::begin_temp_operation();
     let mut lock = OperationLock::acquire(paths)?;

@@ -2,6 +2,8 @@
 
 use super::*;
 
+/// # Errors
+/// Returns an error if the database cannot update the media flag.
 pub async fn set_media_nsfw(
     pool: &SqlitePool,
     media_ids: &[i64],

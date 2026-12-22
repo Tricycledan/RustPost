@@ -118,6 +118,8 @@ pub(super) fn has_parent_component(path: &Path) -> bool {
         .any(|component| matches!(component, Component::ParentDir))
 }
 
+/// # Errors
+/// Returns an error if the path contains unsafe components or separators.
 pub fn reject_path_tricks(filename: &str) -> anyhow::Result<()> {
     let path = Path::new(filename);
     if path.is_absolute()

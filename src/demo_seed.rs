@@ -50,6 +50,9 @@ struct MediaInsert {
     conversion_state: String,
 }
 
+/// # Errors
+/// Returns an error if the destination fails the demo checks or the fixture data cannot be
+/// created.
 pub async fn seed(
     pool: &SqlitePool,
     paths: &RuntimePaths,
@@ -260,57 +263,16 @@ async fn create_social_graph(pool: &SqlitePool, ids: &DemoIds) -> anyhow::Result
     Ok(())
 }
 
-// The seed content is intentionally kept in one ordered block so the demo feed
-// reads naturally and post IDs stay easy to map to screenshots.
-async fn create_posts(
-    pool: &SqlitePool,
-    settings: &Settings,
-    paths: &RuntimePaths,
+// The order determines post IDs, reply targets and screenshots.
+fn demo_feed(
     ids: &DemoIds,
-) -> anyhow::Result<Vec<PostRef>> {
-    let image_morning = create_svg_media(
-        pool,
-        paths,
-        ids.nova,
-        "post-morning-light.svg",
-        &post_image_svg("Morning light study", "#6b4f9f", "#f5d76e"),
-        "images",
-        "abstract morning light photo placeholder",
-    )
-    .await?;
-    let image_board = create_svg_media(
-        pool,
-        paths,
-        ids.jun,
-        "post-interface-board.svg",
-        &post_image_svg("Interface board", "#245f8b", "#9fd0ff"),
-        "images",
-        "interface board placeholder",
-    )
-    .await?;
-    let image_launch = create_svg_media(
-        pool,
-        paths,
-        ids.milo,
-        "post-launch-notes.svg",
-        &post_image_svg("Launch notes", "#ad5c35", "#ffd0a8"),
-        "images",
-        "launch notes placeholder",
-    )
-    .await?;
-    let video_clip =
-        create_video_media(pool, paths, ids.tess, "demo-video-cut.webm", "Demo cut").await?;
-    let video_health = create_video_media(
-        pool,
-        paths,
-        ids.omar,
-        "demo-health-loop.webm",
-        "Health loop",
-    )
-    .await?;
-
-    let mut posts = Vec::new();
-    let top_level = [
+    image_morning: i64,
+    image_board: i64,
+    image_launch: i64,
+    video_clip: i64,
+    video_health: i64,
+) -> [(i64, &'static str, Vec<i64>); 18] {
+    [
         (
             ids.ada,
             "Spent the morning shaving allocations from the timeline query. The nice part: the code got easier to read after the temporary Vec went away. #rust",
@@ -401,13 +363,81 @@ async fn create_posts(
             "Answer from ops: a database file you understand and a backup you have actually opened.",
             vec![],
         ),
-    ];
+    ]
+}
+
+async fn create_posts(
+    pool: &SqlitePool,
+    settings: &Settings,
+    paths: &RuntimePaths,
+    ids: &DemoIds,
+) -> anyhow::Result<Vec<PostRef>> {
+    let image_morning = create_svg_media(
+        pool,
+        paths,
+        ids.nova,
+        "post-morning-light.svg",
+        &post_image_svg("Morning light study", "#6b4f9f", "#f5d76e"),
+        "images",
+        "abstract morning light photo placeholder",
+    )
+    .await?;
+    let image_board = create_svg_media(
+        pool,
+        paths,
+        ids.jun,
+        "post-interface-board.svg",
+        &post_image_svg("Interface board", "#245f8b", "#9fd0ff"),
+        "images",
+        "interface board placeholder",
+    )
+    .await?;
+    let image_launch = create_svg_media(
+        pool,
+        paths,
+        ids.milo,
+        "post-launch-notes.svg",
+        &post_image_svg("Launch notes", "#ad5c35", "#ffd0a8"),
+        "images",
+        "launch notes placeholder",
+    )
+    .await?;
+    let video_clip =
+        create_video_media(pool, paths, ids.tess, "demo-video-cut.webm", "Demo cut").await?;
+    let video_health = create_video_media(
+        pool,
+        paths,
+        ids.omar,
+        "demo-health-loop.webm",
+        "Health loop",
+    )
+    .await?;
+
+    let mut posts = Vec::new();
+    let top_level = demo_feed(
+        ids,
+        image_morning,
+        image_board,
+        image_launch,
+        video_clip,
+        video_health,
+    );
     for (index, (user_id, text, media_ids)) in top_level.into_iter().enumerate() {
         let id = social::create_post(pool, settings, Some(user_id), text, None, &media_ids).await?;
         set_post_created_at(pool, id, i64::try_from(90 - index * 3)?).await?;
         posts.push(PostRef { id, user_id });
     }
 
+    create_replies(pool, settings, ids, &mut posts).await?;
+    Ok(posts)
+}
+
+async fn create_replies(
+    pool: &SqlitePool,
+    settings: &Settings,
+    ids: &DemoIds,
+    posts: &mut Vec<PostRef>,
+) -> anyhow::Result<()> {
     let root = posts[12].id;
     for (index, (user_id, text)) in [
         (ids.jun, "For me it is trust in the interface. If the controls feel consistent, people explore more."),
@@ -457,7 +487,7 @@ async fn create_posts(
             user_id,
         });
     }
-    Ok(posts)
+    Ok(())
 }
 
 async fn create_interactions(pool: &SqlitePool, posts: &[PostRef]) -> anyhow::Result<()> {

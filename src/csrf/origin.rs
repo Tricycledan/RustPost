@@ -316,8 +316,7 @@ pub async fn request_guard(
     );
     let request_media = request.uri().path().starts_with("/uploads/");
     let request_favicon = request.uri().path() == "/favicon.ico";
-    let static_path = request.uri().path().starts_with("/assets/")
-        || request.uri().path().starts_with("/uploads/");
+    let static_path = request_media || request.uri().path().starts_with("/assets/");
     let _mutation_permit = if mutation {
         let Ok(permit) = MUTATIONS.try_acquire() else {
             return AppError::Busy.into_response();

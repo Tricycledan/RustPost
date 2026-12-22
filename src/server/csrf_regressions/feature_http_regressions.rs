@@ -326,7 +326,7 @@ async fn disconnected_settings_save_keeps_both_locks_through_the_write() -> anyh
         configuration::write_settings(&state, guard, user, "update_backup_settings", move |path| {
             started
                 .send(())
-                .map_err(|_| anyhow::anyhow!("test stopped"))?;
+                .map_err(|()| anyhow::anyhow!("test stopped"))?;
             resume.blocking_recv()?;
             admin::write_backup_settings(path, &settings)
         })
@@ -339,7 +339,7 @@ async fn disconnected_settings_save_keeps_both_locks_through_the_write() -> anyh
     assert!(crate::runtime::snapshot_lease(&f.state.paths, true).is_err());
     finish
         .send(())
-        .map_err(|_| anyhow::anyhow!("save worker stopped"))?;
+        .map_err(|()| anyhow::anyhow!("save worker stopped"))?;
     let _guard = timeout(
         Duration::from_secs(10),
         f.state.configuration_write_lock.lock(),

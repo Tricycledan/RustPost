@@ -90,7 +90,7 @@ struct StagedUploadGuard {
 }
 
 impl StagedUploadGuard {
-    fn new(path: PathBuf) -> Self {
+    const fn new(path: PathBuf) -> Self {
         Self { path, armed: true }
     }
 
@@ -98,7 +98,7 @@ impl StagedUploadGuard {
         &self.path
     }
 
-    fn disarm(&mut self) {
+    const fn disarm(&mut self) {
         self.armed = false;
     }
 
@@ -144,7 +144,7 @@ struct NewMediaRecord {
 }
 
 impl ProfileMediaSlot {
-    fn column(self) -> &'static str {
+    const fn column(self) -> &'static str {
         match self {
             Self::Picture => "profile_picture_media_id",
             Self::Banner => "banner_media_id",

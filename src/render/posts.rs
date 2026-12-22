@@ -67,6 +67,7 @@ impl PostControls {
     }
 }
 
+#[must_use]
 pub fn posts(posts: &[PostView], user: Option<&CurrentUser>, csrf: Option<&str>) -> String {
     posts_with_options(
         posts,
@@ -78,6 +79,7 @@ pub fn posts(posts: &[PostView], user: Option<&CurrentUser>, csrf: Option<&str>)
     )
 }
 
+#[must_use]
 pub fn posts_with_nsfw_blur(
     posts: &[PostView],
     user: Option<&CurrentUser>,
@@ -97,6 +99,7 @@ pub fn posts_with_nsfw_blur(
     )
 }
 
+#[must_use]
 pub fn posts_with_controls(
     posts: &[PostView],
     user: Option<&CurrentUser>,
@@ -114,6 +117,7 @@ pub fn posts_with_controls(
     )
 }
 
+#[must_use]
 pub fn posts_with_controls_empty_state(
     posts: &[PostView],
     user: Option<&CurrentUser>,
@@ -126,6 +130,7 @@ pub fn posts_with_controls_empty_state(
         .timeline(posts, user, csrf, empty)
 }
 
+#[must_use]
 pub fn profile_tabs(username: &str, active: ProfileTimelineTab) -> String {
     let tabs = [
         (ProfileTimelineTab::Posts, "Posts"),
@@ -163,6 +168,7 @@ pub(super) fn profile_tab_href(username: &str, tab: ProfileTimelineTab) -> Strin
     }
 }
 
+#[must_use]
 pub fn pinned_post_with_controls(
     post: &PostView,
     user: Option<&CurrentUser>,
@@ -173,6 +179,7 @@ pub fn pinned_post_with_controls(
     PostControls::defaults(blur_nsfw_media, post_edit_window_seconds).pinned(post, user, csrf)
 }
 
+#[must_use]
 pub fn thread_posts(posts: &[PostView], user: Option<&CurrentUser>, csrf: Option<&str>) -> String {
     thread_posts_with_options(
         posts,
@@ -183,6 +190,7 @@ pub fn thread_posts(posts: &[PostView], user: Option<&CurrentUser>, csrf: Option
     )
 }
 
+#[must_use]
 pub fn thread_posts_with_nsfw_blur(
     posts: &[PostView],
     user: Option<&CurrentUser>,
@@ -201,6 +209,7 @@ pub fn thread_posts_with_nsfw_blur(
     )
 }
 
+#[must_use]
 pub fn thread_posts_with_controls(
     posts: &[PostView],
     user: Option<&CurrentUser>,
@@ -258,6 +267,7 @@ pub(super) fn posts_with_options(
     )
 }
 
+#[must_use]
 pub fn post_card(post: &PostView, user: Option<&CurrentUser>, csrf: Option<&str>) -> String {
     post_card_with_options(
         post,
@@ -268,6 +278,7 @@ pub fn post_card(post: &PostView, user: Option<&CurrentUser>, csrf: Option<&str>
     )
 }
 
+#[must_use]
 pub fn post_card_with_nsfw_blur(
     post: &PostView,
     user: Option<&CurrentUser>,
@@ -286,6 +297,7 @@ pub fn post_card_with_nsfw_blur(
     )
 }
 
+#[must_use]
 pub fn post_card_with_controls(
     post: &PostView,
     user: Option<&CurrentUser>,
@@ -301,6 +313,7 @@ pub fn post_card_with_controls(
     )
 }
 
+#[must_use]
 pub fn thread_post_card(post: &PostView, user: Option<&CurrentUser>, csrf: Option<&str>) -> String {
     post_card_with_options(
         post,
@@ -311,6 +324,7 @@ pub fn thread_post_card(post: &PostView, user: Option<&CurrentUser>, csrf: Optio
     )
 }
 
+#[must_use]
 pub fn thread_post_card_with_nsfw_blur(
     post: &PostView,
     user: Option<&CurrentUser>,
@@ -329,6 +343,7 @@ pub fn thread_post_card_with_nsfw_blur(
     )
 }
 
+#[must_use]
 pub fn thread_post_card_with_controls(
     post: &PostView,
     user: Option<&CurrentUser>,

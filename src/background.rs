@@ -2,6 +2,7 @@
 
 use crate::{config::Settings, db::SqlitePool, ffmpeg::FfmpegStatus, runtime::RuntimePaths};
 
+#[must_use]
 pub fn spawn(
     pool: SqlitePool,
     settings: Settings,

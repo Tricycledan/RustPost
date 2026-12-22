@@ -2,6 +2,8 @@
 
 use super::*;
 
+/// # Errors
+/// Returns an error if the database format is unsupported or a migration cannot be committed.
 pub async fn migrate(pool: &Db) -> anyhow::Result<()> {
     migrate_from(pool).await.map(|_| ())
 }

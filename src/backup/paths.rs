@@ -16,6 +16,9 @@ pub(super) fn validate_entry_path(
     validate_archive_path_text(raw, entry_type.is_dir(), include_tor_keys)
 }
 
+/// # Errors
+/// Returns an error for non-UTF-8 or unsafe paths and for Tor content without explicit
+/// consent.
 pub fn validate_archive_path(path: &Path, include_tor_keys: bool) -> anyhow::Result<()> {
     let text = path
         .to_str()

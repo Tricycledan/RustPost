@@ -123,6 +123,8 @@ enum Command {
     Serve,
 }
 
+/// # Errors
+/// Returns an error if startup or the selected command fails.
 pub async fn run() -> anyhow::Result<()> {
     let logs = logging::init();
     let cli = Cli::parse();

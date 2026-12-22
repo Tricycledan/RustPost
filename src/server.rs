@@ -128,6 +128,7 @@ pub fn spawn_maintenance_scheduler(
     );
 }
 
+#[must_use]
 pub fn spawn_maintenance_scheduler_observed(
     pool: SqlitePool,
     paths: RuntimePaths,

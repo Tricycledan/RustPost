@@ -21,6 +21,8 @@ pub(crate) enum PollInputError {
 }
 
 impl PollSpec {
+    /// # Errors
+    /// Returns an error if the options or closing time violate the poll rules.
     pub fn parse(
         options: &str,
         multiple: bool,
@@ -158,6 +160,10 @@ pub(super) fn for_posts(
 }
 
 /// Atomically replaces an account's ballot; retries cannot add extra votes.
+///
+/// # Errors
+/// Returns an error if the vote is ineligible, the choice is invalid or the vote cannot be
+/// committed.
 pub async fn vote(
     pool: &SqlitePool,
     user_id: i64,
@@ -185,6 +191,8 @@ pub async fn vote(
     }).await
 }
 
+/// # Errors
+/// Returns an error if the poll cannot be closed by this account or the update fails.
 pub async fn close(pool: &SqlitePool, user_id: i64, post_id: i64) -> anyhow::Result<()> {
     pool.call(move |conn| {
         let count=conn.execute("UPDATE polls SET closes_at=unixepoch() WHERE post_id=? AND EXISTS(SELECT 1 FROM posts WHERE id=? AND user_id=? AND is_deleted=0)",params![post_id,post_id,user_id])?;

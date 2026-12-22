@@ -82,6 +82,9 @@ fn viewer_filters(
     }
 }
 
+/// # Errors
+/// Returns an error for invalid cursors, conflicting directions, a missing required viewer
+/// or a failed history query.
 pub async fn page(
     pool: &SqlitePool,
     viewer: Option<i64>,
@@ -169,6 +172,8 @@ pub struct ThreadPage {
     pub after: Option<i64>,
 }
 
+/// # Errors
+/// Returns an error if both directions are requested or the thread query fails.
 pub async fn thread_page(
     pool: &SqlitePool,
     viewer: Option<i64>,

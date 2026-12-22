@@ -16,6 +16,8 @@ const TOKEN_HISTORY_LIMIT: usize = 32;
 #[error("missing, expired or mismatched CSRF session/token")]
 pub(crate) struct Rejected;
 
+/// # Errors
+/// Returns an error if the CSRF token cannot be authenticated for the request.
 pub async fn validate(
     pool: &SqlitePool,
     headers: &HeaderMap,
