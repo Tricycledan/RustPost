@@ -144,7 +144,7 @@ pub(super) fn required_archive_dirs(include_tor_keys: bool) -> Vec<&'static str>
     dirs
 }
 
-pub(super) fn component_for_archive_path(path: &str) -> &str {
+pub(super) fn component_for_archive_path(path: &str) -> &'static str {
     if path == "db" || path.starts_with("db/") {
         "database"
     } else if path == "settings.toml" {

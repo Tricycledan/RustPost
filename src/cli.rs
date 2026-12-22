@@ -129,8 +129,7 @@ pub async fn run() -> anyhow::Result<()> {
     // Register OS handlers synchronously, before any prompt or raw mode.
     let shutdown = shutdown_sender()?;
     let command = cli.command.unwrap_or(Command::Serve);
-    let check_only = matches!(command, Command::Check | Command::VerifyBackup { .. });
-    let config = config::Config::load(cli.data_dir.as_deref(), cli.config, check_only)?;
+    let (config, _snapshot_lease) = command_config(&command, cli.data_dir.as_deref(), cli.config)?;
     info!(data_dir = %config.paths.data_dir.display(), settings = %config.paths.settings_path.display(), "runtime paths ready");
 
     let result = run_command(
@@ -161,14 +160,25 @@ pub async fn run() -> anyhow::Result<()> {
     result
 }
 
-async fn run_command(
-    command: Command,
-    config: config::Config,
-    has_explicit_data_dir: bool,
-    options: ServerOptions,
-) -> anyhow::Result<()> {
-    let config::Config { paths, settings } = config;
-    let _snapshot_lease = if matches!(
+fn command_config(
+    command: &Command,
+    data_dir: Option<&std::path::Path>,
+    config_path: Option<PathBuf>,
+) -> anyhow::Result<(config::Config, Option<runtime::FileLease>)> {
+    if matches!(
+        command,
+        Command::Restore { .. } | Command::VerifyBackup { .. }
+    ) {
+        // The archive plan resolves settings under ownership. Never initialize
+        // or relocate a destination as a side effect of validating an archive.
+        let mut paths = runtime::RuntimePaths::discover(data_dir)?;
+        if let Some(path) = config_path {
+            paths.settings_path = path;
+        }
+        return Ok((config::Config::read_or_default(paths)?, None));
+    }
+    let config = config::Config::load(data_dir, config_path, matches!(command, Command::Check))?;
+    if matches!(
         command,
         Command::CreateAdmin { .. }
             | Command::CreateAdminInteractive
@@ -176,10 +186,21 @@ async fn run_command(
             | Command::ResetAdminPasswordInteractive { .. }
             | Command::SeedDemo
     ) {
-        Some(runtime::snapshot_lease(&paths, false).context("a backup snapshot is in progress")?)
-    } else {
-        None
-    };
+        let lease = runtime::snapshot_lease(&config.paths, false)
+            .context("a backup snapshot is in progress")?;
+        runtime::layout::require_current(&config.paths)?;
+        return Ok((config::Config::read(config.paths)?, Some(lease)));
+    }
+    Ok((config, None))
+}
+
+async fn run_command(
+    command: Command,
+    config: config::Config,
+    has_explicit_data_dir: bool,
+    options: ServerOptions,
+) -> anyhow::Result<()> {
+    let config::Config { paths, settings } = config;
     let database = AdminDatabase {
         paths: &paths,
         settings: &settings,
@@ -252,10 +273,20 @@ async fn run_command(
         } => {
             let report = backup::verify_backup(&paths, &archive, include_tor_keys)?;
             stdout_line(format_args!(
-                "Backup verified without replacing live data: {} files, {} bytes, database and media paths rehearsed for RustPost {}",
+                "Backup verified without replacing live data: {} files, {} bytes, database and media paths rehearsed for RustPost {}. Assets {}. Tor keys {}.",
                 report.files,
                 report.bytes,
-                db::CURRENT_RELEASE
+                db::CURRENT_RELEASE,
+                if report.assets_checked {
+                    "selected"
+                } else {
+                    "skipped"
+                },
+                if report.tor_keys_checked {
+                    "selected"
+                } else {
+                    "skipped"
+                }
             ))?;
             Ok(())
         }
@@ -273,24 +304,7 @@ async fn check_command(
 ) -> anyhow::Result<()> {
     let ffmpeg = crate::ffmpeg::probe(&settings.media).await;
     let tor_status = tor::validate_startup(&settings.tor);
-    let legacy = paths.data_dir.join("app.sqlite3");
-    let legacy_present = match std::fs::metadata(&legacy) {
-        Ok(_) => true,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
-        Err(error) => return Err(error.into()),
-    };
-    anyhow::ensure!(
-        !(legacy_present && paths.database_path.try_exists()?),
-        "database layout conflict: legacy and current database both exist"
-    );
-    let database_schema = if legacy_present {
-        stderr_raw(format_args!(
-            "[INFO] legacy database checked in place; serve will relocate it into db/\n"
-        ));
-        database_schema_status(&legacy)
-    } else {
-        database_schema_status(&paths.database_path)
-    };
+    let database_schema = check_database(paths)?;
     stdout_raw(format_args!(
         "{}",
         terminal::render_check(paths, settings, &ffmpeg, &tor_status, &database_schema)
@@ -306,6 +320,21 @@ async fn check_command(
         anyhow::bail!("database check failed; database is unreadable or incompatible");
     }
     Ok(())
+}
+
+fn check_database(paths: &runtime::RuntimePaths) -> anyhow::Result<terminal::DatabaseSchemaStatus> {
+    let _lease = runtime::layout::inspection_lease(paths)?;
+    let layout = runtime::layout::inspect_only(paths)?;
+    if layout == runtime::layout::Layout::Legacy {
+        stderr_raw(format_args!(
+            "[INFO] checking a private copy of the legacy database; serve will relocate it into db/\n"
+        ));
+    } else if !paths.database_path.try_exists()? {
+        return Ok(terminal::DatabaseSchemaStatus::Missing);
+    }
+    let copy = runtime::layout::private_directory(&std::env::temp_dir(), "rustpost-check-")?;
+    let private = runtime::layout::inspection_copy(paths, copy.path())?;
+    Ok(database_schema_status(&private))
 }
 
 fn database_schema_status(path: &std::path::Path) -> terminal::DatabaseSchemaStatus {
@@ -445,11 +474,19 @@ fn restore_command(
                     ),
                 ),
                 terminal::row(
+                    "Assets",
+                    if report.assets_restored {
+                        "restored"
+                    } else {
+                        "skipped"
+                    }
+                ),
+                terminal::row(
                     "Tor keys",
                     if report.tor_keys_restored {
                         "restored"
                     } else {
-                        "not restored"
+                        "skipped"
                     },
                 ),
             ],

@@ -348,3 +348,43 @@ fn serve_restart_recovers_both_pending_media_journal_locations() -> anyhow::Resu
     assert!(cli(&paths.data_dir).arg("check").output()?.status.success());
     Ok(())
 }
+
+#[test]
+fn legacy_check_and_verify_do_not_relocate_or_create_sidecars() -> anyhow::Result<()> {
+    let (_dir, paths) = fixture()?;
+    let legacy = paths.data_dir.join("app.sqlite3");
+    let conn = rusqlite::Connection::open(&legacy)?;
+    conn.execute_batch(include_str!("fixtures/schema-v4.sql"))?;
+    conn.execute_batch("PRAGMA journal_mode=WAL;")?;
+    drop(conn);
+    let bytes = std::fs::read(&legacy)?;
+    let check = cli(&paths.data_dir).arg("check").output()?;
+    assert!(
+        check.status.success(),
+        "{}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+    assert!(String::from_utf8_lossy(&check.stdout).contains("[PENDING]"));
+    let missing = paths.data_dir.join("missing.tar");
+    let verify = cli(&paths.data_dir)
+        .arg("verify-backup")
+        .arg(missing)
+        .output()?;
+    assert!(!verify.status.success());
+    assert_eq!(std::fs::read(&legacy)?, bytes);
+    assert!(!paths.database_path.exists());
+    assert!(!paths.data_dir.join("app.sqlite3-wal").exists());
+    assert!(!paths.data_dir.join("app.sqlite3-shm").exists());
+    let init = cli(&paths.data_dir).arg("init").output()?;
+    assert!(
+        init.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    assert!(!legacy.exists());
+    assert!(cli(&paths.data_dir).arg("check").output()?.status.success());
+    assert_eq!(std::fs::read(&paths.database_path)?, bytes);
+    assert!(!paths.database_sidecar_path("wal").exists());
+    assert!(!paths.database_sidecar_path("shm").exists());
+    Ok(())
+}

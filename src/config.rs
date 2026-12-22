@@ -4,6 +4,7 @@ mod paths;
 pub use paths::RuntimePaths;
 
 use std::fs;
+use std::io::Write as _;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -622,14 +623,14 @@ fn validate_post_edit_window(seconds: u64) -> anyhow::Result<()> {
 }
 
 pub fn write_default_if_missing(path: &Path) -> anyhow::Result<()> {
-    if path.exists() {
+    if path.try_exists()? {
         return Ok(());
     }
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
     let settings = default_settings_toml();
-    fs::write(path, settings)?;
+    fs::File::create_new(path)?.write_all(settings.as_bytes())?;
     Ok(())
 }
 
@@ -1115,24 +1116,37 @@ impl Config {
         check_only: bool,
     ) -> anyhow::Result<Self> {
         let mut paths = RuntimePaths::discover(data_dir)?;
-        if !check_only {
-            paths.ensure()?;
-        }
-        crate::runtime::check_restore_recovery(&paths)?;
         if let Some(path) = config_path {
             paths.settings_path = path;
         }
-        if !check_only {
-            write_default_if_missing(&paths.settings_path)?;
+        if check_only {
+            crate::runtime::layout::inspect_only(&paths)?;
+            return Self::read(paths);
         }
+        crate::runtime::layout::setup(paths, |_| Ok(()))
+    }
+
+    pub(crate) fn read_or_default(paths: RuntimePaths) -> anyhow::Result<Self> {
+        match fs::metadata(&paths.settings_path) {
+            Ok(meta) if meta.is_file() => Self::read(paths),
+            Ok(_) => anyhow::bail!("settings must be a regular file"),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Self::configured(paths, Settings::default())
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    pub(crate) fn read(paths: RuntimePaths) -> anyhow::Result<Self> {
         let settings = Settings::load(&paths.settings_path)?;
+        Self::configured(paths, settings)
+    }
+
+    fn configured(mut paths: RuntimePaths, settings: Settings) -> anyhow::Result<Self> {
         settings.validate()?;
         paths = paths
             .with_tor_data_dir(&settings.tor.data_dir)
             .with_backup_dir(&settings.backup.backup_dir);
-        if !check_only {
-            paths.ensure()?;
-        }
         Ok(Self { paths, settings })
     }
 }

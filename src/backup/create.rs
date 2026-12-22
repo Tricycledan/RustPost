@@ -7,20 +7,23 @@ pub fn create_backup(paths: &RuntimePaths, include_tor_keys: bool) -> anyhow::Re
     let mut lock = OperationLock::acquire(paths)?;
     create_backup_inner(
         paths,
-        include_tor_keys,
+        OptionalComponents {
+            assets: true,
+            tor_keys: include_tor_keys,
+        },
         BackupKind::Manual,
-        true,
         Some(&mut lock),
     )
 }
 
 pub(super) fn create_backup_inner(
     paths: &RuntimePaths,
-    include_tor_keys: bool,
+    components: OptionalComponents,
     kind: BackupKind,
-    require_database: bool,
     capture: Option<&mut OperationLock>,
 ) -> anyhow::Result<PathBuf> {
+    let require_database = kind != BackupKind::PreRestore;
+    crate::runtime::layout::require_current(paths)?;
     fs::create_dir_all(&paths.backups_dir)?;
     fs::create_dir_all(&paths.tmp_dir)?;
     let staging = tempfile::Builder::new()
@@ -36,14 +39,19 @@ pub(super) fn create_backup_inner(
     crate::storage_limits::ensure_headroom(
         &paths.tmp_dir,
         settings.storage.min_free_bytes,
-        paths
-            .database_path
-            .metadata()
-            .map_or(0, |m| m.len().saturating_mul(2)),
+        paths.database_path.metadata().map_or(0, |m| {
+            m.len().saturating_mul(if require_database { 2 } else { 3 })
+        }),
     )?;
     let staged_db = staging.path().join("rustpost.sqlite3");
     let db_schema_version = if paths.database_path.is_file() {
-        snapshot_database(&paths.database_path, &staged_db)?;
+        if kind == BackupKind::PreRestore {
+            // Keep the live set byte-for-byte intact for a possible rollback.
+            let source = crate::runtime::layout::inspection_copy(paths, staging.path())?;
+            snapshot_database(&source, &staged_db)?;
+        } else {
+            snapshot_database(&paths.database_path, &staged_db)?;
+        }
         Some(database_schema_version(&staged_db)?)
     } else if require_database {
         anyhow::bail!(
@@ -54,96 +62,7 @@ pub(super) fn create_backup_inner(
         None
     };
 
-    let mut directories = BTreeSet::new();
-    for path in required_archive_dirs(include_tor_keys) {
-        directories.insert(path.to_owned());
-    }
-
-    let mut files = Vec::new();
-    if staged_db.is_file() {
-        files.push(archive_file(
-            staged_db,
-            "db/rustpost.sqlite3",
-            "database",
-            0o600,
-        )?);
-    }
-    if paths.settings_path.is_file() {
-        files.push(archive_file(
-            paths.settings_path.clone(),
-            "settings.toml",
-            "settings",
-            0o600,
-        )?);
-    } else if require_database {
-        anyhow::bail!(
-            "settings file {} is required for backup",
-            paths.settings_path.display()
-        );
-    }
-    append_runtime_dir(
-        &mut files,
-        &mut directories,
-        &paths.uploads_originals,
-        "uploads/originals",
-        "media",
-    )?;
-    append_runtime_dir(
-        &mut files,
-        &mut directories,
-        &paths.uploads_images,
-        "uploads/images",
-        "media",
-    )?;
-    append_runtime_dir(
-        &mut files,
-        &mut directories,
-        &paths.uploads_videos,
-        "uploads/videos",
-        "media",
-    )?;
-    append_runtime_dir(
-        &mut files,
-        &mut directories,
-        &paths.uploads_thumbs,
-        "uploads/thumbs",
-        "media",
-    )?;
-    append_runtime_dir(
-        &mut files,
-        &mut directories,
-        &paths.assets_dir,
-        "assets",
-        "assets",
-    )?;
-    if include_tor_keys {
-        append_runtime_dir(
-            &mut files,
-            &mut directories,
-            &paths.tor_onion_service_dir,
-            "tor/onion-service",
-            "tor_keys",
-        )?;
-    }
-
-    if paths.database_path.is_file() {
-        validate_snapshot_media_entries(&staging.path().join("rustpost.sqlite3"), &files)?;
-    }
-    anyhow::ensure!(
-        directories
-            .len()
-            .saturating_add(files.len())
-            .saturating_add(1)
-            <= 100_000,
-        "backup contains too many entries for restore"
-    );
-    if staging.path().join("rustpost.sqlite3").is_file() {
-        let referenced =
-            database::referenced_media_paths(&staging.path().join("rustpost.sqlite3"))?;
-        // Ignore uncommitted conversion output; only database-referenced media is durable snapshot content.
-        files.retain(|file| file.component != "media" || referenced.contains(&file.archive_path));
-    }
-    files.sort_by(|left, right| left.archive_path.cmp(&right.archive_path));
+    let (directories, mut files) = inventory(paths, &staged_db, components, require_database)?;
     freeze_sources(staging.path(), &mut files, settings.storage.min_free_bytes)?;
     let needed = files
         .iter()
@@ -173,7 +92,7 @@ pub(super) fn create_backup_inner(
     for file in &mut files {
         append_file(&mut builder, file)?;
     }
-    let manifest = build_manifest(db_schema_version, include_tor_keys, &directories, &files);
+    let manifest = build_manifest(db_schema_version, components.tor_keys, &directories, &files);
     let manifest_toml = toml::to_string(&manifest)?;
     anyhow::ensure!(
         u64::try_from(manifest_toml.len())? <= MANIFEST_MAX_BYTES,
@@ -195,6 +114,71 @@ pub(super) fn create_backup_inner(
     #[cfg(unix)]
     sync_directory(&paths.backups_dir)?;
     Ok(archive_path)
+}
+
+fn inventory(
+    paths: &RuntimePaths,
+    staged_db: &Path,
+    components: OptionalComponents,
+    require_database: bool,
+) -> anyhow::Result<(BTreeSet<String>, Vec<ArchiveFile>)> {
+    let mut directories = BTreeSet::new();
+    for path in required_archive_dirs(components.tor_keys) {
+        if path == "assets" && !components.assets {
+            continue;
+        }
+        directories.insert(path.to_owned());
+    }
+
+    let mut files = Vec::new();
+    if staged_db.is_file() {
+        files.push(archive_file(
+            staged_db.to_owned(),
+            "db/rustpost.sqlite3",
+            "database",
+            0o600,
+        )?);
+    }
+    if paths.settings_path.is_file() {
+        files.push(archive_file(
+            paths.settings_path.clone(),
+            "settings.toml",
+            "settings",
+            0o600,
+        )?);
+    } else if require_database {
+        anyhow::bail!(
+            "settings file {} is required for backup",
+            paths.settings_path.display()
+        );
+    }
+    for (name, path) in components.directories(paths) {
+        append_runtime_dir(
+            &mut files,
+            &mut directories,
+            path,
+            name,
+            component_for_archive_path(name),
+        )?;
+    }
+    if staged_db.is_file() {
+        validate_snapshot_media_entries(staged_db, &files)?;
+    }
+    anyhow::ensure!(
+        directories
+            .len()
+            .saturating_add(files.len())
+            .saturating_add(1)
+            <= 100_000,
+        "backup contains too many entries for restore"
+    );
+    if require_database && staged_db.is_file() {
+        let referenced = database::referenced_media_paths(staged_db)?;
+        // Ignore uncommitted conversion output; only database-referenced media is durable snapshot content.
+        files.retain(|file| file.component != "media" || referenced.contains(&file.archive_path));
+    }
+    files.sort_by(|left, right| left.archive_path.cmp(&right.archive_path));
+    Ok((directories, files))
 }
 
 pub(super) fn append_runtime_dir(

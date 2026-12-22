@@ -124,7 +124,7 @@ pub(super) fn validate_staged_backup(
     staging_dir: &Path,
     staged: &StagedBackup,
     include_tor_keys: bool,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Settings> {
     let manifest = &staged.manifest;
     if manifest.format_version != FORMAT_VERSION {
         anyhow::bail!("unsupported backup manifest format version");
@@ -199,13 +199,17 @@ pub(super) fn validate_staged_backup(
     let settings: Settings = toml::from_str(&restored_settings)
         .with_context(|| "restored settings.toml is malformed")?;
     settings.validate()?;
-    Ok(())
+    Ok(settings)
 }
 
 pub(super) fn validate_manifest_entry(
     entry: &ManifestEntry,
     include_tor_keys: bool,
 ) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        entry.component == component_for_archive_path(&entry.archive_path),
+        "manifest component does not match its archive path"
+    );
     if entry.runtime_path != entry.archive_path {
         anyhow::bail!("manifest runtime path must match archive path");
     }

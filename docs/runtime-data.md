@@ -21,9 +21,15 @@ Upload directories describe purpose, not an exclusive codec. The served prefixes
 
 Pointing RustPost at a new empty directory creates a separate instance. It does not carry over accounts, posts, files, settings, or the onion identity. Changing `tor.data_dir` or the onion service name does not copy the existing keys. Keep those values and private state intact to keep the same onion identity.
 
-To move an existing instance without changing stored paths, keep the absolute data path visible to RustPost, for example by mounting a moved Docker volume at the same in-container `/data`. Stop RustPost and any other processes using that instance before moving its storage. Preserve directory roles, ownership and permissions, and account for an independently configured settings file. Do not move a live SQLite file or separate it from any accompanying sidecars. If manually relocating a legacy root-level SQLite layout, stop all instance processes, check that the destination has no conflicting database or sidecars, and move the database and any corresponding WAL and SHM coherently. Do not mix files from two layouts. This change adds no SQLite relocation.
+To move an existing instance without changing stored paths, keep the absolute data path visible to RustPost, for example by mounting a moved Docker volume at the same in-container `/data`. Stop RustPost and any other processes using that instance before moving its storage. Preserve directory roles, ownership and permissions, and account for an independently configured settings file. Do not move a live SQLite file or separate it from any accompanying sidecars.
 
 Changing the absolute path of an existing instance needs an explicit migration that accounts for persisted media and journal paths. A raw directory copy and a new `--data-dir` are not enough. Use the supported [instance relocation guidance](operator-guide.md#backup-and-restore) for a different path and preserve the configured Tor state separately as appropriate. Verify settings, login, existing media, and the onion identity if used before returning the instance to service.
+
+## Upgrading a legacy database
+
+Stop all processes using the instance. Run `init` with the usual `--data-dir` and `--config` options, or start RustPost normally. Setup validates settings, takes exclusive ownership and moves `app.sqlite3` and any matching WAL and SHM into `db/`. The main file moves last. `check` inspects a disposable copy and leaves the layout alone. Complete the upgrade before verifying or restoring an archive.
+
+After an interruption, leave `.rustpost-sqlite-relocation` and both layouts intact. Retry `init` with the same options. Setup resumes only if all recorded files match and the move order is unambiguous. If it refuses, keep RustPost stopped. Preserve both layouts, all sidecars and the record together before investigating. Recover one complete matching set from a known good source. Never combine sidecars from different databases, discard the WAL, or remove a record just to bypass a refusal.
 
 ## Media-deletion records and rollback
 

@@ -31,6 +31,12 @@ pub async fn run_server(
     options: ServerOptions,
 ) -> anyhow::Result<()> {
     let _server_lease = crate::runtime::acquire_server_lease(&paths)?;
+    crate::runtime::layout::require_current(&paths)?;
+    let config::Config { paths, settings } = if paths.settings_path.try_exists()? {
+        config::Config::read(paths)?
+    } else {
+        config::Config { paths, settings }
+    };
     options.logs.persist(&paths.logs_dir)?;
     let pool = startup::initialize(&paths, &settings, options.shutdown.subscribe()).await?;
     let live = status::Live::default();

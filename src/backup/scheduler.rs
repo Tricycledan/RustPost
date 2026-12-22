@@ -13,7 +13,8 @@ pub fn run_automatic_backup_if_due(
         .with_tor_data_dir(&settings.tor.data_dir)
         .with_backup_dir(&settings.backup.backup_dir);
     paths.settings_path.clone_from(&base_paths.settings_path);
-    paths.ensure()?;
+    crate::runtime::layout::require_current(&paths)?;
+    fs::create_dir_all(&paths.backups_dir)?;
     if !automatic_backup_due(&paths, &settings.backup)? {
         return Ok(None);
     }
@@ -24,9 +25,11 @@ pub fn run_automatic_backup_if_due(
     }
     let archive = create_backup_inner(
         &paths,
-        settings.backup.automatic_include_tor_keys,
+        OptionalComponents {
+            assets: true,
+            tor_keys: settings.backup.automatic_include_tor_keys,
+        },
         BackupKind::Automatic,
-        true,
         Some(&mut lock),
     )?;
     apply_retention(&paths, &settings.backup)?;

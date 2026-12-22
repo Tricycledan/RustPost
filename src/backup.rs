@@ -32,6 +32,30 @@ enum BackupKind {
     PreRestore,
 }
 
+#[derive(Clone, Copy)]
+struct OptionalComponents {
+    assets: bool,
+    tor_keys: bool,
+}
+
+impl OptionalComponents {
+    fn directories(self, paths: &RuntimePaths) -> Vec<(&'static str, &PathBuf)> {
+        let mut roots = vec![
+            ("uploads/originals", &paths.uploads_originals),
+            ("uploads/images", &paths.uploads_images),
+            ("uploads/videos", &paths.uploads_videos),
+            ("uploads/thumbs", &paths.uploads_thumbs),
+        ];
+        if self.assets {
+            roots.push(("assets", &paths.assets_dir));
+        }
+        if self.tor_keys {
+            roots.push(("tor/onion-service", &paths.tor_onion_service_dir));
+        }
+        roots
+    }
+}
+
 #[derive(Debug, Clone)]
 struct ArchiveFile {
     source: PathBuf,
@@ -84,6 +108,7 @@ pub struct BackupArchiveInfo {
 pub struct RestoreReport {
     pub pre_restore_backup: Option<PathBuf>,
     pub tor_keys_restored: bool,
+    pub assets_restored: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -125,14 +150,6 @@ impl<R: io::Read> io::Read for HashingReader<R> {
 struct StagedBackup {
     manifest: BackupManifest,
     entries: BTreeMap<String, ExtractedEntry>,
-}
-
-#[derive(Debug)]
-struct RestoreRoot {
-    relative: &'static str,
-    staged: PathBuf,
-    live: PathBuf,
-    directory: bool,
 }
 
 fn hex_lower(bytes: &[u8]) -> String {
@@ -239,6 +256,8 @@ use database::{
     database_schema_version, rewrite_restored_media_paths, snapshot_database,
     validate_and_normalize_sqlite_database, validate_snapshot_media_entries,
 };
+mod plan;
+use plan::RestorePlan;
 mod restore;
 pub use restore::restore_backup;
 mod paths;

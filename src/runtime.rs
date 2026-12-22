@@ -8,6 +8,7 @@ use anyhow::Context as _;
 use tracing::warn;
 
 pub use crate::config::RuntimePaths;
+pub(crate) mod layout;
 
 /// Number of in-flight operations that stage files under the runtime temp
 /// directory (media uploads, account archive export/import, restore uploads).

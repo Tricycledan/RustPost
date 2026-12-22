@@ -125,7 +125,9 @@ This checks every file hash, archive paths/types, settings, database integrity a
 
 ### Restore with the server stopped
 
-Restoring replaces site data with the archive's contents. First preserve a separate backup of the current site and keep the restore archive outside the folders being replaced.
+Use the same `--data-dir`, `--config` and Tor-key choice for verification and restore. Both commands check the destination against the archived settings. Use separate, non-overlapping paths for settings, uploads, assets, backups and Tor state. External settings must be on the same filesystem as the data directory so they can be moved back on failure.
+
+A full-site restore replaces settings, the database and all four upload directories, including explicitly empty ones. It replaces assets only when the archive declares that directory. An absent or empty onion identity is skipped even with `--include-tor-keys`. Without a selected identity, settings that would switch an existing local identity are refused. The safety archive goes in the original backup directory. The next startup uses the restored settings. First preserve a separate backup of the current site and keep the restore archive outside the folders being replaced.
 
 1. Stop RustPost and wait for it to exit. Stop any supervisor that would restart it.
 2. From the executable's folder, restore to the original data directory:
@@ -141,7 +143,7 @@ A restore also brings back the passwords and recovery phrases from the time of t
 
 Replace the archive path with your file. On Windows, use `.\rustpost-cli.exe` and a quoted Windows path if needed. Use the [Docker restore procedure](docker.md#backing-up-and-restoring) for a container.
 
-**Version 1.1.0 disables browser/live restore** and takes a server lock during terminal restore. Older v1.0.0 guides described uploading a restore archive in Admin; that is not the current flow. If restore reports a recovery directory or rollback failure, preserve all recovery files and investigate the error before restarting. Startup deliberately refuses unresolved restore recovery state.
+**Version 1.1.0 disables browser/live restore** and takes a server lock during terminal restore. Older v1.0.0 guides described uploading a restore archive in Admin; that is not the current flow. If rollback fails, keep the server stopped. Preserve the incoming archive, the safety archive and the entire `.rustpost-restore-rollback-*` directory. Its `recovery-paths.txt` maps preserved components to their original locations, including external settings. Reconcile the whole set before restarting. Startup deliberately refuses unresolved restore recovery state.
 
 ### Tor keys and backup contents
 
@@ -227,7 +229,7 @@ Prefix each command with the executable and your data directory, for example `./
 
 Global console options are `--console auto|tui|plain|off` and `--ascii`. `--config PATH` selects a settings file; `--data-dir PATH` selects site storage. Put both path options before the subcommand. They do not override individual settings. See the [terminal guide](terminal-console.md) for controls and measurement limits.
 
-`check` reports missing fresh databases, pending migrations from recognized older database formats, and optional FFmpeg absence without treating them as corruption. It describes database compatibility using RustPost release names. It exits nonzero for incompatible or unreadable databases and layout conflicts. A legacy database is inspected in place.
+`check` reports missing fresh databases, pending migrations from recognized older database formats, and optional FFmpeg absence without treating them as corruption. It describes database compatibility using RustPost release names. It exits nonzero for incompatible or unreadable databases and layout conflicts. A legacy database is inspected using a private copy. See [legacy upgrade recovery](runtime-data.md#upgrading-a-legacy-database).
 
 ## Further reference
 
