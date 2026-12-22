@@ -192,6 +192,8 @@ document.querySelectorAll("[data-recovery-file]").forEach((control) => {
     if (!file) {
       return;
     }
+    // Two unsuitable files in a row must both be announced.
+    status.textContent = "";
     let phrase = null;
     try {
       phrase = file.size <= 1024 ? readRecoveryPhrase(await file.arrayBuffer(), words) : null;

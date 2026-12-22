@@ -197,6 +197,25 @@ async fn a_repeated_setup_submission_cannot_silently_replace_the_shown_phrase() 
 }
 
 #[tokio::test]
+async fn a_page_failure_never_stores_a_phrase_nobody_saw() -> anyhow::Result<()> {
+    let f = Fixture::with_settings(open_settings()).await?;
+    let phrase = f.enroll(PASSWORD).await?;
+    let (_, page) = f
+        .request("GET", "/settings/recovery-phrase", &[], "")
+        .await?;
+    let replaces = hidden_value(&page, "replaces")?;
+    // Only the page around the phrase needs this table.
+    f.sql("ALTER TABLE notifications RENAME TO unavailable")
+        .await?;
+    assert_eq!(f.issue_form(PASSWORD, &replaces).await?.0, 500);
+    f.sql("ALTER TABLE unavailable RENAME TO notifications")
+        .await?;
+    // The phrase the user still holds keeps working.
+    assert_eq!(f.reset("csrfuser", &phrase, NEW_PASSWORD).await?.0, 303);
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_correct_phrase_resets_once_and_revokes_every_session() -> anyhow::Result<()> {
     let f = Fixture::with_settings(open_settings()).await?;
     let other = auth::create_session(&f.state.pool, f.user_id).await?;

@@ -326,22 +326,36 @@ pub async fn change_password(
         anyhow::bail!("new passwords do not match");
     }
     validate_password(new_password, settings)?;
-    if !verify_user_password(pool, user_id, current_password).await? {
+    let Some(verified_hash) = verified_password_hash(pool, user_id, current_password).await? else {
         anyhow::bail!("current password is incorrect");
-    }
+    };
     let hash = hash_password_async(new_password.to_owned()).await?;
     let current_session_hash = current_session_token.map(hash_token);
+    store_changed_password(pool, user_id, verified_hash, hash, current_session_hash).await
+}
+
+/// Replaces the password only while the one that was verified is still current.
+/// Otherwise a change that overlaps a recovery reset could undo the reset and
+/// lift an administrator's required change along with it.
+async fn store_changed_password(
+    pool: &SqlitePool,
+    user_id: i64,
+    verified_hash: String,
+    hash: String,
+    current_session_hash: Option<String>,
+) -> anyhow::Result<()> {
     pool.call(move |conn| {
         let tx = conn.transaction()?;
         let updated = tx.execute(
-            "UPDATE users SET password_hash = ?, must_change_password = 0, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND is_deleted = 0",
-            params![hash, user_id],
+            "UPDATE users SET password_hash = ?, must_change_password = 0, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND password_hash = ? AND is_deleted = 0",
+            params![hash, user_id, verified_hash],
         )?;
         if updated == 0 {
-            // The account was deleted after the password was verified. Rolling
-            // back keeps the flag and every session untouched instead of
-            // reporting a successful change that never happened.
-            anyhow::bail!("account not found");
+            // The account was deleted or its password replaced after the
+            // password was verified. Rolling back keeps the flag and every
+            // session untouched instead of reporting a successful change that
+            // never happened.
+            anyhow::bail!("your password was changed by another request, so this change was not saved");
         }
         if let Some(current_session_hash) = current_session_hash {
             tx.execute(
@@ -551,4 +565,39 @@ async fn a_login_verified_before_a_password_change_gets_no_session() -> anyhow::
             .is_none()
     );
     Ok(())
+}
+
+#[tokio::test]
+async fn a_password_change_cannot_overwrite_a_reset_that_finished_first() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let paths = crate::runtime::RuntimePaths::from_data_dir(directory.path().join("data"));
+    paths.ensure()?;
+    let pool = crate::db::connect(&paths.database_path).await?;
+    crate::db::migrate(&pool).await?;
+    let settings = Settings::default();
+    let user = register_user(&pool, &settings, "overlap", "synthetic-password", false).await?;
+    let verified = verified_password_hash(&pool, user, "synthetic-password")
+        .await?
+        .context("password did not match")?;
+    // An administrator's requirement is in force and must survive as well.
+    pool.call(|conn| {
+        Ok(conn.execute(
+            "UPDATE users SET password_hash = 'reset', must_change_password = 1",
+            [],
+        )?)
+    })
+    .await?;
+    let stale = store_changed_password(&pool, user, verified, "stale".to_owned(), None).await;
+    let stored: (String, bool) = pool
+        .call(|conn| {
+            Ok(conn.query_row(
+                "SELECT password_hash, must_change_password FROM users",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?)
+        })
+        .await?;
+    assert_eq!(stored, ("reset".to_owned(), true));
+    assert!(stale.is_err());
+    store_changed_password(&pool, user, "reset".to_owned(), "next".to_owned(), None).await
 }

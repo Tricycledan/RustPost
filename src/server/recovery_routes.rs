@@ -69,6 +69,10 @@ async fn issue(
 ) -> AppResult<Response> {
     let user = require_active_user(&state, &headers).await?;
     validate_csrf(&state.pool, &headers, &form.csrf).await?;
+    // Load everything the page needs first. A failure after the phrase is
+    // stored would replace the old one with a phrase nobody has seen.
+    let csrf = form_csrf(&state, &headers).await?;
+    let context = layout_context(&state, Some(&user)).await?;
     let (status, error) = match recovery::issue(
         &state.pool,
         user.id,
@@ -79,15 +83,14 @@ async fn issue(
     {
         Issue::Issued(phrase) => {
             let body = render::recovery_phrase_page(&phrase, !form.replaces.is_empty());
-            let csrf = form_csrf(&state, &headers).await?;
-            let page = page_layout(
-                &state,
+            let page = render::layout_with_context(
                 Some(&user),
                 csrf.as_deref(),
                 "Save your recovery phrase",
                 &body,
-            )
-            .await?;
+                &state.settings.site.name,
+                &context,
+            );
             return Ok(Html(page).into_response());
         }
         Issue::WrongPassword => (

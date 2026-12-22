@@ -157,7 +157,10 @@ async fn upgrades_old_releases_and_alpha_without_losing_content() -> anyhow::Res
         db::migrate(&pool).await?;
         pool.call(|conn| {
             db::validate_schema(conn)?;
-            assert_eq!(db::schema_version_from_connection(conn)?, 7);
+            assert_eq!(
+                db::schema_version_from_connection(conn)?,
+                db::CURRENT_SCHEMA_VERSION
+            );
             // Upgraded accounts are not enrolled until their owner opts in.
             assert_eq!(
                 conn.query_row("SELECT COUNT(*) FROM recovery_phrases", [], |r| r
