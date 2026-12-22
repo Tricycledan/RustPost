@@ -42,7 +42,11 @@ pub fn layout_with_context(
             nav_link("/home", "Home Feed", "home"),
             nav_link("/search", "Search", "search"),
             nav_link("/login", "Log in", "log-in"),
-            nav_link("/register", "Register", "user-plus")
+            if context.registration_enabled {
+                nav_link("/register", "Register", "user-plus")
+            } else {
+                String::new()
+            }
         );
         (guest.clone(), guest)
     }, |user| {

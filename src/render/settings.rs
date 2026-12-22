@@ -16,18 +16,19 @@ pub fn profile_editor(
     profile: &SettingsProfile,
     csrf: &str,
     profile_confirmation: &str,
-    allow_profile_pictures: bool,
-    allow_profile_banners: bool,
+    accounts: &crate::config::AccountSettings,
 ) -> String {
     let profile_media = settings_profile_media(
         profile.picture_path.as_deref(),
         profile.banner_path.as_deref(),
-        allow_profile_pictures,
-        allow_profile_banners,
+        accounts.allow_profile_pictures,
+        accounts.allow_profile_banners,
     );
     let profile_fields = format!(
-        r#"<div class="settings-fields settings-profile-fields"><label for="display_name">Display name</label><input id="display_name" name="display_name" value="{}"><label for="bio">Bio</label><textarea id="bio" name="bio">{}</textarea><label for="location">Location</label><input id="location" name="location" value="{}"><label for="website">Website</label><input id="website" type="url" name="website" value="{}"></div>"#,
+        r#"<div class="settings-fields settings-profile-fields"><label for="display_name">Display name</label><input id="display_name" name="display_name" maxlength="{}" value="{}"><label for="bio">Bio</label><textarea id="bio" name="bio" maxlength="{}">{}</textarea><label for="location">Location</label><input id="location" name="location" value="{}"><label for="website">Website</label><input id="website" type="url" name="website" value="{}"></div>"#,
+        accounts.max_display_name_len,
         html_escape::encode_double_quoted_attribute(profile.display_name.as_str()),
+        accounts.max_bio_len,
         html_escape::encode_text(profile.bio.as_str()),
         html_escape::encode_double_quoted_attribute(profile.location.as_str()),
         html_escape::encode_double_quoted_attribute(profile.website.as_str()),

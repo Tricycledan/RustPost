@@ -399,8 +399,7 @@ pub(super) async fn settings_page(
         &profile,
         csrf,
         &profile_confirmation,
-        state.settings.accounts.allow_profile_pictures,
-        state.settings.accounts.allow_profile_banners,
+        &state.settings.accounts,
     );
     let body = format!(
         r#"{notice_html}{profile_editor}<div class="settings-grid"><section class="panel settings-card compact-panel settings-list-panel" id="blocked-users" data-testid="settings-card"><h2>Blocked users</h2>{blocked_confirmation}<p class="settings-section-help">Blocked accounts cannot follow or interact with you.</p>{}</section><section class="panel settings-card compact-panel settings-list-panel" id="muted-users" data-testid="settings-card"><h2>Muted users</h2>{muted_confirmation}<p class="settings-section-help">Muted accounts stay hidden from your views.</p>{}</section></div><section class="panel settings-card compact-panel settings-list-panel" id="muted-words" data-testid="settings-card"><h2>Muted words</h2>{word_confirmation}<p class="settings-section-help">Hide posts containing specific words or phrases.</p><form method="post" action="/settings/muted-words" class="inline-settings-form"><input type="hidden" name="csrf" value="{}"><label class="sr-only" for="muted-word">Word or phrase to mute</label><input id="muted-word" name="term" placeholder="Word or phrase" required><button type="submit">Add muted word</button></form>{}</section><section class="panel settings-card compact-panel settings-security-panel" id="password" data-testid="settings-card"><h2>Change password</h2>{password_confirmation}<p class="settings-section-help">Update the password used to sign in to this account.</p><form method="post" action="/settings/password" class="settings-password-form"><input type="hidden" name="csrf" value="{}"><label for="current_password">Current password</label><div class="password-control"><input id="current_password" name="current_password" type="password" autocomplete="current-password"><button type="button" class="password-toggle" data-password-toggle="current_password" aria-label="Show current password">Show</button></div><label for="new_password">New password</label><p class="field-help" id="new-password-requirement">{}</p><div class="password-control"><input id="new_password" name="new_password" type="password" autocomplete="new-password"{}><button type="button" class="password-toggle" data-password-toggle="new_password" aria-label="Show new password">Show</button></div><label for="confirm_new_password">Confirm new password</label><p class="field-help" id="confirm-new-password-requirement">{}</p><div class="password-control"><input id="confirm_new_password" name="confirm_new_password" type="password" autocomplete="new-password"{}><button type="button" class="password-toggle" data-password-toggle="confirm_new_password" aria-label="Show new password confirmation">Show</button></div><div class="settings-form-actions"><button type="submit">Change password</button></div></form></section>{recovery_panel}{username_panel}{account_data_panel}{delete_panel}"#,
@@ -460,7 +459,8 @@ async fn apply_profile_update(
     form: &ParsedProfileUpdate,
 ) -> AppResult<Response> {
     validate_csrf(&state.pool, headers, &form.csrf_token).await?;
-    crate::validation::validate_profile_text(&form.display_name, &form.bio, &state.settings)?;
+    crate::validation::validate_profile_text(&form.display_name, &form.bio, &state.settings)
+        .map_err(|error| AppError::BadRequest(error.to_string()))?;
     validate_profile_location(&form.location)?;
     validate_profile_website(&form.website)?;
     let display_name = form.display_name.trim().to_owned();

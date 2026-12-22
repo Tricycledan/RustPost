@@ -115,7 +115,13 @@ pub(super) async fn admin_backup_settings_update(
         .ok_or(AppError::Unauthorized)?;
     let result = {
         let guard = state.configuration_write_lock.clone().lock_owned().await;
-        let current = load_deep_settings(&state).await?.settings;
+        let snapshot = load_deep_settings(&state).await?;
+        if form.revision.as_ref() != Some(&snapshot.revision) {
+            drop(guard);
+            let message = "Settings changed since this form was opened. Review the latest values before saving.";
+            return backups_page(&state, &user, &csrf, Some(("error", message))).await;
+        }
+        let current = snapshot.settings;
         let values = match admin::parse_backup_settings_form(&form, &current) {
             Ok(values) => values,
             Err(err) => {
@@ -220,7 +226,8 @@ pub(super) async fn backups_page_submission(
     notice: Option<(&str, &str)>,
     submitted: Option<&admin::BackupSettingsForm>,
 ) -> AppResult<Html<String>> {
-    let settings = load_deep_settings(state).await?.settings;
+    let snapshot = load_deep_settings(state).await?;
+    let settings = snapshot.settings;
     let paths = state.paths.clone();
     let (archives, running) = tokio::task::spawn_blocking(move || {
         let archives = backup::list_backups(&paths)?;
@@ -238,7 +245,7 @@ pub(super) async fn backups_page_submission(
             "Create, download, schedule, and verify full-site backups. Restore requires the server to be stopped."
         ),
         render_manual_backup_panel(csrf, &settings),
-        render_automatic_backup_panel(csrf, &settings, submitted),
+        render_automatic_backup_panel(csrf, &settings, &snapshot.revision, submitted),
         render_backup_history(&archives, running, csrf),
         render_restore_panel(csrf),
     );
@@ -262,10 +269,12 @@ pub(super) fn render_manual_backup_panel(csrf: &str, settings: &Settings) -> Str
 pub(super) fn render_automatic_backup_panel(
     csrf: &str,
     settings: &Settings,
+    revision: &str,
     submitted: Option<&admin::BackupSettingsForm>,
 ) -> String {
     let shared = admin::DeepSettingsForm::from_settings(settings);
     let fallback = admin::BackupSettingsForm {
+        revision: None,
         csrf: csrf.to_owned(),
         enabled: shared.backup_enabled,
         automatic_enabled: shared.automatic_enabled,
@@ -276,7 +285,12 @@ pub(super) fn render_automatic_backup_panel(
     };
     let values = submitted.unwrap_or(&fallback);
     format!(
-        r#"<section class="panel admin-card" data-testid="admin-card"><h2>Automatic backups</h2><form method="post" action="/admin/backups/settings" class="deep-settings-form"><input type="hidden" name="csrf" value="{}"><div class="deep-settings-field"><label for="backup-enabled">Backups enabled</label>{}</div><div class="deep-settings-field"><label for="backup-auto-enabled">Scheduled backups</label>{}</div><div class="deep-settings-field"><label for="backup-interval">Interval minutes</label><input id="backup-interval" name="automatic_interval_minutes" type="number" inputmode="numeric" min="0" step="1" value="{}"></div><div class="deep-settings-field"><label for="backup-keep">Minimum automatic backups to keep</label><input id="backup-keep" name="retention_keep_last" type="number" inputmode="numeric" min="1" max="10000" step="1" value="{}"></div><div class="deep-settings-field"><label for="backup-age">Prune older automatic backups after (days)</label><input id="backup-age" name="retention_max_age_days" type="number" inputmode="numeric" min="0" max="3650" step="1" value="{}"><p class="muted field-help">{} Manual and pre-restore backups are never pruned.</p></div><div class="deep-settings-field"><label for="backup-auto-tor">Automatic backups include Tor keys</label>{}</div><button class="primary" type="submit">Save backup settings</button></form></section>"#,
+        r#"<section class="panel admin-card" data-testid="admin-card"><h2>Automatic backups</h2><form method="post" action="/admin/backups/settings" class="deep-settings-form"><input type="hidden" name="revision" value="{}"><input type="hidden" name="csrf" value="{}"><div class="deep-settings-field"><label for="backup-enabled">Backups enabled</label>{}</div><div class="deep-settings-field"><label for="backup-auto-enabled">Scheduled backups</label>{}</div><div class="deep-settings-field"><label for="backup-interval">Interval minutes</label><input id="backup-interval" name="automatic_interval_minutes" type="number" inputmode="numeric" min="0" step="1" value="{}"></div><div class="deep-settings-field"><label for="backup-keep">Minimum automatic backups to keep</label><input id="backup-keep" name="retention_keep_last" type="number" inputmode="numeric" min="1" max="10000" step="1" value="{}"></div><div class="deep-settings-field"><label for="backup-age">Prune older automatic backups after (days)</label><input id="backup-age" name="retention_max_age_days" type="number" inputmode="numeric" min="0" max="3650" step="1" value="{}"><p class="muted field-help">{} Manual and pre-restore backups are never pruned.</p></div><div class="deep-settings-field"><label for="backup-auto-tor">Automatic backups include Tor keys</label>{}</div><button class="primary" type="submit">Save backup settings</button></form></section>"#,
+        html_escape::encode_double_quoted_attribute(
+            submitted
+                .and_then(|form| form.revision.as_deref())
+                .unwrap_or(revision)
+        ),
         html_escape::encode_double_quoted_attribute(csrf),
         bool_checkbox("backup-enabled", "enabled", values.enabled == "true"),
         bool_checkbox(
@@ -308,6 +322,7 @@ fn backup_retention_settings_round_trip_between_editors() -> anyhow::Result<()> 
     let mut settings = Settings::load(&path)?;
     for days in ["0", "7"] {
         let form = admin::BackupSettingsForm {
+            revision: None,
             csrf: String::new(),
             enabled: "true".into(),
             automatic_enabled: "true".into(),
@@ -322,7 +337,7 @@ fn backup_retention_settings_round_trip_between_editors() -> anyhow::Result<()> 
         let deep = admin::DeepSettingsForm::from_settings(&settings);
         assert_eq!(deep.retention_keep_last, "3");
         assert_eq!(deep.retention_max_age_days, days);
-        let panel = render_automatic_backup_panel("", &settings, None);
+        let panel = render_automatic_backup_panel("", &settings, "revision", None);
         assert!(panel.contains("Set 0 days to keep all automatic backups"));
     }
     Ok(())

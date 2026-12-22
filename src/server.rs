@@ -736,6 +736,7 @@ async fn layout_context(
         instance::InstanceSettings::default()
     });
     Ok(render::LayoutContext {
+        registration_enabled: state.settings.accounts.registration_enabled,
         anonymous_mode_enabled: state.settings.accounts.anonymous_mode_enabled,
         tor_onion_address: state.tor.onion_address(),
         follower_count: counts.map(|(followers, _following)| followers),

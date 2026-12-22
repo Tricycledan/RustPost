@@ -112,6 +112,38 @@ fn small_limits() -> Settings {
 }
 
 #[tokio::test]
+async fn enhanced_poll_rejection_returns_file_bound_descriptions() -> anyhow::Result<()> {
+    let f = Fixture::new(30, 10).await?;
+    let image = png()?;
+    let (body, headers) = super::super::multipart(&[
+        ("csrf", None, f.session.csrf_token.as_bytes()),
+        ("text", None, b"Retry"),
+        ("media", Some("one.png"), &image),
+        ("media", Some("two.png"), &image),
+        ("alt_0", None, b"First <photo>"),
+        ("alt_1", None, b"Second photo"),
+        ("poll_options", None, b"Same\nSame"),
+    ]);
+    let (code, response) = f
+        .request("POST", "/posts", &body, &format!("{headers}{ENHANCED}"))
+        .await?;
+    assert_eq!(code, 400);
+    let (_, json) = response.split_once("\r\n\r\n").context("JSON body")?;
+    let error: serde_json::Value = serde_json::from_str(json)?;
+    assert_eq!(error["field"], "poll_options");
+    let saved = error["saved_descriptions"]
+        .as_str()
+        .context("saved descriptions")?;
+    assert!(saved.contains("First &lt;photo&gt;"));
+    assert!(saved.contains("Second photo"));
+    for name in ["one.png", "two.png"] {
+        assert!(saved.contains(&format!(r#"data-file-name="{name}" data-sha256=""#)));
+    }
+    assert!(!saved.contains(r#"data-sha256="""#));
+    Ok(())
+}
+
+#[tokio::test]
 async fn attachment_rejections_explain_the_fix_and_keep_the_other_fields() -> anyhow::Result<()> {
     let f = Fixture::with_settings(small_limits()).await?;
     let poll = [("poll_options", "First choice\nSecond choice")];

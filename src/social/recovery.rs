@@ -68,7 +68,7 @@ fn mark_deleted(
     if deleted {
         // Explicit moderation can finalize an owner's pending deletion.
         if admin
-            && seconds == 0
+            && (owner != Some(actor) || seconds == 0)
             && tx.execute(
                 "DELETE FROM recoverable_deletions WHERE post_id = ?",
                 [post],

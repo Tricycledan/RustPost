@@ -149,7 +149,7 @@ async fn process_deep_settings(
 
 pub(super) struct SettingsSnapshot {
     pub(super) settings: Settings,
-    revision: String,
+    pub(super) revision: String,
 }
 
 pub(super) async fn load_deep_settings(state: &AppState) -> AppResult<SettingsSnapshot> {

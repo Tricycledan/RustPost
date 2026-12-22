@@ -11,6 +11,7 @@ use chrono::{DateTime, NaiveDateTime, Utc};
 
 #[derive(Debug, Clone)]
 pub struct LayoutContext {
+    pub registration_enabled: bool,
     pub anonymous_mode_enabled: bool,
     pub tor_onion_address: Option<String>,
     pub follower_count: Option<i64>,
@@ -30,6 +31,7 @@ pub struct LayoutContext {
 impl Default for LayoutContext {
     fn default() -> Self {
         Self {
+            registration_enabled: false,
             anonymous_mode_enabled: false,
             tor_onion_address: None,
             follower_count: None,

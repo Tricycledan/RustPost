@@ -165,7 +165,7 @@ pub(super) async fn import_account_form(
         .await?
         .ok_or(AppError::Unauthorized)?;
     let instance = instance::load(&state.pool).await?;
-    let body = if instance.maintenance_mode {
+    let body = if instance.maintenance_mode && !user.is_admin {
         format!(
             r#"<section class="panel"><h1>Import account archive</h1>{}</section>"#,
             render::notice(

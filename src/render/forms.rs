@@ -249,7 +249,7 @@ pub fn composer_with_values(
 {post_text}</textarea>
 <div id="{mention_menu_id}" class="mention-menu" role="listbox" data-mention-menu hidden></div>
 <div class="composer-footer"><label class="composer-file-control" for="{media_id}"><input class="composer-file-input" id="{media_id}" name="media" type="file" multiple accept="{MEDIA_ACCEPT}" aria-label="Attach media" aria-describedby="{media_id}-help" data-composer-media><span class="composer-file-button" aria-hidden="true">{attachment_icon}<span>Attach media</span></span></label></div>
-<div class="composer-media-selection" data-composer-media-selection hidden><span class="composer-media-summary" data-composer-media-summary></span><label class="check-row composer-nsfw" for="{nsfw_id}"><input id="{nsfw_id}" name="nsfw" type="checkbox" value="true" data-composer-nsfw{nsfw_checked}> Mark media as NSFW</label><button class="composer-clear-media" type="button" data-composer-clear-media>Clear</button></div>
+<div class="composer-media-selection" data-composer-media-selection><span class="composer-media-summary" data-composer-media-summary></span><label class="check-row composer-nsfw" for="{nsfw_id}"><input id="{nsfw_id}" name="nsfw" type="checkbox" value="true" data-composer-nsfw{nsfw_checked}> Mark media as NSFW</label><button class="composer-clear-media" type="button" data-composer-clear-media hidden>Clear</button></div>
 </div>
 {media_help}
 {text_error}

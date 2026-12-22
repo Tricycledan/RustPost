@@ -81,10 +81,16 @@ pub fn validate_profile_text(
     settings: &Settings,
 ) -> anyhow::Result<()> {
     if display_name.chars().count() > settings.accounts.max_display_name_len {
-        anyhow::bail!("display name is too long");
+        anyhow::bail!(
+            "Display name must be {} characters or fewer.",
+            settings.accounts.max_display_name_len
+        );
     }
     if bio.chars().count() > settings.accounts.max_bio_len {
-        anyhow::bail!("bio is too long");
+        anyhow::bail!(
+            "Bio must be {} characters or fewer.",
+            settings.accounts.max_bio_len
+        );
     }
     if display_name.chars().any(char::is_control)
         || bio.chars().any(|ch| ch.is_control() && ch != '\n')

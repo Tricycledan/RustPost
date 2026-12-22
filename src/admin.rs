@@ -30,6 +30,7 @@ pub struct DeepSettingsChange {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BackupSettingsForm {
+    pub revision: Option<String>,
     pub csrf: String,
     #[serde(default = "unchecked_backup")]
     pub enabled: String,

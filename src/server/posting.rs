@@ -51,7 +51,7 @@ pub(super) async fn create_post(
         match parse_post_create(&state, &headers, user.as_ref().map(|u| u.id), multipart).await {
             Ok(form) => form,
             Err(error) if enhanced_request(&headers) => {
-                return rejection_json(&error).ok_or(error);
+                return rejection_json(&error, &[]).ok_or(error);
             }
             Err(AppError::BadRequest(message)) => {
                 return bad_request_page(&state, user.as_ref(), &message).await;
@@ -84,7 +84,9 @@ pub(super) async fn create_post(
                 Ok(Redirect::to(&native_redirect).into_response())
             }
         }
-        Err(error) if enhanced_request(&headers) => rejection_json(&error).ok_or(error),
+        Err(error) if enhanced_request(&headers) => {
+            rejection_json(&error, &form.recovered_descriptions(&state.settings)).ok_or(error)
+        }
         Err(error) => {
             let Some((status, message)) = error.correctable() else {
                 return Err(error);
@@ -104,13 +106,17 @@ pub(super) async fn create_post(
     }
 }
 
-/// Enhanced forms keep their input and files, so they only need the reason.
-fn rejection_json(error: &AppError) -> Option<Response> {
+/// Enhanced forms retain the selection, but need the same file identities
+/// as ordinary forms if the author reselects attachments.
+fn rejection_json(error: &AppError, saved: &[render::SavedDescription]) -> Option<Response> {
     let (status, message) = error.correctable()?;
-    let body = error.composer_field().map_or_else(
+    let mut body = error.composer_field().map_or_else(
         || serde_json::json!({ "message": message }),
         |field| serde_json::json!({ "field": field.name(), "message": message }),
     );
+    if !saved.is_empty() {
+        body["saved_descriptions"] = render::saved_descriptions(saved).into();
+    }
     Some((status, [(header::CACHE_CONTROL, "no-store")], Json(body)).into_response())
 }
 
@@ -808,8 +814,11 @@ pub(super) async fn delete_post(
 ) -> AppResult<Response> {
     let user = require_user(&state, &headers).await?;
     validate_csrf(&state.pool, &headers, &form.csrf).await?;
-    let preview = match delete_preview(&state.pool, user.id, user.is_admin, id).await {
-        Ok(preview) => preview,
+    let parent = match delete_preview(&state.pool, user.id, user.is_admin, id).await {
+        Ok(preview) => preview.parent_post_id,
+        // The author may have deleted the post since the confirmation page opened.
+        // Moderation must still reach the transaction that closes the undo window.
+        Err(AppError::NotFound) if user.is_admin => None,
         Err(AppError::NotFound) => {
             let target = safe_delete_return_target(&form.return_to, id)
                 .unwrap_or_else(|| "/home".to_owned());
@@ -833,7 +842,7 @@ pub(super) async fn delete_post(
     if outcome == DeleteOutcome::Recoverable {
         return Ok(Redirect::to("/settings/deleted-posts").into_response());
     }
-    let fallback = preview.parent_post_id.map_or_else(
+    let fallback = parent.map_or_else(
         || "/home".to_owned(),
         |parent_id| format!("/posts/{parent_id}#post-{parent_id}"),
     );

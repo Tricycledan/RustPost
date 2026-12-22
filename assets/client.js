@@ -784,6 +784,8 @@ function updateComposerMedia(input) {
   }
   if (selection) {
     selection.hidden = !hasMedia;
+    const clear = selection.querySelector("[data-composer-clear-media]");
+    if (clear) clear.hidden = !hasMedia;
   }
   if (nsfw && !hasMedia) {
     nsfw.checked = false;
@@ -1145,6 +1147,13 @@ document.addEventListener("submit", async (event) => {
       }
       if (composer && response.headers.get("content-type")?.includes("application/json")) {
         const error = await response.json();
+        if (error.saved_descriptions) {
+          // Keep the live fields until reselection. The server-rendered backup
+          // also covers submitting again before file hashing finishes.
+          form.querySelector("[data-saved-descriptions]")?.remove();
+          form.querySelector("[data-image-descriptions]").insertAdjacentHTML("beforebegin", error.saved_descriptions);
+          form.querySelector("[data-saved-descriptions]").hidden = true;
+        }
         if (!showComposerFieldError(form, error.field, error.message)) {
           showFormError(form, error.message || enhancedErrorMessage(response.status));
         }
