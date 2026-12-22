@@ -369,7 +369,10 @@ pub(super) async fn settings_page(
     let blocked_confirmation = confirmation("blocked-users");
     let muted_confirmation = confirmation("muted-users");
     let word_confirmation = confirmation("muted-words");
-    let password_confirmation = confirmation("password");
+    let mut password_confirmation = confirmation("password");
+    if matches!(saved, Some(SettingsSave::Password)) && enrollment.is_some() {
+        password_confirmation.push_str(render::RECOVERY_STILL_ON);
+    }
     let notice_html =
         notice.map_or_else(String::new, |(kind, message)| render::notice(kind, message));
     let password_hint = if state.settings.accounts.min_password_length == 0 {

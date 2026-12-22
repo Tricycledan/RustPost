@@ -347,7 +347,8 @@ pub use accounts::{
 
 mod recovery;
 pub(crate) use recovery::{
-    password_reset_form, recovery_phrase_page, recovery_settings_panel, recovery_setup_page,
+    RECOVERY_STILL_ON, password_reset_form, recovery_phrase_page, recovery_settings_panel,
+    recovery_setup_page,
 };
 mod settings;
 pub(crate) use settings::{SettingsProfile, profile_editor};

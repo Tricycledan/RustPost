@@ -216,6 +216,43 @@ async fn a_page_failure_never_stores_a_phrase_nobody_saw() -> anyhow::Result<()>
 }
 
 #[tokio::test]
+async fn a_password_change_reminds_enrolled_users_that_the_phrase_still_works() -> anyhow::Result<()>
+{
+    const REMINDER: &str = r#"data-testid="recovery-still-on""#;
+    let f = Fixture::with_settings(open_settings()).await?;
+    let change = async |current: &str, new: &str| {
+        let fields = encode(&[
+            ("csrf", &f.session.csrf_token),
+            ("current_password", current),
+            ("new_password", new),
+            ("confirm_new_password", new),
+        ]);
+        let (status, response) = f.form("/settings/password", &fields, "").await?;
+        assert_eq!(status, 303);
+        assert!(response.contains("location: /settings?saved=password#password\r\n"));
+        let (_, page) = f
+            .request("GET", "/settings?saved=password", &[], "")
+            .await?;
+        assert!(page.contains("Password changed."));
+        anyhow::Ok(page)
+    };
+    // Accounts without a phrase see only the usual confirmation.
+    assert!(!change(PASSWORD, NEW_PASSWORD).await?.contains(REMINDER));
+    let phrase = f.enroll(NEW_PASSWORD).await?;
+    let page = change(NEW_PASSWORD, PASSWORD).await?;
+    assert!(page.contains(REMINDER));
+    assert!(!page.contains(&phrase));
+    // It belongs to the password change, not to every visit or other saves.
+    for path in ["/settings", "/settings?saved=username"] {
+        let (_, page) = f.request("GET", path, &[], "").await?;
+        assert!(!page.contains(REMINDER), "{path}");
+    }
+    // The reminder is true.
+    assert_eq!(f.reset("csrfuser", &phrase, NEW_PASSWORD).await?.0, 303);
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_correct_phrase_resets_once_and_revokes_every_session() -> anyhow::Result<()> {
     let f = Fixture::with_settings(open_settings()).await?;
     let other = auth::create_session(&f.state.pool, f.user_id).await?;

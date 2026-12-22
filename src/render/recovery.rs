@@ -8,6 +8,10 @@ use crate::recovery::{Enrollment, Phrase, word_list};
 
 const WALLET_WARNING: &str = "Never enter a cryptocurrency wallet seed here. RustPost phrases have nothing to do with wallets, and this site will never ask for a wallet seed.";
 
+/// Shown after a password change, which leaves the phrase valid. Someone who
+/// knew the old password could have created a phrase the owner never saw.
+pub const RECOVERY_STILL_ON: &str = r#"<section class="notice info" role="status" data-testid="recovery-still-on"><p>Your recovery phrase still works. Replace it if someone else may have seen it, or turn it off if you didn't create it.</p><p><a href="/settings/recovery-phrase">Replace or turn off your recovery phrase</a></p></section>"#;
+
 fn current_password_field(id: &str) -> String {
     format!(
         r#"<label for="{id}">Current password</label><div class="password-control"><input id="{id}" name="current_password" type="password" autocomplete="current-password" required><button type="button" class="password-toggle" data-password-toggle="{id}" aria-label="Show password">Show</button></div>"#

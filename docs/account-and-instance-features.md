@@ -107,7 +107,7 @@ If the reset is refused, the page does not say whether the username or the phras
 
 ### Replace it or turn it off
 
-Both are in **Settings → Recovery phrase** and need your current password. The old phrase stops working immediately. Changing your password in Settings leaves the phrase working, so replace the phrase as well if someone may have seen it.
+Both are in **Settings → Recovery phrase** and need your current password. The old phrase stops working immediately. Changing your password in Settings leaves the phrase working, and the confirmation reminds you of that. Replace the phrase as well if someone may have seen it, or turn it off if you did not create it.
 
 See the [recovery phrase rules](account-reference.md#recovery-phrases-81) for the details.
 

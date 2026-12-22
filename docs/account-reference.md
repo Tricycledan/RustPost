@@ -324,7 +324,8 @@ RustPost is non-federated and does not invent remote accounts.
   suspension ends. A reset does not lift an administrator's required password
   change or cancel a pending deletion.
 - Changing the password in Settings, or with the operator's
-  `reset-admin-password` commands, leaves the phrase valid.
+  `reset-admin-password` commands, leaves the phrase valid. The confirmation in
+  Settings says so when a phrase is on.
 - Personal exports never contain the phrase or its verifier. Full-site backups
   contain verifiers. Restoring one brings back the passwords and phrases that
   were valid when it was made, including phrases since used or replaced.
