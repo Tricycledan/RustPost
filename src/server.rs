@@ -47,6 +47,8 @@ pub struct AppState {
     pub pool: SqlitePool,
     #[cfg(test)]
     delete_preview_barrier: Arc<std::sync::OnceLock<tokio::sync::Barrier>>,
+    #[cfg(test)]
+    recovery_reset_barrier: Arc<std::sync::OnceLock<tokio::sync::Barrier>>,
     pub update_discovery: Arc<tokio::sync::Mutex<Option<crate::updates::Discovery>>>,
     configuration_write_lock: Arc<tokio::sync::Mutex<()>>,
     pub settings: Settings,
@@ -74,6 +76,8 @@ impl AppState {
             pool,
             #[cfg(test)]
             delete_preview_barrier: Arc::default(),
+            #[cfg(test)]
+            recovery_reset_barrier: Arc::default(),
             update_discovery: Arc::new(tokio::sync::Mutex::new(None)),
             configuration_write_lock: Arc::new(tokio::sync::Mutex::new(())),
             settings,
@@ -247,6 +251,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .merge(posting::routes())
         .merge(profiles::routes())
         .merge(settings::routes())
+        .merge(recovery_routes::routes())
         .merge(portability_routes::routes(import_body_limit))
         .merge(timelines::routes())
         .merge(notification_routes::routes())
@@ -935,6 +940,7 @@ mod posting;
 mod profiles;
 use profiles::account_list_next_link;
 mod portability_routes;
+mod recovery_routes;
 mod settings;
 
 mod post_actions;

@@ -283,10 +283,16 @@ fn remove_session_cookie(headers: &mut HeaderMap) {
     }
 }
 
+/// Forms that work without a session. A session cookie cannot vouch for them, so
+/// they always need positive provenance, and a stale cookie must not block them.
+fn signed_out_form(path: &str) -> bool {
+    matches!(path, "/login" | "/register" | "/reset-password")
+}
+
 /// Enforce one provenance policy for every mutation before body extraction.
 /// Token-protected sessions may omit privacy-stripped provenance; malformed or
 /// explicitly foreign evidence never receives that exception. Login,
-/// registration and anonymous posting require positive provenance themselves.
+/// registration, password reset and anonymous posting require positive provenance themselves.
 pub async fn request_guard(
     State(state): State<Arc<AppState>>,
     mut request: Request,
@@ -324,8 +330,7 @@ pub async fn request_guard(
         None
     };
     if mutation {
-        let allow_missing =
-            session.is_some() && !matches!(request.uri().path(), "/login" | "/register");
+        let allow_missing = session.is_some() && !signed_out_form(request.uri().path());
         match check_provenance(request.headers(), &authority, https) {
             Ok(()) => {}
             Err(Rejection::Missing) if allow_missing => {}
@@ -340,7 +345,7 @@ pub async fn request_guard(
         match crate::auth::current_user(&state.pool, request.headers()).await {
             Ok(Some(_)) => {}
             Ok(None) => {
-                if mutation && !matches!(request.uri().path(), "/login" | "/register") {
+                if mutation && !signed_out_form(request.uri().path()) {
                     return AppError::Unauthorized.into_response();
                 }
                 // A stale browser cookie must not make public pages fail or

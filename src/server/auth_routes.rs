@@ -12,8 +12,24 @@ pub(super) fn routes() -> Router<Arc<AppState>> {
         .route("/logout", post(logout))
 }
 
-pub(super) async fn login_form(State(state): State<Arc<AppState>>) -> Html<String> {
-    let body = render::login_form("", None);
+#[derive(Deserialize)]
+pub(super) struct LoginQuery {
+    reset: Option<String>,
+}
+
+pub(super) async fn login_form(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<LoginQuery>,
+) -> Html<String> {
+    let notice = if query.reset.as_deref() == Some("1") {
+        render::notice(
+            "success",
+            "If you just reset your password, log in with the new one. You are signed out everywhere, and your recovery phrase has been used. Create a new phrase in Settings.",
+        )
+    } else {
+        String::new()
+    };
+    let body = format!("{notice}{}", render::login_form("", None));
     let context = layout_context(&state, None).await.unwrap_or_default();
     Html(render::layout_with_context(
         None,
@@ -25,24 +41,36 @@ pub(super) async fn login_form(State(state): State<Arc<AppState>>) -> Html<Strin
     ))
 }
 
+/// Identifies who a password or recovery attempt is counted against. Onion
+/// visitors have no usable address, so they share a budget per username. Both
+/// forms stay in memory: see the prefixes in `rate_limit`.
+pub(super) fn credential_actor(
+    security: csrf::RequestSecurity,
+    peer: SocketAddr,
+    username: &str,
+) -> String {
+    if security.onion {
+        format!(
+            "tor-login:{}",
+            auth::hash_token(&username.trim().to_ascii_lowercase())
+        )
+    } else {
+        ip_actor(SocketAddr::new(
+            security.client_ip.unwrap_or_else(|| peer.ip()),
+            peer.port(),
+        ))
+    }
+}
+
 pub(super) async fn login(
     State(state): State<Arc<AppState>>,
     Extension(security): Extension<csrf::RequestSecurity>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     Form(form): Form<AuthForm>,
 ) -> AppResult<Response> {
-    let addr = SocketAddr::new(security.client_ip.unwrap_or_else(|| addr.ip()), addr.port());
-    let actor = if security.onion {
-        format!(
-            "tor-login:{}",
-            auth::hash_token(&form.username.trim().to_ascii_lowercase())
-        )
-    } else {
-        ip_actor(addr)
-    };
     let attempts = rate_limit::Limit::new(
         rate_limit::Scope::FailedLogin,
-        actor,
+        credential_actor(security, addr, &form.username),
         state.settings.moderation.failed_login_attempts_per_15m,
     )
     .preflight(&state.pool)

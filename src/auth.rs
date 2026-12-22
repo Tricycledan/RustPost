@@ -161,25 +161,50 @@ pub async fn login(
     if !verify_password_async(password.to_owned(), row.1.clone()).await? {
         return Ok(Err(LoginFailure::InvalidPassword));
     }
-    create_session(pool, row.0).await.map(Ok)
+    Ok(create_verified_session(pool, row.0, row.1)
+        .await?
+        .ok_or(LoginFailure::InvalidPassword))
 }
 
 pub async fn create_session(pool: &SqlitePool, user_id: i64) -> anyhow::Result<Session> {
+    insert_session(pool, user_id, None)
+        .await?
+        .context("session was not created")
+}
+
+/// Creates a session only while the verified password is still the current one.
+/// Otherwise a login that overlaps a password reset could outlive the reset's
+/// revocation of every session.
+async fn create_verified_session(
+    pool: &SqlitePool,
+    user_id: i64,
+    verified_hash: String,
+) -> anyhow::Result<Option<Session>> {
+    insert_session(pool, user_id, Some(verified_hash)).await
+}
+
+async fn insert_session(
+    pool: &SqlitePool,
+    user_id: i64,
+    verified_hash: Option<String>,
+) -> anyhow::Result<Option<Session>> {
     let token = secure_token();
     let csrf_token = session_csrf_token(&token);
     let expires_at = Utc::now() + Duration::days(30);
     let token_hash = hash_token(&token);
     let csrf_hash = hash_token(&csrf_token);
     let expires_at = expires_at.to_rfc3339();
-    pool.call(move |conn| {
-        conn.execute(
-            "INSERT INTO sessions (user_id, token_hash, csrf_token_hash, expires_at) VALUES (?, ?, ?, ?)",
-            params![user_id, token_hash, csrf_hash, expires_at],
-        )?;
-        Ok(())
-    })
-    .await?;
-    Ok(Session { token, csrf_token })
+    let inserted = pool
+        .call(move |conn| {
+            Ok(conn.execute(
+                "INSERT INTO sessions (user_id, token_hash, csrf_token_hash, expires_at)
+                 SELECT ?1, ?2, ?3, ?4
+                 WHERE ?5 IS NULL OR EXISTS(SELECT 1 FROM users WHERE id = ?1 AND password_hash = ?5)",
+                params![user_id, token_hash, csrf_hash, expires_at, verified_hash],
+            )?)
+        })
+        .await?;
+    Ok((inserted == 1).then_some(Session { token, csrf_token }))
 }
 
 /// Deletes sessions that expired or were revoked more than `grace_days` ago.
@@ -216,6 +241,18 @@ pub async fn verify_user_password(
     user_id: i64,
     password: &str,
 ) -> anyhow::Result<bool> {
+    Ok(verified_password_hash(pool, user_id, password)
+        .await?
+        .is_some())
+}
+
+/// Returns the stored hash the password matched, so a later transaction can
+/// check that the password has not changed since.
+pub(crate) async fn verified_password_hash(
+    pool: &SqlitePool,
+    user_id: i64,
+    password: &str,
+) -> anyhow::Result<Option<String>> {
     let hash: Option<String> = pool
         .call(move |conn| {
             conn.query_row(
@@ -228,9 +265,10 @@ pub async fn verify_user_password(
         })
         .await?;
     let Some(hash) = hash else {
-        return Ok(false);
+        return Ok(None);
     };
-    verify_password_async(password.to_owned(), hash).await
+    let matched = verify_password_async(password.to_owned(), hash.clone()).await?;
+    Ok(matched.then_some(hash))
 }
 
 /// Argon2id hashing is intentionally CPU and memory heavy; run it on the
@@ -240,6 +278,13 @@ pub async fn verify_user_password(
 pub(crate) struct PasswordWorkBusy;
 
 static PASSWORD_WORK: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
+/// Holds every hashing slot, so a test can see which requests need one.
+#[cfg(test)]
+pub(crate) async fn occupy_password_work() -> anyhow::Result<tokio::sync::SemaphorePermit<'static>>
+{
+    Ok(PASSWORD_WORK.acquire_many(2).await?)
+}
 
 pub async fn hash_password_async(password: String) -> anyhow::Result<String> {
     let permit = tokio::time::timeout(std::time::Duration::from_secs(30), PASSWORD_WORK.acquire())
@@ -253,7 +298,10 @@ pub async fn hash_password_async(password: String) -> anyhow::Result<String> {
     .context("password hashing task failed")?
 }
 
-async fn verify_password_async(password: String, encoded_hash: String) -> anyhow::Result<bool> {
+pub(crate) async fn verify_password_async(
+    password: String,
+    encoded_hash: String,
+) -> anyhow::Result<bool> {
     let permit = tokio::time::timeout(std::time::Duration::from_secs(30), PASSWORD_WORK.acquire())
         .await
         .map_err(|_| PasswordWorkBusy)??;
@@ -475,4 +523,32 @@ pub fn secure_token() -> String {
     let mut token = Uuid::new_v4().simple().to_string();
     token.push_str(&Uuid::new_v4().simple().to_string());
     token
+}
+
+#[tokio::test]
+async fn a_login_verified_before_a_password_change_gets_no_session() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let paths = crate::runtime::RuntimePaths::from_data_dir(directory.path().join("data"));
+    paths.ensure()?;
+    let pool = crate::db::connect(&paths.database_path).await?;
+    crate::db::migrate(&pool).await?;
+    let settings = Settings::default();
+    let user = register_user(&pool, &settings, "overlap", "synthetic-password", false).await?;
+    let verified = verified_password_hash(&pool, user, "synthetic-password")
+        .await?
+        .context("password did not match")?;
+    assert!(
+        create_verified_session(&pool, user, verified.clone())
+            .await?
+            .is_some()
+    );
+    // The reset commits between the login's password check and its session.
+    pool.call(|conn| Ok(conn.execute("UPDATE users SET password_hash = 'changed'", [])?))
+        .await?;
+    assert!(
+        create_verified_session(&pool, user, verified)
+            .await?
+            .is_none()
+    );
+    Ok(())
 }

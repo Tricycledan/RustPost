@@ -4,11 +4,12 @@ use crate::{db, runtime::RuntimePaths};
 const NOW: i64 = 1_800_000_000;
 
 // These persisted keys and configured units are part of the upgrade contract.
-const CASES: [(Scope, &str, i64); 7] = [
+const CASES: [(Scope, &str, i64); 8] = [
     (Scope::Post, "post", 60),
     (Scope::Reply, "reply", 60),
     (Scope::Repost, "repost", 60),
     (Scope::FailedLogin, "failed_login", 900),
+    (Scope::PasswordReset, "password_reset", 900),
     (Scope::Registration, "registration", 86_400),
     (Scope::AnonymousPost, "anonymous_post", 3_600),
     (Scope::UpdateCheck, "update_check", 900),

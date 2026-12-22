@@ -22,6 +22,7 @@ pub mod logging;
 pub mod media;
 pub mod portability;
 pub mod rate_limit;
+mod recovery;
 pub mod registration_captcha;
 mod rejection;
 pub mod render;

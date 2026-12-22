@@ -852,7 +852,8 @@ reposts_per_minute = {reposts_per_minute}
 # Account creations allowed per client IP per day.
 account_creations_per_ip_per_day = {account_creations_per_ip_per_day}
 
-# Failed login attempts allowed per client IP per 15 minutes.
+# Failed login attempts allowed per client IP per 15 minutes. Password reset
+# attempts have a separate count with the same limit.
 failed_login_attempts_per_15m = {failed_login_attempts_per_15m}
 
 # Anonymous posts allowed per client IP per hour.

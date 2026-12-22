@@ -158,17 +158,19 @@ pub enum Scope {
     Reply,
     Repost,
     FailedLogin,
+    PasswordReset,
     Registration,
     AnonymousPost,
     UpdateCheck,
 }
 
 impl Scope {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::Post,
         Self::Reply,
         Self::Repost,
         Self::FailedLogin,
+        Self::PasswordReset,
         Self::Registration,
         Self::AnonymousPost,
         Self::UpdateCheck,
@@ -178,7 +180,7 @@ impl Scope {
     pub const fn window_secs(self) -> i64 {
         match self {
             Self::Post | Self::Reply | Self::Repost => 60,
-            Self::FailedLogin | Self::UpdateCheck => 15 * 60,
+            Self::FailedLogin | Self::PasswordReset | Self::UpdateCheck => 15 * 60,
             Self::Registration => 24 * 60 * 60,
             Self::AnonymousPost => 60 * 60,
         }
@@ -191,6 +193,7 @@ impl Scope {
             Self::Reply => "reply",
             Self::Repost => "repost",
             Self::FailedLogin => "failed_login",
+            Self::PasswordReset => "password_reset",
             Self::Registration => "registration",
             Self::AnonymousPost => "anonymous_post",
             Self::UpdateCheck => "update_check",

@@ -9,6 +9,7 @@ mod composer_errors;
 mod media_names;
 mod post_settings;
 mod rate_limits;
+mod recovery;
 
 fn png() -> anyhow::Result<Vec<u8>> {
     Ok(base64::engine::general_purpose::STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO/aY9sAAAAASUVORK5CYII=")?)

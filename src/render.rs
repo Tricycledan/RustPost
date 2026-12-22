@@ -345,5 +345,9 @@ pub use accounts::{
     released_username_profile_note, thread_back_control, username_history_note,
 };
 
+mod recovery;
+pub(crate) use recovery::{
+    password_reset_form, recovery_phrase_page, recovery_settings_panel, recovery_setup_page,
+};
 mod settings;
 pub(crate) use settings::{SettingsProfile, profile_editor};
