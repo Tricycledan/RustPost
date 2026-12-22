@@ -4,7 +4,7 @@ Start RustPost, sign in as your administrator, and open **Admin**. You can manag
 
 [All guides](README.md) · [Settings](#configuration) · [Backups](#backup-and-restore) · [Commands](#cli-reference) · [Public deployment](deployment.md) · [Updates](software-updates.md)
 
-This guide describes **v1.2.0**. Older v1.0.0 differs in some operational behavior; in particular, v1.1.0 requires restoring with the server stopped.
+This guide describes **v1.3.0**. Older v1.0.0 differs in some operational behavior; in particular, v1.1.0 requires restoring with the server stopped.
 
 ## Everyday administration
 

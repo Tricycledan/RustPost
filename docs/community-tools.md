@@ -1,6 +1,6 @@
-# Drafts, conversations, and reliable posting in 1.2.0
+# Drafts, conversations, and reliable posting in 1.3.0
 
-These features are prepared on `dev` for 1.2.0. Check the published release page before downloading; a version bump does not publish a release.
+This guide covers current posting and community tools in RustPost 1.3.0, including features introduced in earlier releases.
 
 ## Save or schedule a post
 

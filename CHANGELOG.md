@@ -2,16 +2,35 @@
 
 For installation, start with [Getting started](docs/getting-started.md). Entries below record changes for their own versions; use the [current guides](docs/README.md) for current behavior.
 
-## Unreleased
+## v1.3.0 - Account recovery, privacy, and safer operations
 
-- You can now recover from a forgotten password with an optional 12-word recovery phrase. Turn it on in **Settings → Recovery phrase**, save the words or download them as a `.txt` file, then use **Forgot your password?** on the login page if you need them. Each phrase works once and is shown only when created. A reset signs you out everywhere. If you lose both your password and your phrase, there is no self-service recovery. See [Recover a forgotten password](docs/account-and-instance-features.md#recover-a-forgotten-password).
-- The database moves to schema 7 to store recovery phrase verifiers. Save a full-site backup before upgrading, because older versions cannot open the upgraded database. Existing accounts are not enrolled and keep their passwords. The failed-login limit now also covers password resets, with a separate count.
-- Post and draft forms now separate problems you can fix from server failures. File, quota, poll and rate-limit problems show a specific reason and keep what you typed. Storage and database failures show a general error without internal details. Oversized files now return HTTP 413, a full media queue returns 503, and internal failures return 500 instead of 400.
-- Retrying a published post or saved draft no longer creates a duplicate when the repeated attachment is refused, for example because the first copy filled your quota. Rejected draft edits keep the NSFW choice.
-- Rejected post and draft forms keep new image descriptions with the file each was written for. A description is used again only when a file with the same name and contents is selected, so removing, replacing or reordering files cannot attach it to the wrong image.
-- The post and draft forms explain that readers may receive the original file, including hidden details, and that conversion is not guaranteed to remove them.
-- Both attachment pickers now offer `.md` files and no longer ask for an image description for them.
-- Automatic backup retention now protects the newest configured minimum and removes only additional backups older than the configured age. Setting the age to zero keeps all automatic backups. More archives may remain on disk after this fix, so check free space.
+### Accounts and posting
+
+- Recover a forgotten password with an optional 12-word recovery phrase. Enable it in **Settings → Recovery phrase**, save the words or download them as a text file, then enter them on the reset page or load the saved file. Each phrase is shown only when created and works once. Resetting your password signs you out everywhere; losing both the password and phrase leaves no self-service recovery. Existing accounts keep their passwords and are not enrolled automatically.
+- Read uploaded Markdown files in a styled, on-demand preview with a separate original download. The preview respects post access permissions and disallows raw HTML and remote images. Both post and draft attachment pickers accept Markdown without asking for an image description.
+- Reply to, quote, repost, and like visible anonymous posts where instance settings permit those actions. Interaction settings now apply consistently to the interface and server, while preserving permitted undo.
+- Post and draft forms report specific validation, quota, poll, and rate-limit problems while preserving entered content. Storage and database failures return general errors without exposing internal details. Oversized uploads return HTTP 413 and a full media queue returns HTTP 503.
+- Retried submissions preserve existing posts or drafts instead of duplicating them or losing NSFW choices. Image descriptions stay with the corresponding unchanged files even if a rejected submission requires reselection or reordering. The NSFW control works without JavaScript.
+- Overlong profile names and biographies show validation messages instead of server errors. The Register link is hidden when registration is closed.
+
+### Privacy, moderation, and media
+
+- Visitor IP addresses and identifying connection details are not written to request logs or persistent address-throttle records. Address-based rate limits use process memory only, and upgrades remove old address-throttle records from the live database. RustPost does not send visitor identifying connection data outside the operator's hosting setup and has no telemetry or automatic vendor update checks.
+- New uploaded, imported, and derived media use opaque filenames. Owner-only media responses and access failures are not stored by caches. Original attachments can still contain embedded details; the composer explains why conversion is not a guarantee of metadata removal.
+- Administrator post deletion remains final even when an author has already deleted the post and would otherwise be able to undo it. Administrators retain access to account archive imports during maintenance.
+- Rate-limit scopes use their configured windows for admission and expiry, including a separate password-reset limit. Improved media-family validation, processing status, retry handling, and FFmpeg encoder/muxer checks make conversion failures easier to identify.
+
+### Backups, storage, and reliability
+
+- Automatic backup retention protects the configured newest minimum and prunes only additional eligible archives older than the configured age. A zero maximum age keeps all automatic backups, so monitor free space. Stale Backups forms cannot overwrite newer retention settings saved through Deep Settings; storage limits are written to the correct settings table.
+- Improved offline restore and SQLite relocation handle interrupted moves, overlapping ownership, cross-root restores, and rollback failures without silently mixing database files. Account export protection lasts through the final download read.
+- Committed media deletion cleanup is recorded durably and checks current ownership before replay, protecting live attachments. Backup snapshot leases are released before notifying callers; disk headroom checks refresh capacity without unnecessary media scans.
+- Reorganized server startup, supervision, configuration, HTTP errors, admin routes, and rendering. Updated Arti and other Rust dependencies, strengthened Rustfmt 2024 and lint checks, and improved worker and onion-transfer shutdown handling. The Docker build no longer requires an obsolete vendored input, and CI checks the tracked build inputs.
+
+### Upgrade notes
+
+- Back up the complete site before upgrading. The current database uses schema 7, including the schema 6 media-cleanup queue and schema 7 recovery phrase verifiers. Older binaries cannot open the upgraded database; rollback requires a matching older binary and a compatible pre-upgrade full-site backup.
+- Full-site backup and account archive formats remain version 1. Read the [upgrade guide](docs/software-updates.md), [backup and restore guide](docs/operator-guide.md#backup-and-restore), and [privacy notes](README.md#privacy-and-outbound-connections) before updating.
 
 ## v1.2.0 - Community tools and reliable operations
 
