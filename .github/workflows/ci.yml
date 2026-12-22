@@ -59,7 +59,7 @@ jobs:
             binary_suffix: ""
             asset_suffix: macos-intel
           - target: aarch64-apple-darwin
-            runner: macos-15
+            runner: macos-26
             binary_suffix: ""
             asset_suffix: macos-apple-silicon
           - target: x86_64-unknown-linux-gnu
