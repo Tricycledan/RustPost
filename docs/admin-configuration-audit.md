@@ -95,7 +95,7 @@ All entries below live in `settings.toml` under their canonical section/key. Non
 | `moderation.replies_per_minute` | `i64` | `10` | No | server | Restart required; Replies per account per minute; values of 0 or less block replies. |
 | `moderation.reposts_per_minute` | `i64` | `10` | No | server | Restart required; Reposts per account per minute; values of 0 or less block reposts. |
 | `moderation.account_creations_per_ip_per_day` | `i64` | `3` | No | server | Restart required; Registrations per client IP per day; values of 0 or less block registration. |
-| `moderation.failed_login_attempts_per_15m` | `i64` | `10` | No | server | Restart required; Failed logins per client IP per 15 minutes; values of 0 or less block login. |
+| `moderation.failed_login_attempts_per_15m` | `i64` | `10` | No | server | Restart required; Failed logins, and separately password resets, per client IP per 15 minutes; values of 0 or less block both. |
 | `moderation.anonymous_posts_per_ip_per_hour` | `i64` | `10` | No | server | Restart required; Anonymous posts per client IP per hour; values of 0 or less block posting. |
 | `admin.create_admin_on_first_boot` | `bool` | `true` | No | cli: first-admin interactive bootstrap | Restart required; Prompt for an administrator at startup only when no administrator exists. |
 | `backup.enabled` | `bool` | `true` | Yes | server, backup, tor, cli | Live / next scheduler check; Allow manual backups and scheduled backups. |
