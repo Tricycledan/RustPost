@@ -1,7 +1,9 @@
 use crate::config::Settings;
 
+/// Reserved for the first administrator; see [`normalize_admin_username`].
+pub(crate) const FIRST_ADMIN_USERNAME: &str = "admin";
+
 const RESERVED_USERNAMES: &[&str] = &[
-    "admin",
     "api",
     "assets",
     "auth",
@@ -18,6 +20,21 @@ const RESERVED_USERNAMES: &[&str] = &[
 /// # Errors
 /// Returns an error for an empty, oversized, reserved, or malformed username.
 pub fn normalize_username(username: &str, max_len: usize) -> anyhow::Result<String> {
+    let normalized = normalize_admin_username(username, max_len)?;
+    if normalized == FIRST_ADMIN_USERNAME {
+        anyhow::bail!("username is reserved");
+    }
+    Ok(normalized)
+}
+
+/// Applies the shared username rules but accepts `admin`.
+///
+/// This does not grant the name. Account creation must still confirm, in the
+/// transaction that inserts the account, that no administrator exists.
+///
+/// # Errors
+/// Returns an error for an empty, oversized, malformed, or otherwise reserved username.
+pub fn normalize_admin_username(username: &str, max_len: usize) -> anyhow::Result<String> {
     let trimmed = username.trim();
     if trimmed.is_empty() {
         anyhow::bail!("username cannot be empty");

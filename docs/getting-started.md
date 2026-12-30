@@ -32,7 +32,7 @@ The first start creates a `rustpost-data` folder beside the app when you run the
 
 ## Create your administrator
 
-In an interactive terminal, first startup asks for an administrator when none exists. Enter your username, an optional display name if offered, and a unique password. The default minimum password length is 10 characters. Hidden prompts show no password characters; enter it again when asked to confirm.
+In an interactive terminal, first startup asks for an administrator when none exists. Enter your username, an optional display name if offered, and a unique password. The first administrator may use the name `admin`; it stays reserved for every other account. The prompt shows the minimum password length, 10 characters by default, and checks it before asking you to confirm. Hidden prompts show no password characters.
 
 There is no default administrator password. If the process starts without prompting, use a second terminal in the same folder:
 

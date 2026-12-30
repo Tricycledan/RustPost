@@ -300,7 +300,8 @@ fn apply_follows(
     let mut follows_pending = 0usize;
     let mut follows_skipped = 0usize;
     for follow in follows {
-        let Ok(normalized) = normalize_username(&follow.username, max_username_len) else {
+        // This only looks up an existing account, which may be the first administrator.
+        let Ok(normalized) = normalize_admin_username(&follow.username, max_username_len) else {
             follows_skipped += 1;
             continue;
         };
@@ -554,4 +555,30 @@ pub(super) fn hex_lower(bytes: &[u8]) -> String {
         encoded.push(char::from(HEX[usize::from(byte & 0x0f)]));
     }
     encoded
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn imported_follows_can_target_the_first_administrator() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let paths = RuntimePaths::from_data_dir(directory.path().join("data"));
+    paths.ensure()?;
+    let pool = crate::db::connect(&paths.database_path).await?;
+    crate::db::migrate(&pool).await?;
+    let settings = Settings::default();
+    let password = "synthetic-password";
+    crate::auth::register_user(&pool, &settings, "admin", password, true).await?;
+    let user = crate::auth::register_user(&pool, &settings, "reader", password, false).await?;
+    let follows = [FollowDocument {
+        username: "admin".to_owned(),
+        created_at: "2026-01-01T00:00:00Z".to_owned(),
+    }];
+    let counts = pool
+        .call(move |conn| {
+            let tx = conn.transaction()?;
+            apply_follows(&tx, user, settings.accounts.max_username_len, &follows)
+        })
+        .await?;
+    assert_eq!(counts, (1, 0, 0));
+    Ok(())
 }

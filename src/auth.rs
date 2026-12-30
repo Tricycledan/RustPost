@@ -11,7 +11,9 @@ use uuid::Uuid;
 
 use crate::config::Settings;
 use crate::db::SqlitePool;
-use crate::validation::{normalize_username, validate_password};
+use crate::validation::{
+    FIRST_ADMIN_USERNAME, normalize_admin_username, normalize_username, validate_password,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Theme {
@@ -93,7 +95,12 @@ pub async fn register_user(
     password: &str,
     is_admin: bool,
 ) -> anyhow::Result<i64> {
-    let normalized = normalize_username(username, settings.accounts.max_username_len)?;
+    let normalize = if is_admin {
+        normalize_admin_username
+    } else {
+        normalize_username
+    };
+    let normalized = normalize(username, settings.accounts.max_username_len)?;
     validate_password(password, settings)?;
     let hash = hash_password_async(password.to_owned()).await?;
     let username = username.trim().to_owned();
@@ -117,6 +124,11 @@ pub async fn register_user(
             .is_some();
         if current_taken || historical_taken {
             anyhow::bail!(USERNAME_TAKEN_MESSAGE);
+        }
+        // Administrator validation accepts this name, so the first-administrator rule is
+        // enforced here. The transaction covers one created while setup was prompting.
+        if normalized == FIRST_ADMIN_USERNAME && crate::admin::count_admins(&tx)? > 0 {
+            anyhow::bail!("username is reserved for the first administrator");
         }
         let inserted = tx.execute(
             "INSERT INTO users (username, normalized_username, password_hash, display_name, is_admin) VALUES (?, ?, ?, ?, ?)",
@@ -638,4 +650,49 @@ async fn a_password_change_cannot_overwrite_a_reset_that_finished_first() -> any
     assert_eq!(stored, ("reset".to_owned(), true));
     assert!(stale.is_err());
     store_changed_password(&pool, user, "reset".to_owned(), "next".to_owned(), None).await
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn only_the_first_administrator_may_take_the_admin_name() -> anyhow::Result<()> {
+    const PASSWORD: &str = "synthetic-password";
+    let directory = tempfile::tempdir()?;
+    let paths = crate::runtime::RuntimePaths::from_data_dir(directory.path().join("data"));
+    paths.ensure()?;
+    let pool = crate::db::connect(&paths.database_path).await?;
+    crate::db::migrate(&pool).await?;
+    let settings = Settings::default();
+    // An ordinary account never qualifies, even while there is no administrator.
+    for name in ["admin", " Admin "] {
+        assert!(
+            register_user(&pool, &settings, name, PASSWORD, false)
+                .await
+                .is_err()
+        );
+    }
+    assert!(
+        register_user(&pool, &settings, "login", PASSWORD, true)
+            .await
+            .is_err()
+    );
+    // Setup saw no administrator and prompted, then another one was created first.
+    assert_eq!(crate::admin::admin_count(&pool).await?, 0);
+    register_user(&pool, &settings, "operator", PASSWORD, true).await?;
+    let refused = register_user(&pool, &settings, "admin", PASSWORD, true)
+        .await
+        .err()
+        .context("a later administrator took the name")?;
+    assert!(refused.to_string().contains("first administrator"));
+    assert_eq!(crate::admin::admin_count(&pool).await?, 1);
+    pool.call(|conn| Ok(conn.execute("DELETE FROM users", [])?))
+        .await?;
+    register_user(&pool, &settings, "Admin", PASSWORD, true).await?;
+    assert!(login(&pool, "admin", PASSWORD).await?.is_ok());
+    assert!(
+        register_user(&pool, &settings, "admin", PASSWORD, true)
+            .await
+            .is_err()
+    );
+    assert_eq!(crate::admin::admin_count(&pool).await?, 1);
+    Ok(())
 }

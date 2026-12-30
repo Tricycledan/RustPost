@@ -568,14 +568,13 @@ pub async fn ensure_first_boot_admin_hint(pool: &SqlitePool) -> anyhow::Result<(
 /// # Errors
 /// Returns an error if the database cannot count administrators.
 pub async fn admin_count(pool: &SqlitePool) -> anyhow::Result<i64> {
-    pool.call(|conn| {
-        Ok(
-            conn.query_row("SELECT COUNT(*) FROM users WHERE is_admin = 1", [], |row| {
-                row.get(0)
-            })?,
-        )
+    pool.call(|conn| Ok(count_admins(conn)?)).await
+}
+
+pub(crate) fn count_admins(conn: &rusqlite::Connection) -> rusqlite::Result<i64> {
+    conn.query_row("SELECT COUNT(*) FROM users WHERE is_admin = 1", [], |row| {
+        row.get(0)
     })
-    .await
 }
 
 /// # Errors

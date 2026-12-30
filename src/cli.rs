@@ -221,20 +221,22 @@ async fn run_command(
             password,
             password_stdin,
         } => {
-            create_admin_command(
-                &database,
-                username,
-                command_password(password, password_stdin, options.shutdown.subscribe()).await?,
-            )
-            .await
+            let password =
+                command_password(password, password_stdin, options.shutdown.subscribe()).await?;
+            let pool = open_database(&paths).await?;
+            create_admin_command(&pool, &database, username, password).await
         }
         Command::CreateAdminInteractive => {
+            terminal::input::ensure_available()?;
+            let pool = open_database(&paths).await?;
+            let first_admin = admin::admin_count(&pool).await? == 0;
             let settings = settings.clone();
             let stop = options.shutdown.subscribe();
-            let credentials =
-                tokio::task::spawn_blocking(move || prompt_credentials(&settings, stop, false))
-                    .await??;
-            create_admin_command(&database, credentials.username, credentials.password).await
+            let credentials = tokio::task::spawn_blocking(move || {
+                prompt_credentials(&settings, stop, false, first_admin)
+            })
+            .await??;
+            create_admin_command(&pool, &database, credentials.username, credentials.password).await
         }
         Command::ResetAdminPassword {
             username,
@@ -384,14 +386,19 @@ struct AdminDatabase<'a> {
     settings: &'a config::Settings,
 }
 
+async fn open_database(paths: &runtime::RuntimePaths) -> anyhow::Result<db::SqlitePool> {
+    let pool = db::connect(&paths.database_path).await?;
+    migrate_database(&pool).await?;
+    Ok(pool)
+}
+
 async fn create_admin_command(
+    pool: &db::SqlitePool,
     database: &AdminDatabase<'_>,
     username: String,
     password: Zeroizing<String>,
 ) -> anyhow::Result<()> {
-    let pool = db::connect(&database.paths.database_path).await?;
-    migrate_database(&pool).await?;
-    admin::create_admin(&pool, database.settings, &username, &password).await?;
+    admin::create_admin(pool, database.settings, &username, &password).await?;
     stdout_raw(format_args!(
         "{}",
         terminal::render_command_success(

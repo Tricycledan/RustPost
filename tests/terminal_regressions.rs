@@ -130,6 +130,42 @@ fn piped_secret_creates_admin_without_echo_or_argv_secret() -> anyhow::Result<()
 }
 
 #[test]
+fn piped_first_admin_can_use_admin_once() -> anyhow::Result<()> {
+    let (_dir, paths) = fixture()?;
+    let create = |username: &str| -> anyhow::Result<std::process::Output> {
+        let mut child = cli(&paths.data_dir)
+            .args(["create-admin", username, "--password-stdin"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            writeln!(stdin, "fixture-only-password")?;
+        }
+        Ok(child.wait_with_output()?)
+    };
+    let first = create("admin")?;
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let stored = || -> rusqlite::Result<String> {
+        rusqlite::Connection::open(&paths.database_path)?.query_row(
+            "SELECT password_hash FROM users WHERE normalized_username = 'admin' AND is_admin = 1",
+            [],
+            |row| row.get(0),
+        )
+    };
+    let hash = stored()?;
+    assert!(!create("admin")?.status.success());
+    assert_eq!(stored()?, hash);
+    // Later administrators are still created normally under other names.
+    assert!(create("second-admin")?.status.success());
+    Ok(())
+}
+
+#[test]
 fn redirected_interactive_setup_fails_cleanly_without_controls() -> anyhow::Result<()> {
     let (_dir, paths) = fixture()?;
     let output = cli(&paths.data_dir)
@@ -140,6 +176,7 @@ fn redirected_interactive_setup_fails_cleanly_without_controls() -> anyhow::Resu
     assert!(!output.stdout.contains(&0x1b));
     assert!(!output.stderr.contains(&0x1b));
     assert!(String::from_utf8_lossy(&output.stderr).contains("--password-stdin"));
+    assert!(!paths.database_path.exists());
     Ok(())
 }
 

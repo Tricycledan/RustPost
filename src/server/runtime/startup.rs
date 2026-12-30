@@ -56,7 +56,7 @@ async fn ensure_first_admin_interactive(
     ));
     let settings_for_prompt = settings.clone();
     let credentials = tokio::task::spawn_blocking(move || {
-        prompt_credentials(&settings_for_prompt, shutdown, true)
+        prompt_credentials(&settings_for_prompt, shutdown, true, true)
     })
     .await??;
     admin::create_admin_with_display_name(

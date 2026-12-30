@@ -16,19 +16,59 @@ pub fn prompt_password(
     input: &terminal::input::Input,
     settings: &config::Settings,
 ) -> anyhow::Result<Zeroizing<String>> {
+    read_password(
+        settings,
+        |prompt| input.line(prompt, true),
+        |message| stderr_raw(format_args!("{message}\r\n")),
+    )
+}
+
+/// Confirms only a password that already meets the configured rules.
+fn read_password(
+    settings: &config::Settings,
+    mut read: impl FnMut(&str) -> anyhow::Result<Zeroizing<String>>,
+    mut report: impl FnMut(&str),
+) -> anyhow::Result<Zeroizing<String>> {
+    let requirement = match settings.accounts.min_password_length {
+        0 => String::new(),
+        1 => " (at least 1 character)".to_owned(),
+        minimum => format!(" (at least {minimum} characters)"),
+    };
+    let prompt = format!("Admin password{requirement}: ");
     loop {
-        let password = input.line("Admin password: ", true)?;
-        let confirm = input.line("Confirm admin password: ", true)?;
-        if *password != *confirm {
-            stderr_raw(format_args!(
-                "Passwords do not match; retry or Esc to cancel.\r\n"
+        let password = read(&prompt)?;
+        if let Err(error) = crate::validation::validate_password(&password, settings) {
+            report(&format!(
+                "{}{requirement}; retry or Esc to cancel.",
+                terminal::display_text(&error.to_string())
             ));
             continue;
         }
-        match crate::validation::validate_password(&password, settings) {
-            Ok(()) => return Ok(password),
-            Err(error) => stderr_raw(format_args!(
-                "{}; retry or Esc to cancel.\r\n",
+        let confirm = read("Confirm admin password: ")?;
+        if *password == *confirm {
+            return Ok(password);
+        }
+        report("Passwords do not match; retry or Esc to cancel.");
+    }
+}
+
+fn read_username(
+    settings: &config::Settings,
+    first_admin: bool,
+    mut read: impl FnMut(&str) -> anyhow::Result<Zeroizing<String>>,
+    mut report: impl FnMut(&str),
+) -> anyhow::Result<String> {
+    let normalize = if first_admin {
+        crate::validation::normalize_admin_username
+    } else {
+        crate::validation::normalize_username
+    };
+    loop {
+        let username = read("Admin username: ")?;
+        match normalize(&username, settings.accounts.max_username_len) {
+            Ok(username) => return Ok(username),
+            Err(error) => report(&format!(
+                "{}; retry or Esc to cancel.",
                 terminal::display_text(&error.to_string())
             )),
         }
@@ -39,18 +79,15 @@ pub fn prompt_credentials(
     settings: &config::Settings,
     shutdown: watch::Receiver<bool>,
     with_display: bool,
+    first_admin: bool,
 ) -> anyhow::Result<FirstAdminCredentials> {
     let input = terminal::input::Input::open(shutdown)?;
-    let username = loop {
-        let username = input.line("Admin username: ", false)?;
-        match crate::validation::normalize_username(&username, settings.accounts.max_username_len) {
-            Ok(username) => break username,
-            Err(error) => stderr_raw(format_args!(
-                "{}; retry or Esc to cancel.\r\n",
-                terminal::display_text(&error.to_string())
-            )),
-        }
-    };
+    let username = read_username(
+        settings,
+        first_admin,
+        |prompt| input.line(prompt, false),
+        |message| stderr_raw(format_args!("{message}\r\n")),
+    )?;
     let display = if with_display {
         input.line("Admin display name (optional): ", false)?
     } else {
@@ -67,3 +104,6 @@ pub fn prompt_credentials(
         password,
     })
 }
+
+#[cfg(test)]
+mod tests;

@@ -506,6 +506,24 @@ async fn auth_errors_keep_the_username_but_not_the_submitted_passwords() -> anyh
 }
 
 #[tokio::test]
+async fn public_registration_cannot_claim_the_first_administrator_name() -> anyhow::Result<()> {
+    // The fixture has no administrator, so only the account type protects the name.
+    let f = Fixture::new(30, 10).await?;
+    let (status, response) = raw(
+        &f,
+        "POST",
+        "/register",
+        None,
+        b"username=Admin&password=local-password&confirm_password=local-password",
+        &format!("{FORM}Origin: http://{}\r\n", f.address),
+    )
+    .await?;
+    assert_eq!(status, 400);
+    assert!(String::from_utf8(response)?.contains("username is reserved"));
+    Ok(())
+}
+
+#[tokio::test]
 async fn current_stylesheet_can_be_cached_without_caching_other_revisions() -> anyhow::Result<()> {
     let f = Fixture::new(30, 10).await?;
     let (status, page) = f.request("GET", "/home", &[], "").await?;

@@ -73,7 +73,7 @@ use uuid::Uuid;
 use crate::config::Settings;
 use crate::db::SqlitePool;
 use crate::runtime::RuntimePaths;
-use crate::validation::{clean_post_text, normalize_username, validate_profile_text};
+use crate::validation::{clean_post_text, normalize_admin_username, validate_profile_text};
 
 /// Current archive format version. Importers reject other versions.
 pub const FORMAT_VERSION: u32 = 1;

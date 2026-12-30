@@ -18,12 +18,17 @@ pub struct Input {
     shutdown: watch::Receiver<bool>,
 }
 
+pub fn ensure_available() -> anyhow::Result<()> {
+    anyhow::ensure!(
+        available(),
+        "interactive setup requires terminal stdin and stderr; use --password-stdin for redirected input"
+    );
+    Ok(())
+}
+
 impl Input {
     pub fn open(shutdown: watch::Receiver<bool>) -> anyhow::Result<Self> {
-        anyhow::ensure!(
-            available(),
-            "interactive setup requires terminal stdin and stderr; use --password-stdin for redirected input"
-        );
+        ensure_available()?;
         Ok(Self {
             _session: Session::enter(false)?,
             shutdown,

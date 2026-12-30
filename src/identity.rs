@@ -163,7 +163,7 @@ pub async fn change_username(
     new_username: &str,
 ) -> Result<UsernameChange, UsernameChangeError> {
     let normalized =
-        validation::normalize_username(new_username, settings.accounts.max_username_len)
+        validation::normalize_admin_username(new_username, settings.accounts.max_username_len)
             .map_err(|_invalid| UsernameChangeError::Invalid)?;
     let display_username = new_username.trim().to_owned();
     let result = pool
@@ -171,18 +171,19 @@ pub async fn change_username(
             let tx = conn.transaction()?;
             let current = tx
                 .query_row(
-                    "SELECT username, normalized_username, is_deleted FROM users WHERE id = ?",
+                    "SELECT username, normalized_username, is_deleted, is_admin FROM users WHERE id = ?",
                     [user_id],
                     |row| {
                         Ok((
                             row.get::<_, String>(0)?,
                             row.get::<_, String>(1)?,
                             row.get::<_, i64>(2)?,
+                            row.get::<_, bool>(3)?,
                         ))
                     },
                 )
                 .optional()?;
-            let Some((previous_username, current_normalized, is_deleted)) = current else {
+            let Some((previous_username, current_normalized, is_deleted, is_admin)) = current else {
                 return Ok(Err(UsernameChangeError::NotFound));
             };
             if is_deleted != 0 {
@@ -190,6 +191,12 @@ pub async fn change_username(
             }
             if current_normalized == normalized {
                 return Ok(Err(UsernameChangeError::Unchanged));
+            }
+            // Only an administrator who already held this reserved name may return to it.
+            if normalized == validation::FIRST_ADMIN_USERNAME
+                && !(is_admin && previously_held(&tx, user_id, &normalized)?)
+            {
+                return Ok(Err(UsernameChangeError::Invalid));
             }
             let current_owner = tx
                 .query_row(
@@ -250,6 +257,18 @@ pub async fn change_username(
             Err(UsernameChangeError::Invalid)
         }
     }
+}
+
+fn previously_held(
+    conn: &rusqlite::Connection,
+    user_id: i64,
+    normalized_username: &str,
+) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM username_history WHERE user_id = ? AND normalized_username = ?)",
+        params![user_id, normalized_username],
+        |row| row.get(0),
+    )
 }
 
 /// Historically held handles for one account, newest first.
@@ -324,4 +343,37 @@ pub fn normalize_candidate_username(
 ) -> Result<String, UsernameChangeError> {
     validation::normalize_username(candidate, settings.accounts.max_username_len)
         .map_err(|_invalid| UsernameChangeError::Invalid)
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn only_its_former_administrator_can_return_to_the_admin_name() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let paths = crate::runtime::RuntimePaths::from_data_dir(directory.path().join("data"));
+    paths.ensure()?;
+    let pool = crate::db::connect(&paths.database_path).await?;
+    crate::db::migrate(&pool).await?;
+    let settings = Settings::default();
+    let password = "synthetic-password";
+    let first = crate::auth::register_user(&pool, &settings, "admin", password, true).await?;
+    let second = crate::auth::register_user(&pool, &settings, "second", password, true).await?;
+    let rename = |user, name| change_username(&pool, &settings, user, name);
+    assert!(matches!(
+        rename(first, "Admin").await,
+        Err(UsernameChangeError::Unchanged)
+    ));
+    assert!(rename(first, "boss").await.is_ok());
+    assert!(matches!(
+        rename(second, "admin").await,
+        Err(UsernameChangeError::Invalid)
+    ));
+    assert!(rename(first, "admin").await.is_ok());
+    assert!(rename(first, "boss").await.is_ok());
+    pool.call(move |conn| Ok(conn.execute("UPDATE users SET is_admin = 0 WHERE id = ?", [first])?))
+        .await?;
+    assert!(matches!(
+        rename(first, "admin").await,
+        Err(UsernameChangeError::Invalid)
+    ));
+    Ok(())
 }
