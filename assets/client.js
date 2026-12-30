@@ -787,6 +787,11 @@ function updateComposerMedia(input) {
     const clear = selection.querySelector("[data-composer-clear-media]");
     if (clear) clear.hidden = !hasMedia;
   }
+  const help = form.querySelector("[data-composer-attachment-help]");
+  if (help) {
+    if (hasMedia && help.hidden) help.open = true;
+    help.hidden = !hasMedia;
+  }
   if (nsfw && !hasMedia) {
     nsfw.checked = false;
   }
@@ -992,8 +997,7 @@ function showComposerFieldError(form, name, message) {
   if (!(field instanceof HTMLElement) || !error || typeof message !== "string") {
     return false;
   }
-  const details = field.closest("details");
-  if (details) {
+  for (let details = field.closest("details"); details; details = details.parentElement.closest("details")) {
     details.open = true;
   }
   field.setAttribute("aria-invalid", "true");
@@ -1060,6 +1064,15 @@ function removeUnsavedBookmark(form) {
   }
 }
 
+// Enter publishes from the rest of the form, but not from the publication time.
+document.addEventListener("keydown", (event) => {
+  if (event.key !== "Enter" || !event.target.matches?.('.composer-more input[name="scheduled_at"]')) {
+    return;
+  }
+  event.preventDefault();
+  event.target.form.querySelector('button[name="intent"][value="schedule"]').click();
+});
+
 function showPublishedPost(form, data) {
   const view = form.closest(".primary-column");
   const query = new URLSearchParams(location.search);
@@ -1082,6 +1095,10 @@ function showPublishedPost(form, data) {
     }
   }
   form.reset();
+  if (document.activeElement?.closest("details")) {
+    form.elements.namedItem("text").focus({ preventScroll: true });
+  }
+  form.querySelectorAll("details").forEach(details => { details.open = false; });
   form.querySelector("[data-saved-descriptions]")?.remove();
   const key = form.elements.namedItem("post_key");
   key.value = Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, "0")).join("");
@@ -1312,24 +1329,3 @@ document.addEventListener("click", async (event) => {
     delete button.dataset.copyTimer;
   }, 1600));
 });
-
-// This optional reminder is a local preference; descriptions themselves are saved on the server.
-document.querySelectorAll("[data-alt-reminder]").forEach(input => {
-  try { input.checked = localStorage.getItem("rustpost-alt-reminder") === "1"; } catch (_) {}
-  input.addEventListener("change", () => {
-    try { localStorage.setItem("rustpost-alt-reminder", input.checked ? "1" : "0"); } catch (_) {}
-  });
-});
-document.addEventListener("submit", event => {
-  const form = event.target;
-  if (!(form instanceof HTMLFormElement) || event.submitter?.value === "draft") return;
-  const reminder = form.querySelector("[data-alt-reminder]");
-  const input = form.querySelector("[data-composer-media]");
-  if (!reminder?.checked || !input?.files) return;
-  const missingNew = Array.from(input.files).some((file, index) => file.type.startsWith("image/") && mayBeImage(file) && !form.elements.namedItem(`alt_${index}`)?.value.trim());
-  const missingExisting = Array.from(form.querySelectorAll("[data-retained-image]")).some(field => field.querySelector('[name="retain_media"]')?.checked && !field.querySelector("textarea")?.value.trim());
-  if ((missingNew || missingExisting) && !window.confirm("An image has no description. Post or schedule it anyway?")) {
-    event.preventDefault();
-    event.stopImmediatePropagation();
-  }
-}, true);

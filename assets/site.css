@@ -50,6 +50,14 @@ nav button{border-color:transparent;background:transparent;color:var(--link-stro
 .poll{border:1px solid var(--border);border-radius:8px;padding:.8rem;margin:.7rem 0;background:var(--surface-subtle)}
 .poll fieldset{border:0;padding:0;margin:0}.poll form+form{margin-top:.6rem}
 .composer details{margin:.8rem 0}.composer details summary{cursor:pointer;font-weight:700}
+/* Post stays first in the form, so Enter publishes. More sits beside it and opens below. */
+.composer-actions{position:relative;margin-top:.85rem}
+.composer-actions>.primary{display:block;height:2.5rem;padding-block:0;margin:0 4.75rem 0 auto}
+.composer .composer-more{margin:0}
+.composer-more>summary{position:absolute;top:0;right:0;display:grid;place-items:center;width:4.25rem;height:2.5rem;border:1px solid var(--border);border-radius:7px;color:var(--link-strong);list-style:none}
+.composer-more>summary::-webkit-details-marker{display:none}
+.composer-more>summary:hover,.composer-more[open]>summary{background:var(--hover)}
+.composer .composer-attachment-help{margin:.5rem 0;font-size:.9rem}
 [data-image-descriptions]{display:grid;gap:.7rem;margin:.5rem 0}
 :is([data-image-descriptions],[data-saved-descriptions]) fieldset{border:1px solid var(--border);border-radius:8px;padding:.7rem}
 [data-image-descriptions] img{display:block;max-width:100%;height:auto;max-height:16rem;object-fit:contain;margin:.5rem 0}

@@ -4,9 +4,9 @@ This guide covers current posting and community tools in RustPost 1.3.0, includi
 
 ## Save or schedule a post
 
-Sign in, write a post or reply, attach media, and choose **Save draft**. Open **Drafts** on any device signed into the same account to continue. Draft text, attachment descriptions, and scheduling are stored on the server. Draft-only attachment URLs require the owner's session. Administrators with database/filesystem access can read drafts; bytes already shared in a public post remain public even if reused in a draft.
+Sign in, write a post or reply, attach media, and choose **Save draft** in the composer's **More** menu. Open **Drafts** on any device signed into the same account to continue. Draft text, attachment descriptions, and scheduling are stored on the server. Draft-only attachment URLs require the owner's session. Administrators with database/filesystem access can read drafts; bytes already shared in a public post remain public even if reused in a draft.
 
-Use the scheduling field and **Schedule** to publish later. All date/time fields are explicitly **UTC**. Scheduling requires a future time within 366 days. The server must be running: after downtime, overdue posts are considered on startup and then every five seconds. Publication is transactional and cannot create a second post after a restart. Rate limits defer a scheduled post, and maintenance pauses scheduled publication. Invalid or restricted posts remain in Drafts with a failure message for correction. Deleting a reply target cannot turn a saved reply into a new root post.
+Open **More → Schedule** in the composer, enter a time, and choose the **Schedule** button to publish later. All date/time fields are explicitly **UTC**. Scheduling requires a future time within 366 days. The server must be running: after downtime, overdue posts are considered on startup and then every five seconds. Publication is transactional and cannot create a second post after a restart. Rate limits defer a scheduled post, and maintenance pauses scheduled publication. Invalid or restricted posts remain in Drafts with a failure message for correction. Deleting a reply target cannot turn a saved reply into a new root post.
 
 Cancel a schedule to return it to an editable draft, or delete it. Editing uses a revision check, so a stale device cannot silently overwrite another device's changes. Each account can keep 200 unpublished drafts/schedules. A successful save/publish wins if it races cancellation; inspect the resulting status before trying again.
 
@@ -24,13 +24,13 @@ Disabled creation attempts do not consume a rate allowance or notify anyone.
 
 ## Describe images
 
-Selecting images shows local previews and a separate description field for each image, up to 1,000 characters. Describe the relevant content rather than repeating surrounding post text. Saved drafts retain descriptions, which can be reviewed beside existing attachments. Without JavaScript, use the per-line description field in the same attachment order.
+Selecting images shows local previews and a separate description field for each image, up to 1,000 characters. Describe the relevant content rather than repeating surrounding post text. Saved drafts retain descriptions, which can be reviewed beside existing attachments. Without JavaScript, open **Attachment privacy and descriptions** in the composer and use the per-line description field in the same attachment order. The draft editor shows that field directly.
 
-The optional missing-description reminder is stored only in the browser's local preferences; descriptions themselves are saved on the server. The reminder can be bypassed when appropriate and does not block saving an unfinished draft. Local previews use browser object URLs and do not send image bytes anywhere before submission.
+Descriptions are optional and are saved on the server. Local previews use browser object URLs and do not send image bytes anywhere before submission.
 
 ## Polls
 
-Open the composer's poll controls, enter 2–6 distinct choices (one per line, up to 100 characters each), and choose single or multiple selection. An optional UTC close time stops voting. Polls require a signed-in author and voter. A voter can replace their selection while voting remains open; a multi-choice vote is saved atomically. Published choices and voting mode are fixed.
+Open **More → Add a poll** in the composer, enter 2–6 distinct choices (one per line, up to 100 characters each), and choose single or multiple selection. An optional UTC close time stops voting. Polls require a signed-in author and voter. A voter can replace their selection while voting remains open; a multi-choice vote is saved atomically. Published choices and voting mode are fixed.
 
 Results show counts and your selection, without a list of voters. **Votes are not anonymous to the site operator:** account IDs and selections are stored in SQLite. Site backups contain them. Blocking and account restrictions apply to voting.
 

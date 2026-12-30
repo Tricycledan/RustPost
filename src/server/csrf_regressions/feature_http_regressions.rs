@@ -1615,6 +1615,18 @@ async fn composer_offers_sensitive_media_without_scripts() -> anyhow::Result<()>
     let (_, page) = f.request("GET", "/home", &[], "").await?;
     assert!(page.contains("data-composer-media-selection>"));
     assert!(page.contains(r#"name="nsfw" type="checkbox" value="true" data-composer-nsfw>"#));
+    assert!(!page.contains("data-alt-reminder"));
+    // Browsers use the first submit button in the form for the Enter key.
+    let form = page
+        .split_once(r#"data-enhance="post-create""#)
+        .map(|(_, form)| form)
+        .ok_or_else(|| anyhow::anyhow!("no composer"))?;
+    let publish = form.find(r#"type="submit" name="intent" value="publish""#);
+    assert!(publish.is_some());
+    assert_eq!(form.find(r#"type="submit""#), publish);
+    assert!(publish < form.find(r#"<details class="composer-more"><summary"#));
+    assert!(form.contains("<details><summary>Schedule</summary>"));
+    assert!(form.contains("<details><summary>Add a poll</summary>"));
     let body = multipart(
         &[
             ("csrf", f.session.csrf_token.clone()),
@@ -2091,6 +2103,12 @@ async fn composer_rejections_identify_fields_and_preserve_native_input() -> anyh
         .await?;
     assert_eq!(status, 400);
     assert!(response.contains(r#""field":"scheduled_at""#));
+    let (status, response) = f
+        .request("POST", "/posts", &multipart(&schedule, None), MULTIPART)
+        .await?;
+    assert_eq!(status, 400);
+    assert!(response.contains(r#"<details class="composer-more" open>"#));
+    assert!(response.contains("<details open><summary>Schedule</summary>"));
 
     let (status, response) = f
         .request("POST", "/posts", &multipart(&fields, None), MULTIPART)
@@ -2098,6 +2116,9 @@ async fn composer_rejections_identify_fields_and_preserve_native_input() -> anyh
     assert_eq!(status, 400);
     assert!(response.contains("Keep &lt;this&gt; reply"));
     assert!(response.contains("Only one choice"));
+    assert!(response.contains(r#"<details class="composer-more" open>"#));
+    assert!(response.contains("<details open><summary>Add a poll</summary>"));
+    assert!(response.contains("<details><summary>Schedule</summary>"));
     assert!(response.contains(r#"name="poll_multiple" value="1" checked"#));
     assert!(response.contains("Replying to"));
     assert!(response.contains(&format!(r#"name="parent_post_id" value="{parent}""#)));

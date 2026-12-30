@@ -100,6 +100,11 @@ async fn assert_rejected(
         upload.is_some(),
         "reselection guidance"
     );
+    assert_eq!(
+        page.contains("data-composer-attachment-help open>"),
+        upload.is_some(),
+        "attachment help"
+    );
     assert_nothing_saved(f, &files).await
 }
 

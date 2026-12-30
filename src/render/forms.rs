@@ -85,7 +85,7 @@ pub fn composer(csrf: Option<&str>, parent: Option<i64>, max_text_chars: usize) 
 pub const MEDIA_ACCEPT: &str = "image/*,video/mp4,video/webm,video/quicktime,.md,text/markdown";
 pub const RESELECT_MEDIA: &str = "Select your attachments again before submitting.";
 
-/// Say what readers may receive before anything is uploaded. Conversion is
+/// Say what readers may receive before anything is posted. Conversion is
 /// optional and can fail, so this must not promise that metadata is removed.
 pub fn attachment_help(id: &str) -> String {
     format!(
@@ -179,6 +179,7 @@ pub fn composer_with_values(
     max_text_chars: usize,
     values: &ComposerValues<'_>,
 ) -> String {
+    use crate::errors::ComposerField;
     use html_escape::{encode_double_quoted_attribute as attr, encode_text as text};
 
     let request_key = if crate::social::valid_request_key(values.post_key) {
@@ -235,7 +236,16 @@ pub fn composer_with_values(
     } else {
         String::new()
     };
-    let open = if invalid_field.is_some() { " open" } else { "" };
+    // After a rejected submission, reopen the sections that hold values or errors.
+    let has_schedule =
+        invalid_field == Some(ComposerField::ScheduledAt) || !values.scheduled_at.is_empty();
+    let has_poll = matches!(
+        invalid_field,
+        Some(ComposerField::PollOptions | ComposerField::PollClosesAt)
+    ) || !values.poll_options.is_empty()
+        || values.poll_multiple
+        || !values.poll_closes_at.is_empty();
+    let open = |shown: bool| if shown { " open" } else { "" };
     let nsfw_checked = if values.nsfw { " checked" } else { "" };
     let multiple_checked = if values.poll_multiple { " checked" } else { "" };
 
@@ -251,18 +261,18 @@ pub fn composer_with_values(
 <div class="composer-footer"><label class="composer-file-control" for="{media_id}"><input class="composer-file-input" id="{media_id}" name="media" type="file" multiple accept="{MEDIA_ACCEPT}" aria-label="Attach media" aria-describedby="{media_id}-help" data-composer-media><span class="composer-file-button" aria-hidden="true">{attachment_icon}<span>Attach media</span></span></label></div>
 <div class="composer-media-selection" data-composer-media-selection><span class="composer-media-summary" data-composer-media-summary></span><label class="check-row composer-nsfw" for="{nsfw_id}"><input id="{nsfw_id}" name="nsfw" type="checkbox" value="true" data-composer-nsfw{nsfw_checked}> Mark media as NSFW</label><button class="composer-clear-media" type="button" data-composer-clear-media hidden>Clear</button></div>
 </div>
-{media_help}
 {text_error}
-{saved}<div data-image-descriptions></div><noscript><label>Attachment descriptions, one per line in selection order (leave a blank line for videos and Markdown files)<textarea name="alt_lines" rows="3"></textarea></label></noscript>
-<label class="check-row"><input type="checkbox" data-alt-reminder> Remind me if an image has no description</label>
-<details{open}><summary>Drafts, scheduling and polls</summary><p><a href="/drafts">Your saved drafts and scheduled posts</a> (account required)</p>
-<label>Publish at (UTC)<input type="datetime-local" name="scheduled_at" value="{scheduled_at}"{schedule_attrs}></label>{schedule_error}
-<label>Poll choices (2–6, one per line)<textarea name="poll_options" rows="3" maxlength="606"{poll_attrs}>
+<details class="composer-attachment-help" data-composer-attachment-help{help_open}><summary>Attachment privacy<noscript> and descriptions</noscript></summary>{media_help}<noscript><label>Attachment descriptions, one per line in selection order (leave a blank line for videos and Markdown files)<textarea name="alt_lines" rows="3"></textarea></label></noscript></details>
+{saved}<div data-image-descriptions></div>
+<p class="notice success composer-success" data-post-success role="status" hidden></p>
+<div class="composer-actions"><button class="primary" type="submit" name="intent" value="publish">{submit}</button><details class="composer-more"{more_open}><summary aria-label="More posting options">More</summary>
+<p><button type="submit" name="intent" value="draft">Save draft</button> <a href="/drafts">Your saved drafts and scheduled posts</a> (account required)</p>
+<details{schedule_open}><summary>Schedule</summary><label>Publish at (UTC)<input type="datetime-local" name="scheduled_at" value="{scheduled_at}"{schedule_attrs}></label>{schedule_error}
+<button type="submit" name="intent" value="schedule">Schedule</button></details>
+<details{poll_open}><summary>Add a poll</summary><label>Poll choices (2–6, one per line)<textarea name="poll_options" rows="3" maxlength="606"{poll_attrs}>
 {poll_options}</textarea></label>{poll_error}
 <label class="check-row"><input type="checkbox" name="poll_multiple" value="1"{multiple_checked}> Allow multiple choices</label>
-<label>Poll closes at (UTC, optional)<input type="datetime-local" name="poll_closes_at" value="{poll_closes_at}"{close_attrs}></label>{close_error}</details>
-<p class="notice success composer-success" data-post-success role="status" hidden></p>
-<div class="composer-tools"><span><button type="submit" name="intent" value="draft">Save draft</button> <button type="submit" name="intent" value="schedule">Schedule</button></span><button class="primary" type="submit" name="intent" value="publish">{submit}</button></div>
+<label>Poll closes at (UTC, optional)<input type="datetime-local" name="poll_closes_at" value="{poll_closes_at}"{close_attrs}></label>{close_error}</details></details></div>
 </form></section>"#,
         remaining = max_text_chars.saturating_sub(values.text.chars().count()),
         post_text = text(values.text),
@@ -270,6 +280,10 @@ pub fn composer_with_values(
         text_error = field_error("text"),
         saved = saved_descriptions(values.saved_descriptions),
         attachment_icon = icon_svg("paperclip"),
+        help_open = open(values.reselect_media),
+        more_open = open(has_schedule || has_poll),
+        schedule_open = open(has_schedule),
+        poll_open = open(has_poll),
         scheduled_at = attr(values.scheduled_at),
         poll_options = text(values.poll_options),
         poll_closes_at = attr(values.poll_closes_at),
