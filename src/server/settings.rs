@@ -472,16 +472,12 @@ async fn apply_profile_update(
     let follow_approval_required = i64::from(form.follow_approval_required);
     let user_id = user.id;
     let change = |uploaded: Option<i64>, deleted: bool| {
-        uploaded.map_or_else(
-            || {
-                if deleted {
-                    media::ProfileMediaChange::Clear
-                } else {
-                    media::ProfileMediaChange::Keep
-                }
-            },
-            media::ProfileMediaChange::Set,
-        )
+        let without_upload = if deleted {
+            media::ProfileMediaChange::Clear
+        } else {
+            media::ProfileMediaChange::Keep
+        };
+        uploaded.map_or(without_upload, media::ProfileMediaChange::Set)
     };
     let picture = change(form.profile_picture_media_id, form.delete_profile_picture);
     let banner = change(form.banner_media_id, form.delete_banner);
